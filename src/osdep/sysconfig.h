@@ -129,6 +129,7 @@
 #define SAVESTATE /* State file support */
 #define A2091 /* A590/A2091 SCSI */
 #define A2065 /* A2065 Ethernet card */
+#define WITH_Z3660 /* Z3660 accelerator native piscsi SCSI mailbox */
 #define GFXBOARD /* Hardware graphics board */
 #define SANA2 /* SANA2 network driver */
 #define AMAX /* A-Max ROM adapter emulation */

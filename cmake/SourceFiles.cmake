@@ -80,6 +80,7 @@ set(SOURCE_FILES
         src/native2amiga.cpp
         src/ncr9x_scsi.cpp
         src/ncr_scsi.cpp
+        src/z3660_scsi.cpp
         src/parser.cpp
         src/pci.cpp
         src/rommgr.cpp

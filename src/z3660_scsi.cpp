@@ -1,0 +1,632 @@
+/*
+ * Amiberry - Z3660 accelerator native SCSI ("piscsi" mailbox) emulation.
+ *
+ * The Z3660 accelerator does not carry a real SCSI chip. Its onboard SCSI is
+ * the PiStorm "piscsi" mailbox protocol, ported to the Z3660's Zynq ARM. It is
+ * a tiny, synchronous MMIO register file plus a shared 64KB bounce buffer:
+ * there is no SCSI bus, no phases, no interrupt and no polled status. A single
+ * write to the READ/WRITE command register both triggers and completes a whole
+ * block transfer (on real hardware the ARM finishes the transfer before the
+ * Zorro III bus cycle returns), so we perform the file I/O inline in the put
+ * handler - instant in guest time, which is faithful to the blocking cycle.
+ *
+ * All non-data SCSI commands (INQUIRY, READ CAPACITY, MODE SENSE, TEST UNIT
+ * READY, REQUEST SENSE, CD write-reject, ...) are synthesised on the Amiga side
+ * by the drivers from the geometry / device-type registers - both the native
+ * AMIX kernel driver and the AmigaOS z3660_scsi.device do this. Consequently
+ * this model needs no SCSI/CDB parsing whatsoever: it is a register file plus a
+ * block read/write engine over raw hardfile / ISO backing.
+ *
+ * Board identity: Zorro III AutoConfig, manufacturer 0x144B, product 0x01. The
+ * register window is at board_base + 0x2000; the bounce buffer at
+ * board_base + 0x80000 (64KB). The board is a large Z3 window (ethernet rings
+ * live much higher on real hardware - not modelled here, phase 2).
+ *
+ * Register map and transfer semantics are the protocol owned by the Z3660
+ * firmware (repo Z3660: z3660-firmware/.../scsi/scsi.c + z3660_scsi_enums.h) and
+ * consumed by amix-z3660scsi/src/z3660.c and z3660-drivers/scsi/z3660_scsi.c.
+ */
+
+#include "sysconfig.h"
+#include "sysdeps.h"
+
+#ifdef WITH_Z3660
+
+#include "options.h"
+#include "memory.h"
+#include "newcpu.h"
+#include "custom.h"
+#include "autoconf.h"
+#include "rommgr.h"
+#include "devices.h"
+#include "filesys.h"
+#include "blkdev.h"
+#include "gui.h"
+#include "z3660_scsi.h"
+
+/* --- Board geometry ------------------------------------------------------ */
+
+#define Z3660_MANUFACTURER	0x144B
+#define Z3660_PRODUCT		0x01
+#define Z3660_BOARD_SIZE	0x08000000		/* 128 MB Z3 window */
+#define Z3660_BOARD_MASK	(Z3660_BOARD_SIZE - 1)
+
+#define PISCSI_OFFSET		0x00002000		/* register window base   */
+#define PISCSI_REGSIZE		0x00010000		/* register window length */
+#define PISCSI_CMD_ROM		0x00004000		/* ROM appears at reg+0x4000 (= board+0x6000) */
+#define BOUNCE_OFFSET		0x00080000		/* shared bounce buffer   */
+#define BOUNCE_SIZE			0x00010000		/* 64 KB                  */
+#define BOUNCE_THRESH		0x08000000		/* buffers below this are bounced */
+
+#define Z3660_ROM_SIZE		16384			/* z3660_scsi.rom is 16 KB */
+#define Z3660_TMPBUF_SIZE	0x00200000		/* staging for direct (non-bounce) DMA */
+
+#define Z3660_NUM_UNITS		8
+
+/* piscsi command-register offsets (from the register-window base) */
+#define PI_WRITE		0x00		/* trigger block WRITE  (value = unit) */
+#define PI_READ			0x04		/* trigger block READ   (value = unit) */
+#define PI_DRVNUM		0x08		/* select unit (clamped > 16 -> 255)   */
+#define PI_DRVTYPE		0x0C		/* read: 1 present, 0 absent           */
+#define PI_BLOCKS		0x10		/* read: block count of selected unit  */
+#define PI_CYLS			0x14
+#define PI_HEADS		0x18
+#define PI_SECS			0x1C
+#define PI_READ_ADDR1	0x20		/* block / byte offset (low) */
+#define PI_READ_ADDR2	0x24		/* byte length               */
+#define PI_READ_ADDR3	0x28		/* guest buffer address      */
+#define PI_READ_ADDR4	0x2C		/* byte offset high (READ64) */
+#define PI_DEBUGME		0x30
+#define PI_WRITE64		0x60		/* trigger WRITE64 (byte offset ADDR4:ADDR1) */
+#define PI_READ64		0x64		/* trigger READ64                            */
+#define PI_READBYTES	0x88		/* trigger READ  (ADDR1 = byte offset)  */
+#define PI_WRITEBYTES	0x8C		/* trigger WRITE (ADDR1 = byte offset)  */
+#define PI_DRVNUMX		0x90		/* select unit (no clamp) */
+#define PI_USED_DMA		0x9C		/* read after READ: !=0 -> bounce used  */
+#define PI_PDT			0xA0		/* read-only device type: 0 disk, 5 CD  */
+#define PI_EXPBASE		0x290
+#define PI_BLOCKSIZE0	0x200		/* + unit*4, read: block size (selects unit) */
+#define PI_BLOCKS0		0x220		/* + unit*4, read: block count (selects unit) */
+#define PI_WRITE_ADDR1	0x240
+#define PI_WRITE_ADDR2	0x244
+#define PI_WRITE_ADDR3	0x248
+#define PI_WRITE_ADDR4	0x24C
+
+#define PDT_DISK		0x00
+#define PDT_CDROM		0x05
+
+/* --- State --------------------------------------------------------------- */
+
+struct z3660_unit {
+	bool present;
+	bool is_cd;
+	bool readonly;
+	struct hardfiledata hfd;		/* raw backing (hardfile or ISO) */
+	uae_u8 pdt;						/* PDT_DISK / PDT_CDROM */
+	uae_u32 block_size;
+	uae_u32 blocks;					/* total blocks (device capacity) */
+	uae_u32 c, h, s;				/* CHS geometry (for the AmigaOS ROM driver) */
+};
+
+struct z3660_state {
+	bool enabled;
+	int configured;
+	uaecptr baseaddress;
+	uae_u32 board_mask;
+
+	uae_u8 *rom;
+	int rom_size;
+	uae_u32 rom_mask;
+
+	uae_u8 *bounce;					/* board+0x80000, 64 KB */
+	uae_u8 *tmpbuf;					/* staging for direct DMA */
+
+	struct z3660_unit units[Z3660_NUM_UNITS];
+
+	/* latched mailbox registers */
+	int cur_drive;
+	uae_u32 read_addr[4];
+	uae_u32 write_addr[4];
+	uae_u32 used_dma;
+};
+
+static struct z3660_state z3660;
+
+static bool unit_ok(int u)
+{
+	return u >= 0 && u < Z3660_NUM_UNITS && z3660.units[u].present;
+}
+
+/* --- Guest memory access for direct (non-bounce) DMA --------------------- */
+
+static void z3660_copy_to_guest(uaecptr addr, const uae_u8 *src, int len)
+{
+	if (valid_address(addr, len)) {
+		memcpy(get_real_address(addr), src, len);
+	} else {
+		for (int i = 0; i < len; i++)
+			dma_put_byte(addr + i, src[i]);
+	}
+}
+
+static void z3660_copy_from_guest(uaecptr addr, uae_u8 *dst, int len)
+{
+	if (valid_address(addr, len)) {
+		memcpy(dst, get_real_address(addr), len);
+	} else {
+		for (int i = 0; i < len; i++)
+			dst[i] = dma_get_byte(addr + i);
+	}
+}
+
+/* --- Block I/O engine ---------------------------------------------------- */
+
+/*
+ * Run one block READ or WRITE, exactly as the firmware does. The command opcode
+ * selects how the file offset is derived from the latched address registers:
+ *   READ/WRITE (0x04/0x00)         : ADDR1 is a BLOCK number  -> off = ADDR1 * bs
+ *   READBYTES/WRITEBYTES (0x88/8C) : ADDR1 is a BYTE offset    -> off = ADDR1
+ *   READ64/WRITE64 (0x64/0x60)     : ADDR4:ADDR1 byte offset   -> off = (ADDR4<<32)|ADDR1
+ * ADDR2 = byte length, ADDR3 = guest buffer physical address.
+ *
+ * Bounce contract (lockstep with the drivers, keyed on BOUNCE_THRESH):
+ *   guest addr <  0x08000000 -> data goes via board+0x80000, used_dma = guest addr
+ *   guest addr >= 0x08000000 -> data goes directly to/from guest RAM, used_dma = 0
+ */
+static void z3660_do_io(int unit, bool write, uae_u32 cmd)
+{
+	if (!unit_ok(unit))				/* unmapped drive: firmware no-ops the I/O */
+		return;
+
+	struct z3660_unit *u = &z3660.units[unit];
+	uae_u32 *ap = write ? z3660.write_addr : z3660.read_addr;
+	uae_u32 len = ap[1];
+	uaecptr guest = ap[2];
+	uae_u64 off;
+
+	if (cmd == PI_READ || cmd == PI_WRITE)
+		off = (uae_u64)ap[0] * u->block_size;
+	else if (cmd == PI_READBYTES || cmd == PI_WRITEBYTES)
+		off = ap[0];
+	else /* READ64 / WRITE64 */
+		off = ((uae_u64)ap[3] << 32) | ap[0];
+
+	if (len == 0)
+		return;
+
+	bool bounced = guest < BOUNCE_THRESH;
+
+	if (write) {
+		if (u->is_cd || u->readonly) {
+			/* CD / read-only medium: never touch it (driver already CHECK
+			 * CONDITIONs the WRITE). Match the firmware: no I/O, just log. */
+			write_log(_T("Z3660: WRITE rejected to read-only unit %d (off=%llu len=%u)\n"),
+				unit, (unsigned long long)off, len);
+			z3660.used_dma = bounced ? guest : 0;
+			return;
+		}
+		if (bounced) {
+			if (len > BOUNCE_SIZE) {
+				write_log(_T("Z3660: bounced WRITE len %u > bounce %u, clamped\n"), len, BOUNCE_SIZE);
+				len = BOUNCE_SIZE;
+			}
+			hdf_write(&u->hfd, z3660.bounce, off, len);
+			z3660.used_dma = guest;
+		} else {
+			uae_u32 done = 0;
+			while (done < len) {
+				uae_u32 chunk = len - done;
+				if (chunk > Z3660_TMPBUF_SIZE)
+					chunk = Z3660_TMPBUF_SIZE;
+				z3660_copy_from_guest(guest + done, z3660.tmpbuf, chunk);
+				hdf_write(&u->hfd, z3660.tmpbuf, off + done, chunk);
+				done += chunk;
+			}
+			z3660.used_dma = 0;
+		}
+	} else {
+		if (bounced) {
+			if (len > BOUNCE_SIZE) {
+				write_log(_T("Z3660: bounced READ len %u > bounce %u, clamped\n"), len, BOUNCE_SIZE);
+				len = BOUNCE_SIZE;
+			}
+			hdf_read(&u->hfd, z3660.bounce, off, len);
+			z3660.used_dma = guest;			/* nonzero -> driver copies out of bounce */
+		} else {
+			uae_u32 done = 0;
+			while (done < len) {
+				uae_u32 chunk = len - done;
+				if (chunk > Z3660_TMPBUF_SIZE)
+					chunk = Z3660_TMPBUF_SIZE;
+				hdf_read(&u->hfd, z3660.tmpbuf, off + done, chunk);
+				z3660_copy_to_guest(guest + done, z3660.tmpbuf, chunk);
+				done += chunk;
+			}
+			z3660.used_dma = 0;
+		}
+	}
+}
+
+/* --- Register file ------------------------------------------------------- */
+
+static uae_u32 z3660_reg_read(uae_u32 reg)
+{
+	int u = z3660.cur_drive;
+
+	if (reg >= PI_READ_ADDR1 && reg <= PI_READ_ADDR4)
+		return z3660.read_addr[(reg - PI_READ_ADDR1) / 4];
+	if (reg >= PI_WRITE_ADDR1 && reg <= PI_WRITE_ADDR4)
+		return z3660.write_addr[(reg - PI_WRITE_ADDR1) / 4];
+	if (reg >= PI_BLOCKSIZE0 && reg < PI_BLOCKSIZE0 + Z3660_NUM_UNITS * 4) {
+		z3660.cur_drive = (reg - PI_BLOCKSIZE0) / 4;		/* firmware side-effect */
+		return unit_ok(z3660.cur_drive) ? z3660.units[z3660.cur_drive].block_size : 0;
+	}
+	if (reg >= PI_BLOCKS0 && reg < PI_BLOCKS0 + Z3660_NUM_UNITS * 4) {
+		z3660.cur_drive = (reg - PI_BLOCKS0) / 4;			/* firmware side-effect */
+		return unit_ok(z3660.cur_drive) ? z3660.units[z3660.cur_drive].blocks : 0;
+	}
+
+	switch (reg) {
+	case PI_DRVNUM:
+		return z3660.cur_drive;
+	case PI_DRVTYPE:
+		return unit_ok(u) ? 1 : 0;
+	case PI_PDT:
+		return unit_ok(u) ? z3660.units[u].pdt : 0;
+	case PI_BLOCKS:
+		return unit_ok(u) ? z3660.units[u].blocks : 0;
+	case PI_CYLS:
+		return unit_ok(u) ? z3660.units[u].c : 0;
+	case PI_HEADS:
+		return unit_ok(u) ? z3660.units[u].h : 0;
+	case PI_SECS:
+		return unit_ok(u) ? z3660.units[u].s : 0;
+	case PI_USED_DMA: {
+		uae_u32 v = z3660.used_dma;
+		z3660.used_dma = 0;					/* reading clears it */
+		return v;
+	}
+	default:
+		return 0;
+	}
+}
+
+static void z3660_reg_write(uae_u32 reg, uae_u32 val)
+{
+	if (reg >= PI_READ_ADDR1 && reg <= PI_READ_ADDR4) {
+		z3660.read_addr[(reg - PI_READ_ADDR1) / 4] = val;
+		return;
+	}
+	if (reg >= PI_WRITE_ADDR1 && reg <= PI_WRITE_ADDR4) {
+		z3660.write_addr[(reg - PI_WRITE_ADDR1) / 4] = val;
+		return;
+	}
+
+	switch (reg) {
+	case PI_DRVNUM:
+		z3660.cur_drive = (val > 16) ? 255 : (int)val;
+		break;
+	case PI_DRVNUMX:
+		z3660.cur_drive = (int)val;
+		break;
+	case PI_READ:
+	case PI_READBYTES:
+	case PI_READ64:
+		z3660_do_io((int)val, false, reg);
+		break;
+	case PI_WRITE:
+	case PI_WRITEBYTES:
+	case PI_WRITE64:
+		z3660_do_io((int)val, true, reg);
+		break;
+	case PI_DEBUGME:
+		write_log(_T("Z3660: DEBUGME %u\n"), val);
+		break;
+	case PI_EXPBASE:
+		/* AmigaOS ROM driver announces mountlist device names; no-op here. */
+		break;
+	default:
+		/*
+		 * The AmigaOS boot ROM's DiagArea also drives the PiStorm firmware boot
+		 * protocol (PISCSI_CMD_DRIVER 0x50, GETPART/GETFS/COPYFS/SETFSH, ...) to
+		 * have the firmware relocate the driver and parse RDBs. That is not part
+		 * of the phase-1 block-I/O mailbox and is intentionally not implemented;
+		 * such writes are ignored so they cannot destabilise the machine.
+		 */
+		break;
+	}
+}
+
+/* --- Address-bank handlers ----------------------------------------------- */
+
+static uae_u32 z3660_read(uaecptr addr, int size)
+{
+	uae_u32 off = addr & z3660.board_mask;
+
+	/* register window (with the ROM window folded in at reg+0x4000) */
+	if (off >= PISCSI_OFFSET && off < PISCSI_OFFSET + PISCSI_REGSIZE) {
+		uae_u32 sub = off - PISCSI_OFFSET;
+		if (sub >= PISCSI_CMD_ROM) {
+			uae_u32 ro = sub - PISCSI_CMD_ROM;
+			uae_u32 v = 0;
+			for (int i = 0; i < size; i++) {
+				uae_u8 b = (z3660.rom && ro + i < (uae_u32)z3660.rom_size) ? z3660.rom[(ro + i) & z3660.rom_mask] : 0xff;
+				v = (v << 8) | b;
+			}
+			return v;
+		}
+		/* registers are 32-bit ports; assemble the requested width big-endian */
+		uae_u32 rv = z3660_reg_read(sub & ~3u);
+		int boff = sub & 3;
+		if (size == 4)
+			return rv;
+		if (size == 2)
+			return (rv >> (8 * (2 - boff))) & 0xffff;
+		return (rv >> (8 * (3 - boff))) & 0xff;
+	}
+
+	/* shared bounce buffer (byte image, big-endian assembly) */
+	if (off >= BOUNCE_OFFSET && off < BOUNCE_OFFSET + BOUNCE_SIZE) {
+		uae_u32 bo = off - BOUNCE_OFFSET;
+		uae_u32 v = 0;
+		for (int i = 0; i < size; i++) {
+			uae_u8 b = (bo + i < BOUNCE_SIZE) ? z3660.bounce[bo + i] : 0;
+			v = (v << 8) | b;
+		}
+		return v;
+	}
+
+	return 0;
+}
+
+static void z3660_write(uaecptr addr, uae_u32 val, int size)
+{
+	uae_u32 off = addr & z3660.board_mask;
+
+	if (off >= PISCSI_OFFSET && off < PISCSI_OFFSET + PISCSI_REGSIZE) {
+		uae_u32 sub = off - PISCSI_OFFSET;
+		if (sub >= PISCSI_CMD_ROM)
+			return;						/* ROM is read-only */
+		/* the drivers only ever long-write registers (value = unit / latch) */
+		if (size == 4 && (sub & 3) == 0)
+			z3660_reg_write(sub, val);
+		return;
+	}
+
+	if (off >= BOUNCE_OFFSET && off < BOUNCE_OFFSET + BOUNCE_SIZE) {
+		uae_u32 bo = off - BOUNCE_OFFSET;
+		for (int i = 0; i < size; i++) {
+			if (bo + (size - 1 - i) < BOUNCE_SIZE)
+				z3660.bounce[bo + (size - 1 - i)] = (val >> (8 * i)) & 0xff;
+		}
+		return;
+	}
+}
+
+static uae_u32 REGPARAM2 z3660_lget(uaecptr addr) { return z3660_read(addr, 4); }
+static uae_u32 REGPARAM2 z3660_wget(uaecptr addr) { return z3660_read(addr, 2); }
+static uae_u32 REGPARAM2 z3660_bget(uaecptr addr) { return z3660_read(addr, 1); }
+static void REGPARAM2 z3660_lput(uaecptr addr, uae_u32 v) { z3660_write(addr, v, 4); }
+static void REGPARAM2 z3660_wput(uaecptr addr, uae_u32 v) { z3660_write(addr, v, 2); }
+static void REGPARAM2 z3660_bput(uaecptr addr, uae_u32 v) { z3660_write(addr, v, 1); }
+
+static addrbank z3660_bank = {
+	z3660_lget, z3660_wget, z3660_bget,
+	z3660_lput, z3660_wput, z3660_bput,
+	default_xlate, default_check, NULL, NULL, _T("Z3660 SCSI"),
+	dummy_lgeti, dummy_wgeti,
+	ABFLAG_IO | ABFLAG_SAFE, S_READ, S_WRITE
+};
+
+/* --- Lifecycle ----------------------------------------------------------- */
+
+static void z3660_free_units(void)
+{
+	for (int i = 0; i < Z3660_NUM_UNITS; i++) {
+		if (z3660.units[i].present) {
+			hdf_close(&z3660.units[i].hfd);
+			memset(&z3660.units[i], 0, sizeof(struct z3660_unit));
+		}
+	}
+}
+
+static void z3660_free(void)
+{
+	z3660_free_units();
+	xfree(z3660.rom);
+	xfree(z3660.bounce);
+	xfree(z3660.tmpbuf);
+	z3660.rom = NULL;
+	z3660.bounce = NULL;
+	z3660.tmpbuf = NULL;
+	z3660.enabled = false;
+	z3660.configured = 0;
+}
+
+static void z3660_reset(int hardreset)
+{
+	z3660.configured = 0;
+	z3660.cur_drive = 0;
+	z3660.used_dma = 0;
+	memset(z3660.read_addr, 0, sizeof z3660.read_addr);
+	memset(z3660.write_addr, 0, sizeof z3660.write_addr);
+}
+
+/* --- AutoConfig ---------------------------------------------------------- */
+
+/*
+ * Explicit AutoConfig ID: manufacturer 0x144B, product 0x01, Zorro III, 128 MB.
+ * The z3660_scsi.rom carries no AutoConfig header of its own (ROMINFO=0 on real
+ * hardware - a PAL supplies it), so we do not derive AutoConfig from the ROM.
+ *
+ * DIAGVALID / the InitDiag vector are deliberately left off by default: the
+ * board's boot ROM DiagArea needs the PiStorm firmware boot protocol (see
+ * z3660_reg_write default case) which is out of phase-1 scope, and running it
+ * with that protocol stubbed would jump into an uninitialised driver copy. The
+ * ROM bytes are still served at board+0x6000 for inspection. Enable autoboot on
+ * the board to advertise DIAGVALID for a controlled ROM experiment.
+ */
+static const uae_u8 z3660_autoconfig[16] = {
+	0x80 | 0x03,			/* Z3 (0x80), 128 MB size code (3) with ext_size */
+	Z3660_PRODUCT,			/* product 0x01 */
+	0x20,					/* er_Flags: ext_size (use the extended size table) */
+	0x00,
+	(Z3660_MANUFACTURER >> 8) & 0xff,	/* 0x14 */
+	Z3660_MANUFACTURER & 0xff,			/* 0x4B */
+	0x00, 0x00, 0x00, 0x00,	/* serial */
+	0x00, 0x00,				/* InitDiag vector (unused without DIAGVALID) */
+	0x00, 0x00, 0x00, 0x00
+};
+
+bool z3660_scsi_init(struct autoconfig_info *aci)
+{
+	if (aci->postinit) {
+		z3660.baseaddress = expamem_board_pointer;
+		z3660.configured = 1;
+		return true;
+	}
+
+	device_add_reset(z3660_reset);
+
+	if (!aci->doinit) {
+		memcpy(aci->autoconfig_bytes, z3660_autoconfig, sizeof aci->autoconfig_bytes);
+		/*
+		 * DIAGVALID is intentionally left off: the boot ROM's DiagArea drives the
+		 * PiStorm firmware boot protocol (PISCSI_CMD_DRIVER / partition / filesystem
+		 * relocation) which is out of phase-1 scope, and letting Kickstart run it
+		 * against the stubbed protocol would jump into an uninitialised driver copy
+		 * and hang the machine. The board thus presents as a plain AutoConfig SCSI
+		 * board (found via the AMIX bootinfo autocon table); AmigaOS boots the
+		 * bootstrap by another route and the native driver takes over from there.
+		 * The ROM bytes are still served at board+0x6000 for inspection.
+		 */
+		aci->autoconfigp = aci->autoconfig_bytes;
+		aci->label = _T("Z3660");
+		return true;
+	}
+
+	if (!z3660.bounce)
+		z3660.bounce = xcalloc(uae_u8, BOUNCE_SIZE);
+	if (!z3660.tmpbuf)
+		z3660.tmpbuf = xcalloc(uae_u8, Z3660_TMPBUF_SIZE);
+
+	if (!z3660.rom) {
+		z3660.rom = xcalloc(uae_u8, Z3660_ROM_SIZE);
+		memset(z3660.rom, 0xff, Z3660_ROM_SIZE);
+		z3660.rom_size = Z3660_ROM_SIZE;
+		z3660.rom_mask = Z3660_ROM_SIZE - 1;
+		/* optional: z3660_scsi.rom served at board+0x6000 */
+		load_rom_rc(aci->rc, ROMTYPE_Z3660, Z3660_ROM_SIZE, 0, z3660.rom, Z3660_ROM_SIZE, LOADROM_FILL);
+	}
+
+	z3660.enabled = true;
+	z3660.board_mask = Z3660_BOARD_MASK;
+	z3660.configured = 0;
+
+	aci->addrbank = &z3660_bank;
+	aci->autoconfig_automatic = true;
+	aci->autoconfigp = z3660_autoconfig;
+	aci->label = _T("Z3660");
+
+	device_add_exit(z3660_free, NULL);
+	device_add_reset(z3660_reset);
+	return true;
+}
+
+/* --- Unit attach (hardfile controller mechanism) ------------------------- */
+
+static void z3660_geometry(struct z3660_unit *u)
+{
+	/* Benign CHS the way the firmware makes them up (keeps the AmigaOS ROM
+	 * driver's geometry maths away from divide-by-zero). The AMIX kernel
+	 * driver ignores CHS and uses block count / block size directly. */
+	u->h = 16;
+	u->s = 63;
+	if (u->blocks == 0)
+		u->c = 1;
+	else {
+		u->c = u->blocks / (u->h * u->s);
+		if (u->c == 0)
+			u->c = 1;
+	}
+}
+
+static void z3660_add_hd(int ch, struct uaedev_config_info *ci)
+{
+	if (ch < 0 || ch >= Z3660_NUM_UNITS)
+		return;
+	struct z3660_unit *u = &z3660.units[ch];
+	if (u->present) {
+		hdf_close(&u->hfd);
+		memset(u, 0, sizeof *u);
+	}
+
+	memset(&u->hfd, 0, sizeof u->hfd);
+	memcpy(&u->hfd.ci, ci, sizeof(struct uaedev_config_info));
+	u->hfd.ci.readonly = ci->readonly;
+	if (!hdf_open(&u->hfd, ci->rootdir)) {
+		write_log(_T("Z3660: unit %d could not open hardfile '%s'\n"), ch, ci->rootdir);
+		return;
+	}
+	u->present = true;
+	u->is_cd = false;
+	u->readonly = ci->readonly != 0;
+	u->pdt = PDT_DISK;
+	u->block_size = ci->blocksize ? ci->blocksize : 512;
+	u->blocks = (uae_u32)(u->hfd.virtsize / u->block_size);
+	z3660_geometry(u);
+	z3660.enabled = true;
+	write_log(_T("Z3660: unit %d = HD '%s' (%u blocks of %u)\n"),
+		ch, ci->rootdir, u->blocks, u->block_size);
+}
+
+static void z3660_add_cd(int ch, struct uaedev_config_info *ci)
+{
+	if (ch < 0 || ch >= Z3660_NUM_UNITS)
+		return;
+	struct z3660_unit *u = &z3660.units[ch];
+	if (u->present) {
+		hdf_close(&u->hfd);
+		memset(u, 0, sizeof *u);
+	}
+
+	/* The CD image is a raw ISO/UDF file; open it read-only as a plain
+	 * hardfile and serve 2048-byte sectors. Path comes from the CD slot. */
+	const TCHAR *iso = NULL;
+	if (ci->device_emu_unit >= 0 && ci->device_emu_unit < MAX_TOTAL_SCSI_DEVICES)
+		iso = currprefs.cdslots[ci->device_emu_unit].name;
+	if (!iso || iso[0] == 0) {
+		write_log(_T("Z3660: unit %d CD has no image (cd slot %d empty)\n"), ch, ci->device_emu_unit);
+		return;
+	}
+
+	memset(&u->hfd, 0, sizeof u->hfd);
+	u->hfd.ci.readonly = true;
+	u->hfd.ci.blocksize = 2048;
+	if (!hdf_open(&u->hfd, iso)) {
+		write_log(_T("Z3660: unit %d could not open CD image '%s'\n"), ch, iso);
+		return;
+	}
+	u->present = true;
+	u->is_cd = true;
+	u->readonly = true;
+	u->pdt = PDT_CDROM;
+	u->block_size = 2048;
+	u->blocks = (uae_u32)(u->hfd.virtsize / u->block_size);
+	z3660_geometry(u);
+	z3660.enabled = true;
+	write_log(_T("Z3660: unit %d = CD '%s' (%u blocks of %u)\n"),
+		ch, iso, u->blocks, u->block_size);
+}
+
+void z3660_add_scsi_unit(int ch, struct uaedev_config_info *ci, struct romconfig *rc)
+{
+	if (ch < 0)
+		return;						/* board-init probe with no unit */
+	if (ci->type == UAEDEV_CD)
+		z3660_add_cd(ch, ci);
+	else if (ci->type == UAEDEV_HDF)
+		z3660_add_hd(ch, ci);
+}
+
+#endif /* WITH_Z3660 */

@@ -40,6 +40,9 @@
 #ifdef NCR9X
 #include "ncr9x_scsi.h"
 #endif
+#ifdef WITH_Z3660
+#include "z3660_scsi.h"
+#endif
 #include "scsi.h"
 #include "debug.h"
 #include "gayle.h"
@@ -6569,6 +6572,17 @@ const struct expansionromtype expansionroms[] = {
 	},
 #endif
 
+#ifdef WITH_Z3660
+	{
+		_T("z3660"), _T("Z3660 SCSI"), _T("Z3660"),
+		NULL, z3660_scsi_init, NULL, z3660_add_scsi_unit, ROMTYPE_Z3660 | ROMTYPE_NOT, 0, 0, BOARD_AUTOCONFIG_Z3, true,
+		NULL, 0,
+		false, EXPANSIONTYPE_SCSI,
+		0, 0, 0, false, NULL,
+		false, 0, NULL,
+		{ 0x83, 0x01, 0x20, 0x00, 0x14, 0x4b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }
+	},
+#endif
 
 	{
 		NULL
