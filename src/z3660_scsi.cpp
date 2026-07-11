@@ -95,6 +95,14 @@
 #define PDT_DISK		0x00
 #define PDT_CDROM		0x05
 
+/* Optional verbose tracing of the mailbox (probe + block I/O). Off by default;
+ * build with -DZ3660_DEBUG to follow the driver conversation during bring-up. */
+#ifdef Z3660_DEBUG
+#define Z3660_DBG(...)	write_log(__VA_ARGS__)
+#else
+#define Z3660_DBG(...)	do { } while (0)
+#endif
+
 /* --- State --------------------------------------------------------------- */
 
 struct z3660_unit {
@@ -196,6 +204,11 @@ static void z3660_do_io(int unit, bool write, uae_u32 cmd)
 
 	bool bounced = guest < BOUNCE_THRESH;
 
+	Z3660_DBG(_T("Z3660: IO unit=%d %s cmd=0x%02x lba=%llu len=%u guest=0x%08x %s\n"),
+		unit, write ? _T("WRITE") : _T("READ"), cmd,
+		(unsigned long long)(off / (u->block_size ? u->block_size : 512)), len, (uae_u32)guest,
+		bounced ? _T("bounce") : _T("direct"));
+
 	if (write) {
 		if (u->is_cd || u->readonly) {
 			/* CD / read-only medium: never touch it (driver already CHECK
@@ -270,8 +283,10 @@ static uae_u32 z3660_reg_read(uae_u32 reg)
 	case PI_DRVNUM:
 		return z3660.cur_drive;
 	case PI_DRVTYPE:
+		Z3660_DBG(_T("Z3660: DRVTYPE probe unit=%d -> %d\n"), u, unit_ok(u) ? 1 : 0);
 		return unit_ok(u) ? 1 : 0;
 	case PI_PDT:
+		Z3660_DBG(_T("Z3660: PDT unit=%d -> 0x%02x\n"), u, unit_ok(u) ? z3660.units[u].pdt : 0);
 		return unit_ok(u) ? z3660.units[u].pdt : 0;
 	case PI_BLOCKS:
 		return unit_ok(u) ? z3660.units[u].blocks : 0;
