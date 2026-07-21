@@ -167,3 +167,5 @@ docs/superpowers
 docs/plans
 .omo
 .hermes
+build.log
+testdata/
