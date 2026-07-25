@@ -337,3 +337,33 @@ The three fixes stay. They are correct, one of them is proven on real hardware i
 the sibling port, and they cost nothing on the common single-fault path. They are
 simply not the answer to this question. The remaining suspects are the ones the
 plan named for a null result: the linker's own computation and the guest's VM.
+
+## Addendum: the descriptor M bit, audited and cleared
+
+The obvious next MMU suspect after the fault-resume paths is the descriptor
+**M (modified) bit** — if any write path let a store succeed without M reaching
+guest memory, the guest's VM would steal the page believing it clean and a later
+fault would reload stale content. That is a silent, pressure-dependent,
+emulation-only failure, which is the profile D245 has.
+
+It was audited path by path and it is clean; the table is in
+`d245-damage-shape.md`. The load-bearing case — a page read first, then written —
+is handled correctly at `cpummu30.cpp:2079`-`2088`: an ATC entry whose
+`physical.modified` is false is *invalidated* on a write lookup, forcing
+`mmu030_table_search(..., write=true)`, which sets `DESCR_M` and writes the
+descriptor back (`:1503`-`1517`) before the store happens. The split
+`atc_data_cache_read` / `atc_data_cache_write` fast caches keep that guarantee
+intact. Two genuine latent defects turned up (`mmu030_translate` re-walking with
+`write=false`, and a root pointer that is itself a page descriptor skipping the
+whole U/M/status block) — both end in an out-of-bounds `atc[-1]`, and neither is
+reachable from the current callers or from a demand-paging guest's table shape.
+
+That audit was prompted by, and is superseded in importance by, a measurement on
+the existing captures: the D245 damage is not wrong values but **byte-exact
+copies of content displaced from earlier in the same file**, with displacements
+that are never a multiple of the guest's page size and that hold constant across
+page boundaries. No page-granular mechanism — lost dirty page, wrong swap slot,
+stale frame, mis-translated ATC entry — can produce that. See
+`d245-damage-shape.md`; it also names the next place to look, which is the
+address-register fixup in the fault path (`cpu_restore_fixup`) rather than
+translation.
