@@ -32,6 +32,11 @@ Subcommands (all take the log prefix or explicit .d245w files):
            matching --grep (useful for recovering round boundaries from a run
            whose harness wrote a progress file to the same disk)
 
+`verify` and `readcheck` rebuild a whole disk image to compare against.  That
+scratch copy goes to $AMIBERRY_D245_SCRATCH, else the checkout's testdata/,
+else $TMPDIR -- never beside an input image, because --before is routinely a
+golden master in a shared store.  --out overrides the choice.
+
 Exit 0 on success, 1 on a usage or data error.
 """
 import argparse
@@ -39,8 +44,10 @@ import binascii
 import glob
 import hashlib
 import os
+import shutil
 import struct
 import sys
+import tempfile
 
 MAGIC = b"D245WLOG"
 HDR_LEN = 48
@@ -95,7 +102,6 @@ def _fnv_python(data):
 def _build_fnv():
     import ctypes
     import subprocess
-    import tempfile
     try:
         d = tempfile.mkdtemp(prefix="d245fnv")
         csrc = os.path.join(d, "f.c")
@@ -253,6 +259,80 @@ def pick_units(units, requested):
     return set(units), paths[0]
 
 
+# ------------------------------------------------------------------ scratch --
+SCRATCH_ENV = "AMIBERRY_D245_SCRATCH"
+
+
+def scratch_dir():
+    """Where the disposable reconstructions of `verify`/`readcheck` are built.
+
+    They are copies of a whole disk image, so this is hundreds of megabytes per
+    run.  Resolution order:
+
+      1. $AMIBERRY_D245_SCRATCH, created if missing -- the explicit answer for a
+         host whose temp directory is a small tmpfs;
+      2. the checkout's own testdata/ (gitignored), if this script is still
+         sitting in its tools/ directory;
+      3. the platform temp directory ($TMPDIR).
+
+    What it must never be is a directory derived from an input image.  A
+    `--before` image is typically a pristine golden master kept in a shared
+    image store, and naming the scratch file after it -- as this tool used to --
+    drops a ~1 GB file next to the master it was supposed to leave alone.
+    """
+    d = os.environ.get(SCRATCH_ENV)
+    if not d:
+        here = os.path.dirname(os.path.abspath(__file__))
+        testdata = os.path.join(os.path.dirname(here), "testdata")
+        d = testdata if os.path.isdir(testdata) else tempfile.gettempdir()
+    return os.path.abspath(d)
+
+
+def _same_dir(path_a, path_b):
+    try:
+        return os.path.samefile(path_a, path_b)
+    except OSError:
+        return os.path.normcase(path_a) == os.path.normcase(path_b)
+
+
+def scratch_file(suffix, inputs, need_bytes=0):
+    """Create an empty scratch file for a reconstruction, and return its path.
+
+    mkstemp, so concurrent runs cannot collide and an existing file is never
+    silently overwritten.  Refuses to sit in the directory of any input image
+    even if pointed there, and refuses up front if the filesystem cannot hold
+    the reconstruction -- running out of space mid-replay yields a diff full of
+    phantom mismatches, which is worse than not running at all.
+    """
+    d = scratch_dir()
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError as exc:
+        sys.stderr.write("cannot create scratch directory %s: %s\n" % (d, exc))
+        sys.exit(1)
+    for src in inputs:
+        src_dir = os.path.dirname(os.path.abspath(src)) or os.curdir
+        if _same_dir(d, src_dir):
+            sys.stderr.write(
+                "refusing to build the scratch image in %s: that is the "
+                "directory of the input image %s, and the reconstruction is as "
+                "large as the image itself.  Set %s to a disposable location, "
+                "or pass --out.\n" % (d, src, SCRATCH_ENV))
+            sys.exit(1)
+    if need_bytes:
+        free = shutil.disk_usage(d).free
+        if free < need_bytes:
+            sys.stderr.write(
+                "scratch directory %s has %.1f GiB free, the reconstruction "
+                "needs %.1f GiB.  Set %s to a roomier location, or pass "
+                "--out.\n" % (d, free / 1073741824.0,
+                              need_bytes / 1073741824.0, SCRATCH_ENV))
+            sys.exit(1)
+    fd, path = tempfile.mkstemp(prefix="d245-", suffix=suffix, dir=d)
+    os.close(fd)
+    return path
+
+
 # ------------------------------------------------------------------ commands --
 def cmd_stats(args):
     counts, bytes_by_type = {}, {}
@@ -370,7 +450,9 @@ def cmd_replay(args):
 
 
 def cmd_verify(args):
-    tmp = args.out or (args.after + ".d245replay")
+    tmp = args.out or scratch_file(".d245replay", (args.before, args.after),
+                                   os.path.getsize(args.before))
+    print("reconstructing into %s" % tmp)
     applied, short, skipped = do_replay(args, tmp)
     print("replayed %d writes (%d short, %d failed/skipped)"
           % (applied, short, skipped))
@@ -408,7 +490,9 @@ def cmd_readcheck(args):
     """
     units = unit_map(args.log)
     ids, path = pick_units(units, args.unit)
-    tmp = args.out or (args.before + ".d245state")
+    tmp = args.out or scratch_file(".d245state", (args.before,),
+                                   os.path.getsize(args.before))
+    print("reconstructing into %s" % tmp)
     with open(args.before, "rb") as src, open(tmp, "wb") as dst:
         while True:
             chunk = src.read(1 << 22)
@@ -448,6 +532,8 @@ def cmd_readcheck(args):
                     bad.append((rec.seq, rec.offset, rec.length, rec.t_us))
     if not args.keep:
         os.unlink(tmp)
+    else:
+        print("(reconstructed image kept at %s)" % tmp)
     print("read records checked: %d (%d skipped, %.1f MiB hashed)"
           % (checked, skipped, hashed_bytes / 1048576.0))
     if checked == 0:
@@ -609,7 +695,9 @@ def main(argv):
     p.add_argument("--before", required=True, help="pre-run image")
     p.add_argument("--after", required=True, help="post-run image")
     p.add_argument("--unit", type=int, default=None)
-    p.add_argument("--out", default=None, help="keep the replay here")
+    p.add_argument("--out", default=None,
+                   help="build the replay at this exact path instead of a "
+                        "scratch file (see $" + SCRATCH_ENV + ")")
     p.add_argument("--keep", action="store_true")
     p.add_argument("--max-runs", type=int, default=50)
 
@@ -617,7 +705,9 @@ def main(argv):
             help="check logged reads against the reconstructed disk")
     p.add_argument("--before", required=True, help="pre-run image")
     p.add_argument("--unit", type=int, default=None)
-    p.add_argument("--out", default=None, help="keep the reconstruction here")
+    p.add_argument("--out", default=None,
+                   help="build the reconstruction at this exact path instead "
+                        "of a scratch file (see $" + SCRATCH_ENV + ")")
     p.add_argument("--keep", action="store_true")
     p.add_argument("--from-seq", type=int, default=0)
     p.add_argument("--to-seq", type=int, default=0)

@@ -146,6 +146,15 @@ pure-Python FNV-1a cannot chew through a multi-gigabyte capture; it falls back t
 Python (bound it with `--max-bytes` or a `--from-seq`/`--to-seq` window) if no
 compiler is available.
 
+Both `verify` and `readcheck` rebuild a whole disk image to compare against, so
+each run costs as much scratch space as the image is large. That copy goes to
+`$AMIBERRY_D245_SCRATCH` if set, else the checkout's gitignored `testdata/`,
+else `$TMPDIR` — and never into the directory of an input image, which is
+refused outright. `--before` is normally a pristine golden master in a shared
+image store, and the point of the scratch file is to leave that master alone.
+Pass `--out` to place the reconstruction somewhere specific, `--keep` to keep
+it; either way the path is printed before the work starts.
+
 ## Running a campaign under capture
 
 An intermittent fault needs many repetitions of the workload before it shows, so
