@@ -207,7 +207,7 @@ not execute here. Defect C was confirmed to exist in both variants
 (`cpummu30.cpp:2968` and `3416`); A and B were traced only through the variant the
 bench runs.
 
-## What 1.1d should do
+## The plan for 1.1d
 
 Ordered so that the cheapest disconfirming evidence comes first.
 
@@ -234,3 +234,106 @@ Ordered so that the cheapest disconfirming evidence comes first.
 5. **Only then** consider hardening candidate 3 (compile the bounds checks in
    unconditionally, or make the overflow a hard stop rather than a silent write). Doing
    it earlier would mask the high-water-mark measurement from step 1.
+
+## What 1.1d measured
+
+Steps 1–4 were carried out on 2026-07-25. The counters are `AMIBERRY_D245_MMUSTATS`
+(`src/d245_mmustats.cpp`); the workload is the standard D245 relink at 8 MB against
+the golden build image.
+
+### Phase 1 — counters on the unfixed code
+
+One capture-mode run: `--batch 1`, disk capture on, the probe's own
+`--stop-on-corrupt`. It stopped itself at round 4, the first corrupt one
+(box `sum -r` 59670 against a reference 44396; first differing byte at
+`0x1691a4`). Four rounds linked, 70,479 bus faults.
+
+Per round, as deltas between counter dumps:
+
+| round | verdict | faults | resumes | RTE replayed accesses | **B** re-faults | **A** re-faults |
+|---|---|---|---|---|---|---|
+| ref | — | 2,560 | 1,289 | 2,267 | 1 | 0 |
+| 1 | clean | 14,080 | 4,270 | 12,992 | **695** | 1 |
+| 2 | clean | 14,080 | 4,939 | 13,315 | 2 | 3 |
+| 3 | clean | 18,176 | 5,381 | 16,960 | **1,333** | 1 |
+| 4 | **corrupt** | 13,568 | 5,049 | 12,820 | 6 | 2 |
+
+Reading it defect by defect:
+
+* **C — FMOVEM restore: never executes.** Every FMOVEM counter is zero, in every
+  window and across the whole run, and stayed zero across a further ~1.65 M faults
+  in phase 2. The frame builder never once had the FMOVEM flag live, so the
+  broken restore is never reached. Whatever D245 is, it is not this. The rank-1
+  placement above was wrong, and for the reason the entry itself flagged: a
+  linker's address arithmetic is integer.
+* **A — multi-fault frame PC: reachable, but rare and flat.** 9 events in 70,479
+  faults, distributed 1/3/1/2 across the four rounds. No relationship to the
+  corrupt round.
+* **B — in-RTE retry access: very reachable, and it *anti*-correlates.** 2,037
+  events, 3.1 % of replayed accesses. But they arrive in bursts, and the bursts
+  land on the *clean* rounds: 695 and 1,333 in clean rounds 1 and 3, against 6 in
+  the corrupt round. The two heaviest B rounds produced byte-perfect output.
+* **Candidate 3 — `mmu030_ad[]` overflow: unreachable.** High-water marks are
+  `mmu030_idx` 4 and `mmu030_idx_done` 3, against a bound of
+  `MAX_MMU030_ACCESS` 9, in every run measured. No instruction on this workload
+  comes close to the unchecked write. Step 5 is unnecessary.
+
+Sanity of the instrumentation: `catch` equals `frame_a + frame_b` exactly
+(70,479 = 40,574 + 29,905), and the RTEs that performed no replayed access
+(70,478 − 65,646 = 4,832) match the prefetch-fault frame count (4,785) to within
+47 — a prefetch fault has no data access to replay, so those are the same
+population. The counters are counting what they claim to.
+
+**Phase-1 verdict: the CPU/MMU-defect hypothesis is weakened, not supported.**
+One of the three defects never runs at all; one runs at noise level; the third
+runs hard and does so most on the rounds that come out clean. The fourth suspect
+is out of reach by a factor of two. Nothing here names a mechanism for D245.
+
+### Phase 2 — the fixes, and the ablation
+
+All three were fixed anyway, on their own merits (three commits on
+`d245-writelog`). Then a 40-round rate run of the fixed build, and — because the
+existing pre-fix baselines were measured hours earlier in a different build
+directory — a matched pre-fix control immediately afterwards: same arm, same
+`.uae`, same golden, the same binary with only the three fix commits reverted.
+
+| run | corrupt / linked | rate |
+|---|---|---|
+| pre-fix, `control-8mb` 12:35 | 11 / 39 | 28 % |
+| pre-fix, `control-8mb-b2b` 13:31 | 7 / 20 | 35 % |
+| pre-fix, `rate-8mb` 13:47 | 9 / 20 | 45 % |
+| **pre-fix, matched control 19:36** | **23 / 39** | **59 %** |
+| **post-fix 19:02** | **22 / 40** | **55 %** |
+
+**The rate does not move**: 59 % → 55 %, z = −0.36. (The matched control also
+shows how wide this workload's run-to-run spread is — 28 % to 59 % pre-fix — and
+is the reason not to read the post-fix 55 % against the midday 28 %.)
+
+What makes this a real ablation rather than a change that did nothing: the fixes
+**did** measurably alter execution. Between the matched pair, total bus faults
+rose 21 % (748,544 → 903,902) and the share of in-RTE replayed accesses that
+fault again rose from 20.4 % to 34.9 %, while resumptions stayed level (246,919
+→ 245,956). That is the expected shape — with the frame correctly attributed the
+guest re-attempts the same access instead of being sent elsewhere, so genuine
+multi-fault sequences now run to completion. The emulator's paging behaviour
+changed substantially and the corruption rate did not follow it.
+
+It is also worth recording plainly, because it contradicts the "loud" prediction
+in the ranking above: the unfixed build built **142,365** mis-attributed frames
+across 39 rounds and the guest linked 16 of them byte-perfectly, with no fault
+reported. Defect B's mis-attribution is absorbed benignly by this guest at very
+high rates. Loudness was the reason A and B were ranked below C; the ranking was
+wrong about that too, and the right conclusion is simply that neither is D245.
+
+### Where that leaves D245
+
+All four candidates this comparison raised are now excluded as D245's mechanism:
+C never runs, candidate 3 is unreachable, and A and B survive a direct ablation
+with the rate unchanged. Candidate 4 — ordinal replay desync — remains
+undemonstrated; nothing found so far issues a different access sequence on
+re-run, and the resumption counters give no hint of one.
+
+The three fixes stay. They are correct, one of them is proven on real hardware in
+the sibling port, and they cost nothing on the common single-fault path. They are
+simply not the answer to this question. The remaining suspects are the ones the
+plan named for a null result: the linker's own computation and the guest's VM.
