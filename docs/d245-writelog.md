@@ -202,12 +202,77 @@ replayed all 515 120 writes onto the pre-run image and reproduced the post-run
 image byte for byte, and `readcheck` rehashed all 251 656 reads against the
 reconstruction with no mismatch.
 
+## A worked example: what one capture settled
+
+The workload was an SVR4 guest relinking its own ~1.4 MB kernel over and over on
+an emulated A3000 (WD33C93 + Commodore DMAC, one hardfile), each link compared
+byte for byte against a known-good link of the same tree. Some links come out
+corrupt. With 16 MB of motherboard RAM the fault is rare; with 8 MB it is
+frequent, so 8 MB is where a capture is affordable — and 8 MB was also the
+configuration the earlier, longer capture had *not* covered.
+
+A campaign was armed for 40 rounds and stopped at the first corrupt one, which
+was round 2. That is the whole point of stopping early: the replay window stays
+short. The capture was a single 31 MB segment — 152 s, 13 506 writes (26.1 MiB
+of payload), 53 469 reads, 13 506 DMA segment records.
+
+The three questions, in order:
+
+**Did the backing store apply the writes faithfully?** `verify` replayed all
+13 506 writes onto the pre-run image and reproduced the post-run image exactly.
+The backing-store path is therefore not a candidate for anything seen on disk in
+this run.
+
+**Did the read path ever hand the guest something the disk did not hold?**
+`readcheck` rehashed all 53 469 reads against the reconstruction: no mismatch.
+So the corrupt link's *inputs* came off the disk intact too — a stale read under
+memory pressure is ruled out, not merely unobserved.
+
+**Was the damage already in the payloads?** 64 of the kernel's 2 889 512-byte
+blocks differed from the known-good link. For all 64, the *corrupt* content is
+present in the payload of a round-2 write, at exactly the disk offset where the
+*correct* content had been present in a round-1 write. `region` on one such
+block shows the whole story in two lines — the block was written exactly twice
+in the entire run, once per round:
+
+```
+seq 61526  t= 91.870s  disk 0x1f6fd000 len 2048  sha1 be77b3cbdba3ec74   (round 1, clean)
+seq 73732  t=126.985s  disk 0x1f6fd000 len 2048  sha1 db9efe4b2655911a   (round 2, corrupt)
+```
+
+There is no third write to overwrite a good block with a bad one, and no missing
+write leaving a stale block behind. The emulator was handed the damage. The
+verdict is guest-side, and the capture is what makes that a measurement rather
+than an inference.
+
+`AMIBERRY_D245_LOG_DMA=1` closes the last gap upstream of `hdf_write()`. Every
+one of the 13 506 writes is immediately preceded by its own DMA record, each a
+single contiguous 2048-byte gather from one guest address, and every gather
+address lies inside the guest's RAM window. Nothing in the SCSI DMA path
+gathered from anywhere unexpected or re-arranged the bytes on the way in.
+
+Two details of the damage are worth recording because they show what the capture
+buys beyond the verdict. First, the guest's own symbol-level checks (`nm -u`
+empty, and the SVR4 kernel's own `checkunix`) passed on the corrupt link —
+byte comparison against a known-good link was the only arm that saw anything,
+which is exactly why the on-disk question had to be asked host-side. Second, the
+damage is sparse and structured, not a displaced block: 15 108 bytes differ
+across a 257 627-byte span, touching 6 077 32-bit words, and 6 074 of those
+words keep their most significant byte. Every touched word is therefore a value
+below 0x01000000 — an address-sized field in a table near the end of the file,
+holding *different* addresses rather than the same addresses moved.
+
 ## Caveats worth knowing before quoting a result
 
 * **Capture perturbs.** Every logged write costs a buffer copy and eventually a
   host write. If the behaviour under investigation is timing-sensitive, the act
   of capturing can change its frequency. Record the capture settings alongside
-  any rate you quote, and compare only like with like.
+  any rate you quote, and compare only like with like. How much it perturbs is
+  not predictable from the settings: with the same settings the worked example
+  above reproduced its fault on the second round, while a longer capture of the
+  same workload in a different guest-memory configuration ran its whole length
+  without one. A null result under capture is therefore weak evidence on its
+  own — it needs an uninstrumented run at the same cadence to mean anything.
 * **`hdf_write()` is a boundary, not an origin.** A payload that is already
   corrupt proves the damage predates the backing store; it does not by itself
   distinguish "the guest computed bad bytes" from "something upstream of
