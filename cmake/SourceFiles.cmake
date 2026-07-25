@@ -29,6 +29,7 @@ set(SOURCE_FILES
         src/cpu_thread.cpp
         src/crc32.cpp
         src/custom.cpp
+        src/d245_mmustats.cpp
         src/d245_writelog.cpp
         src/debug.cpp
         src/debugmem.cpp

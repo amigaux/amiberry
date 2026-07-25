@@ -36,6 +36,7 @@
 #include "newcpu.h"
 #include "debug.h"
 #include "cpummu030.h"
+#include "d245_mmustats.h"
 #include "savestate.h"
 
 // Prefetch mode and prefetch bus error: always flush and refill prefetch pipeline
@@ -2905,6 +2906,8 @@ void m68k_do_rte_mmu030 (uaecptr a7)
 	uae_u32 oc = get_long_mmu030(a7 + 0x14);
 	int idxsize = -1, idxsize_done = -1;
 
+	D245_MMU_COUNT(frame == 0xa ? D245M_RTE_A : D245M_RTE_B);
+
 	// Fetch last word, real CPU does it to allow OS bus handler to map
 	// the page if frame crosses pages and following page is not resident.
 	if (frame == 0xb)
@@ -2965,6 +2968,18 @@ void m68k_do_rte_mmu030 (uaecptr a7)
 
 		uae_u32 mmu030_fmovem_store_0 = 0;
 		uae_u32 mmu030_fmovem_store_1 = 0;
+		if (d245_mmu_on) {
+			// The frame's own flag is the one that says whether the two
+			// FMOVEM continuation longs below hold anything; the global is
+			// this RTE instruction's live state.  Count both, and the gap.
+			if (mmu030_state_1 & MMU030_STATEFLAG1_FMOVEM)
+				d245_mmu_ctr[D245M_FMOVEM_LOCAL_SET]++;
+			if (mmu030_state[1] & MMU030_STATEFLAG1_FMOVEM)
+				d245_mmu_ctr[D245M_FMOVEM_GLOBAL_SET]++;
+			if ((mmu030_state_1 & MMU030_STATEFLAG1_FMOVEM) &&
+			    !(mmu030_state[1] & MMU030_STATEFLAG1_FMOVEM))
+				d245_mmu_ctr[D245M_FMOVEM_LOST]++;
+		}
 		if (mmu030_state_1 & MMU030_STATEFLAG1_FMOVEM) {
 			mmu030_fmovem_store_0 = get_long_mmu030(a7 + 0x5c - (7 + 1) * 4);
 			mmu030_fmovem_store_1 = get_long_mmu030(a7 + 0x5c - (8 + 1) * 4);
@@ -3068,7 +3083,13 @@ void m68k_do_rte_mmu030 (uaecptr a7)
 		bool read = (ssw & MMU030_SSW_RW) != 0;
 		int size = (ssw & MMU030_SSW_SIZE_B) ? sz_byte : ((ssw & MMU030_SSW_SIZE_W) ? sz_word : sz_long);
 		int fc = ssw & MMU030_SSW_FC_MASK;
-			
+
+		// This access is performed inside the RTE.  If it faults, the run
+		// loop's CATCH sees the RTE's identity, not the resumed
+		// instruction's, so mark the window for the counter.
+		D245_MMU_COUNT(D245M_RTE_ACCESS);
+		d245_mmu_in_rte_access = 1;
+
 #if MMU030_DEBUG
 		if (mmu030_state[1] & MMU030_STATEFLAG1_MOVEM1) {
 			if (mmu030_state[1] & MMU030_STATEFLAG1_MOVEM2) {
@@ -3129,6 +3150,8 @@ void m68k_do_rte_mmu030 (uaecptr a7)
 				mmu030_idx_done++;
 			}
 		}
+
+		d245_mmu_in_rte_access = 0;
 
 #if MMU030_DEBUG
 		if (mmu030_idx >= MAX_MMU030_ACCESS) {

@@ -28,6 +28,7 @@
 #include "newcpu.h"
 #include "cpummu.h"
 #include "cpummu030.h"
+#include "d245_mmustats.h"
 #include "cputbl.h"
 #include "cpu_prefetch.h"
 #include "autoconf.h"
@@ -2999,8 +3000,10 @@ static void Exception_mmu030 (int nr, uaecptr oldpc)
 		Exception_build_stack_frame(oldpc, currpc, regs.mmu_ssw, vector_nr, 0x1);
 	} else if (nr == 2) {
 		if (mmu030_state[1] & MMU030_STATEFLAG1_LASTWRITE) {
+			d245_mmu_note_frame(0xA, regs.mmu_ssw);
 			Exception_build_stack_frame(oldpc, currpc, regs.mmu_ssw, vector_nr, 0xA);
 		} else {
+			d245_mmu_note_frame(0xB, regs.mmu_ssw);
 			Exception_build_stack_frame(oldpc, currpc, regs.mmu_ssw, vector_nr, 0xB);
 		}
 	} else if (nr == 3) {
@@ -6236,6 +6239,7 @@ static void m68k_run_mmu030 (void)
 
 	mmu030_opcode_stageb = -1;
 	mmu030_fake_prefetch = -1;
+	d245_mmu_stats_init();
 	check_halt();
 	while(!halt) {
 		check_debugger();
@@ -6244,6 +6248,7 @@ static void m68k_run_mmu030 (void)
 				int cnt;
 insretry:
 				regs.instruction_pc = m68k_getpc ();
+				d245_mmu_in_resume = 0;
 #if defined(CPU_i386) || defined(CPU_x86_64)
 				f.cznv = regflags.cznv;
 #else // we assume CPU_arm or CPU_AARCH64 here
@@ -6311,8 +6316,14 @@ insretry:
 					}
 					if (mmu030_retry && mmu030_opcode == -1)
 						goto insretry; // urgh
+
+					// Continuation point: the instruction below is being resumed
+					// mid-flight from its bus-fault frame, not started.
+					D245_MMU_COUNT(D245M_RESUME);
+					d245_mmu_in_resume = 1;
 				}
 
+				d245_mmu_in_resume = 0;
 				mmu030_opcode = -1;
 
 				if (!currprefs.cpu_cycle_exact) {
@@ -6342,6 +6353,8 @@ insretry:
 			}
 
 		} CATCH (prb) {
+
+			d245_mmu_note_catch();
 
 			if (mmu030_opcode == -1) {
 				// full prefetch fill access fault
