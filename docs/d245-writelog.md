@@ -284,11 +284,20 @@ buys beyond the verdict. First, the guest's own symbol-level checks (`nm -u`
 empty, and the SVR4 kernel's own `checkunix`) passed on the corrupt link —
 byte comparison against a known-good link was the only arm that saw anything,
 which is exactly why the on-disk question had to be asked host-side. Second, the
-damage is sparse and structured, not a displaced block: 15 108 bytes differ
-across a 257 627-byte span, touching 6 077 32-bit words, and 6 074 of those
-words keep their most significant byte. Every touched word is therefore a value
-below 0x01000000 — an address-sized field in a table near the end of the file,
-holding *different* addresses rather than the same addresses moved.
+damage is sparse and structured: 15 108 bytes differ across a 257 627-byte span,
+touching 6 077 32-bit words, and 6 074 of those words keep their most
+significant byte — every touched word is a value below 0x01000000, an
+address-sized field in a table near the end of the file.
+
+> **Later correction.** This paragraph originally read those surviving most
+> significant bytes as evidence that the words held *different* addresses rather
+> than the same addresses moved. That was wrong. The table holds addresses below
+> 0x01000000, so displacing it leaves the top byte zero either way and the
+> residue proves nothing about recomputation. The damage is in fact ten
+> byte-exact *displaced copies* of content from earlier in the same file, each
+> with its own displacement — which is why the whole-file alignment test that
+> was run found nothing. See `d245-damage-shape.md`, and reach for
+> `tools/d245-damage.py shape` before drawing conclusions from a raw diff.
 
 ## Caveats worth knowing before quoting a result
 
