@@ -6249,6 +6249,12 @@ static void m68k_run_mmu030 (void)
 insretry:
 				regs.instruction_pc = m68k_getpc ();
 				d245_mmu_in_resume = 0;
+				/* Nothing should own a fixup slot here: every handler that
+				 * takes one drops it on the way out, and the CATCH below
+				 * clears both.  If one survives, the next fault will restore
+				 * its value into an address register the entry no longer
+				 * describes. */
+				D245_MMU_ENTRY_CHECK(0);
 #if defined(CPU_i386) || defined(CPU_x86_64)
 				f.cznv = regflags.cznv;
 #else // we assume CPU_arm or CPU_AARCH64 here
@@ -6321,6 +6327,9 @@ insretry:
 					// mid-flight from its bus-fault frame, not started.
 					D245_MMU_COUNT(D245M_RESUME);
 					d245_mmu_in_resume = 1;
+					/* Same invariant on the resume path, where the RTE has
+					 * just run between the fault and this re-dispatch. */
+					D245_MMU_ENTRY_CHECK(1);
 				}
 
 				d245_mmu_in_resume = 0;

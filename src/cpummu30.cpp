@@ -1805,6 +1805,8 @@ static void mmu030fixupmod(uae_u8 data, int dir, int idx)
 	if (dir)
 		adj = -adj;
 	adj <<= (data >> 3) & 3;
+	if (d245_mmu_on)
+		d245_mmu_note_fixupmod(dir, idx, reg, adj, m68k_areg(regs, reg));
 	m68k_areg(regs, reg) += adj;
 	if (idx >= 0) {
 		struct mmufixup *m = &mmufixup[idx];

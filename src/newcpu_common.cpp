@@ -11,6 +11,7 @@
 #include "cpummu.h"
 #include "cpummu030.h"
 #include "cpu_prefetch.h"
+#include "d245_mmustats.h"
 
 int get_cpu_model(void)
 {
@@ -1663,10 +1664,16 @@ void Exception_build_68000_address_error_stack_frame(uae_u16 mode, uae_u16 opcod
 void cpu_restore_fixup(void)
 {
 	if (mmufixup[0].reg >= 0) {
+		if (d245_mmu_on)
+			d245_mmu_note_restore(0, mmufixup[0].reg & 15,
+				m68k_areg(regs, mmufixup[0].reg & 15), mmufixup[0].value);
 		m68k_areg(regs, mmufixup[0].reg & 15) = mmufixup[0].value;
 		mmufixup[0].reg = -1;
 	}
 	if (mmufixup[1].reg >= 0) {
+		if (d245_mmu_on)
+			d245_mmu_note_restore(1, mmufixup[1].reg & 15,
+				m68k_areg(regs, mmufixup[1].reg & 15), mmufixup[1].value);
 		m68k_areg(regs, mmufixup[1].reg & 15) = mmufixup[1].value;
 		mmufixup[1].reg = -1;
 	}

@@ -18,6 +18,17 @@
  * periodically with both a wall clock and a monotonic stamp so the series can
  * be lined up against a capture log or a harness round journal, and once more
  * at exit.
+ *
+ * A second, finer output is the EVENT LOG (AMIBERRY_D245_MMUEVENTS).  Counters
+ * say how often a path ran; they cannot say what it did.  The address-register
+ * fixup path is one where the value matters more than the frequency: it writes
+ * a saved longword back into an address register on every fault resume, and a
+ * saved value that belongs to an earlier point in a copy loop would rewind that
+ * pointer by an arbitrary multiple of the operand size.  The event log records
+ * the register, the value before, the value written and their difference, so a
+ * rewind can be compared numerically against the displacement measured in the
+ * damaged output (docs/d245-damage-shape.md).  It shares the counters' clock
+ * and is likewise inert unless its own environment variable is set.
  */
 
 #ifndef AMIBERRY_D245_MMUSTATS_H
@@ -53,10 +64,32 @@ enum d245_mmu_counter {
 	D245M_FMOVEM_LOST,        /* frame says present, global says no: the
 	                           * restore silently writes zeros               */
 
+	/* --- the address-register fixup path --- */
+	D245M_FIXUP_FAULT,        /* fixup entries adjusted when a fault framed  */
+	D245M_FIXUP_RTE,          /* ...and re-adjusted when its RTE resumed     */
+	D245M_RESTORE,            /* entries written back by cpu_restore_fixup   */
+	D245M_RESTORE_MOVED,      /* ...of those, ones that changed the register */
+	D245M_RESTORE_FAR,        /* ...ones that moved it by more than one
+	                           * operand (>4 bytes): a rewind, not a fixup   */
+	D245M_FIXUP_LEAK,         /* fixup entries still live at instruction
+	                           * entry - a leftover from an earlier
+	                           * instruction, i.e. proven mis-attribution    */
+
+	/* --- MOVEM, which is what a 68k bcopy is built from --- */
+	D245M_MOVEM_FAULT,        /* bus-fault frames built mid-MOVEM            */
+	D245M_MOVEM_FAULT_PI,     /* ...of those, with an (An)+ operand          */
+	D245M_MOVEM_FAULT_PD,     /* ...with a -(An) operand                     */
+
+	/* --- frame-field aliasing --- */
+	D245M_WB3_STALE,          /* a frame built while mmu030_state[2] already
+	                           * carried a previous wb3_status in its high
+	                           * byte, which the builder ORs into            */
+
 	D245M_COUNT
 };
 
 extern int d245_mmu_on;
+extern int d245_mmu_ev_on;
 extern uae_u64 d245_mmu_ctr[D245M_COUNT];
 
 /* Set while an instruction resumed by an RTE is being re-dispatched, and while
@@ -80,6 +113,31 @@ void d245_mmu_note_catch(void);
 /* Write one row of counters.  `reason` is recorded with it. */
 void d245_mmu_dump(const char *reason);
 
+/* cpu_restore_fixup() is about to write `after` into address register `reg`,
+ * which currently holds `before`.  `slot` is the mmufixup index.  This is the
+ * one place a saved pointer value re-enters the register file, so it is where
+ * a stale save becomes a wrong pointer. */
+void d245_mmu_note_restore(int slot, int reg, uae_u32 before, uae_u32 after);
+
+/* mmu030fixupmod() adjusted address register `reg` by `adj`; `dir` is 0 for the
+ * adjustment made while framing a fault and 1 for the one made while resuming
+ * from it.  These should cancel exactly. */
+void d245_mmu_note_fixupmod(int dir, int slot, int reg, int adj, uae_u32 before);
+
+/* At least one mmufixup entry was live when an instruction started.  `resumed`
+ * distinguishes a fresh dispatch from an RTE-resumed one.  Reads mmufixup[]
+ * itself so the caller stays a bare predicate. */
+void d245_mmu_note_leak(int resumed);
+
 #define D245_MMU_COUNT(ev) do { if (d245_mmu_on) d245_mmu_ctr[ev]++; } while (0)
+
+/* An instruction is starting; both fixup slots should be free.  Kept inline so
+ * that the common case costs two loads and a not-taken branch - this one sits
+ * on the per-instruction path, not the per-fault path. */
+#define D245_MMU_ENTRY_CHECK(resumed) \
+	do { \
+		if (d245_mmu_on && (mmufixup[0].reg >= 0 || mmufixup[1].reg >= 0)) \
+			d245_mmu_note_leak(resumed); \
+	} while (0)
 
 #endif /* AMIBERRY_D245_MMUSTATS_H */

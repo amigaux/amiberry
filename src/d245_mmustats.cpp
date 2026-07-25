@@ -30,6 +30,7 @@
 #include <cstdlib>
 
 int d245_mmu_on = 0;
+int d245_mmu_ev_on = 0;
 uae_u64 d245_mmu_ctr[D245M_COUNT];
 int d245_mmu_in_resume = 0;
 int d245_mmu_in_rte_access = 0;
@@ -52,10 +53,24 @@ const char *const ctr_name[D245M_COUNT] = {
 	"fmovem_local_set",
 	"fmovem_global_set",
 	"fmovem_lost",
+	"fixup_fault",
+	"fixup_rte",
+	"restore",
+	"restore_moved",
+	"restore_far",
+	"fixup_leak",
+	"movem_fault",
+	"movem_fault_pi",
+	"movem_fault_pd",
+	"wb3_stale",
 };
 
 bool init_done = false;
 FILE *out = nullptr;
+FILE *evout = nullptr;
+uae_u64 evrow_written = 0;
+uae_u64 evrow_max = 4000000;
+unsigned evrow_since_flush = 0;
 int idx_hw = -1;          /* high-water mark of mmu030_idx at fault time      */
 int idx_done_hw = -1;     /* ...and of mmu030_idx_done: candidate-3 evidence  */
 unsigned since_check = 0;
@@ -74,6 +89,39 @@ uae_u64 mono_us(void)
 		std::chrono::steady_clock::now() - t0).count();
 }
 
+/* One event row.  The columns are fixed across every event kind so the file
+ * loads as a single table; a column that does not apply to a kind is 0. */
+void ev_row(const char *kind, int slot, int reg, uae_u32 before, uae_u32 after,
+        uae_s64 delta, uae_u32 extra)
+{
+	if (!evout)
+		return;
+	if (evrow_written >= evrow_max) {
+		fclose(evout);
+		evout = nullptr;
+		d245_mmu_ev_on = 0;
+		write_log(_T("d245: MMU event log hit its %llu-row cap, closed\n"),
+			(unsigned long long)evrow_max);
+		return;
+	}
+	evrow_written++;
+	fprintf(evout, "%llu,%s,%d,%d,%u,%u,%lld,%08x,%04x,%04x,%04x,%04x,%d,%d,%u\n",
+		(unsigned long long)mono_us(), kind, slot, reg,
+		(unsigned)before, (unsigned)after, (long long)delta,
+		(unsigned)regs.instruction_pc,
+		(unsigned)(mmu030_opcode < 0 ? 0xffff : (mmu030_opcode & 0xffff)),
+		(unsigned)(mmu030_state[0] & 0xffff),
+		(unsigned)(mmu030_state[1] & 0xffff),
+		(unsigned)(mmu030_state[2] & 0xffff),
+		mmu030_idx, mmu030_idx_done, (unsigned)extra);
+	/* Flushing every row would dominate the cost of the cheap events; a hard
+	 * kill can lose at most this many. */
+	if (++evrow_since_flush >= 512) {
+		evrow_since_flush = 0;
+		fflush(evout);
+	}
+}
+
 void dump_at_exit(void)
 {
 	d245_mmu_dump("exit");
@@ -81,7 +129,13 @@ void dump_at_exit(void)
 		fclose(out);
 		out = nullptr;
 	}
+	if (evout) {
+		fflush(evout);
+		fclose(evout);
+		evout = nullptr;
+	}
 	d245_mmu_on = 0;
+	d245_mmu_ev_on = 0;
 }
 
 } /* namespace */
@@ -123,6 +177,33 @@ void d245_mmu_stats_init(void)
 	atexit(dump_at_exit);
 	write_log(_T("d245: 68030 MMU fault counters to %s every %us\n"), path, dump_secs);
 	d245_mmu_dump("start");
+
+	/* The event log is a second opt-in on top of the counters, because it is
+	 * the counters that make it readable: an event stream with no denominator
+	 * says nothing about whether what it shows is rare. */
+	const char *evpath = getenv("AMIBERRY_D245_MMUEVENTS");
+	if (!evpath || !*evpath)
+		return;
+
+	const char *evmax = getenv("AMIBERRY_D245_MMUEVENTS_MAX");
+	if (evmax && *evmax) {
+		long long v = atoll(evmax);
+		if (v >= 1000 && v <= 200000000LL)
+			evrow_max = (uae_u64)v;
+	}
+
+	evout = fopen(evpath, "w");
+	if (!evout) {
+		write_log(_T("d245: cannot open MMU event file '%s' - events disabled\n"), evpath);
+		return;
+	}
+	fprintf(evout, "#d245-mmuevents v1 pid=%d max_rows=%llu\n",
+		(int)getpid(), (unsigned long long)evrow_max);
+	fprintf(evout, "#fields mono_us,kind,slot,reg,before,after,delta,"
+		"instruction_pc,opcode,state0,state1,state2,idx,idx_done,extra\n");
+	fflush(evout);
+	d245_mmu_ev_on = 1;
+	write_log(_T("d245: 68030 MMU fixup events to %s\n"), evpath);
 }
 
 void d245_mmu_dump(const char *reason)
@@ -159,6 +240,32 @@ void d245_mmu_note_frame(int format, uae_u32 ssw)
 		 * continuation state, so a restore that drops it loses something. */
 		if (mmu030_state[1] & MMU030_STATEFLAG1_FMOVEM)
 			d245_mmu_ctr[D245M_FMOVEM_BUILT]++;
+
+		/* The frame builder ORs regs.wb3_status into the high byte of
+		 * mmu030_state[2], and the RTE restores that word into the global
+		 * whole.  A second fault in the same instruction therefore ORs the
+		 * new wb3_status onto the surviving old one. */
+		if (mmu030_state[2] & 0xff00) {
+			d245_mmu_ctr[D245M_WB3_STALE]++;
+			if (d245_mmu_ev_on)
+				ev_row("wb3stale", -1, -1, mmu030_state[2] >> 8,
+					regs.wb3_status, 0, ssw);
+		}
+	}
+
+	/* MOVEM is the one memory-to-memory loop the guest's bcopy is built from,
+	 * and the one operand form that gets no mmufixup entry at all: its
+	 * continuation is the mmu030_state[0] transfer counter instead. */
+	if (mmu030_state[1] & MMU030_STATEFLAG1_MOVEM1) {
+		d245_mmu_ctr[D245M_MOVEM_FAULT]++;
+		/* EA mode lives in bits 5..3 of the MOVEM opcode either way round. */
+		int eamode = mmu030_opcode < 0 ? -1 : ((mmu030_opcode >> 3) & 7);
+		if (eamode == 3)
+			d245_mmu_ctr[D245M_MOVEM_FAULT_PI]++;
+		else if (eamode == 4)
+			d245_mmu_ctr[D245M_MOVEM_FAULT_PD]++;
+		if (d245_mmu_ev_on)
+			ev_row("movem", -1, eamode, mmu030_state[0], format, 0, ssw);
 	}
 
 	/* Access-slot high-water marks.  mmu030_ad[] has MAX_MMU030_ACCESS entries
@@ -198,4 +305,62 @@ void d245_mmu_note_catch(void)
 	/* The fault left m68k_do_rte_mmu030 by longjmp, so nothing there will
 	 * clear this. */
 	d245_mmu_in_rte_access = 0;
+}
+
+void d245_mmu_note_restore(int slot, int reg, uae_u32 before, uae_u32 after)
+{
+	if (!d245_mmu_on)
+		return;
+
+	d245_mmu_ctr[D245M_RESTORE]++;
+
+	/* Signed, because the direction says which way the pointer moved: a
+	 * postincrement operand that was undone reads +size, a predecrement one
+	 * -size.  Anything whose magnitude exceeds one operand is not a fixup at
+	 * all - it is a jump back to where the register stood at some earlier
+	 * point, which is the shape the damaged output has. */
+	uae_s64 delta = (uae_s64)(uae_s32)before - (uae_s64)(uae_s32)after;
+	if (delta) {
+		d245_mmu_ctr[D245M_RESTORE_MOVED]++;
+		if (delta > 4 || delta < -4)
+			d245_mmu_ctr[D245M_RESTORE_FAR]++;
+	}
+
+	if (d245_mmu_ev_on)
+		ev_row("restore", slot, reg, before, after, delta, d245_mmu_in_resume);
+}
+
+void d245_mmu_note_fixupmod(int dir, int slot, int reg, int adj, uae_u32 before)
+{
+	if (!d245_mmu_on)
+		return;
+
+	d245_mmu_ctr[dir ? D245M_FIXUP_RTE : D245M_FIXUP_FAULT]++;
+
+	if (d245_mmu_ev_on)
+		ev_row(dir ? "fixrte" : "fixflt", slot, reg, before,
+			before + (uae_u32)adj, adj, (uae_u32)dir);
+}
+
+void d245_mmu_note_leak(int resumed)
+{
+	if (!d245_mmu_on)
+		return;
+
+	/* Loud on purpose.  A live entry here means the previous instruction left
+	 * one behind: the next fault will write ITS saved value into an address
+	 * register that no longer has anything to do with it.  Both slots are
+	 * reported, with the register the entry names and the value it holds, so
+	 * the rewind it would cause can be computed directly. */
+	for (int i = 0; i < 2; i++) {
+		if (mmufixup[i].reg < 0)
+			continue;
+		d245_mmu_ctr[D245M_FIXUP_LEAK]++;
+		if (d245_mmu_ev_on)
+			ev_row("leak", i, mmufixup[i].reg & 15,
+				m68k_areg(regs, mmufixup[i].reg & 15), mmufixup[i].value,
+				(uae_s64)(uae_s32)m68k_areg(regs, mmufixup[i].reg & 15) -
+					(uae_s64)(uae_s32)mmufixup[i].value,
+				(uae_u32)((mmufixup[i].reg & 0xff00) | (resumed ? 1 : 0)));
+	}
 }
