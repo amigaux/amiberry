@@ -146,6 +146,62 @@ pure-Python FNV-1a cannot chew through a multi-gigabyte capture; it falls back t
 Python (bound it with `--max-bytes` or a `--from-seq`/`--to-seq` window) if no
 compiler is available.
 
+## Running a campaign under capture
+
+An intermittent fault needs many repetitions of the workload before it shows, so
+the usual shape is one long unattended run under one capture. Three artefacts
+have to survive that run together, because the analysis needs all three:
+
+| keep | why |
+|---|---|
+| the pre-run image | `--before`: the replay has no starting state without it |
+| the post-run image | `--after`: what the replay is compared against |
+| every `.d245w` segment | the replay needs all of them, ordered by sequence number |
+
+Boot from a *copy* of the image. The run has to be free to mutate what it boots —
+that mutation is precisely what `verify` checks — so the pristine original stays
+out of the emulator's hands and doubles as the `--before` image.
+
+Settings that hold up for hours:
+
+```sh
+export AMIBERRY_D245_LOG=/path/to/capture/log
+export AMIBERRY_D245_LOG_DMA=1        # guest addresses behind each write
+export AMIBERRY_D245_LOG_READS=hash   # cheap enough to leave on all run
+export AMIBERRY_D245_LOG_SEGMB=512    # rotate every 512 MB
+amiberry -G -f config.uae             # env is read once, at the first transfer
+```
+
+Budget disk from what the guest writes, not from how long the run lasts. A
+repeated native-compile-and-link workload measured ~7.4 MB of capture per
+iteration with these settings: 996 MB of write payload plus 474 MB of read
+records over 200 iterations, in three segments. `READS=full` replaces those
+64-byte read records with the bytes themselves, which for a build workload is
+the same order again as the write volume — use it only for a short, targeted
+window.
+
+Rotation is by size, so a segment boundary means nothing; the analyser stitches
+segments together and orders everything by the global sequence number. The
+guest's own units of work are recoverable instead from the stream: point
+`marks --grep` at whatever progress or log file the workload writes to the same
+disk, and its sequence numbers partition the run.
+
+Tear the emulator down however the harness normally does. The two-second flush
+bounds what a hard kill costs, and a half-written trailing record is dropped by
+the analyser rather than read as data. Then, with the run over:
+
+```sh
+tools/d245-writelog.py stats  capture/log            # sanity: records, time span
+tools/d245-writelog.py verify capture/log --before pristine.hdf --after booted.hdf
+```
+
+An exact `verify` clears the backing-store path for the whole run and moves the
+question upstream, to what the guest handed `hdf_write()` — which is what `match`
+and `region` are for. Both scale: on that 200-iteration capture, `verify`
+replayed all 515 120 writes onto the pre-run image and reproduced the post-run
+image byte for byte, and `readcheck` rehashed all 251 656 reads against the
+reconstruction with no mismatch.
+
 ## Caveats worth knowing before quoting a result
 
 * **Capture perturbs.** Every logged write costs a buffer copy and eventually a
