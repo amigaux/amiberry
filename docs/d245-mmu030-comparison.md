@@ -1,0 +1,236 @@
+# The 68030 MMU under demand paging: what the bench actually runs
+
+Written while chasing D245 — an emulation-only corruption of a linker's output that
+appears only when the guest is paging. This note records which 68030 MMU code path
+the bench engages, and compares it against a sibling 68030 PMMU emulator of the same
+UAE lineage whose demand-paging bugs were root-caused on real Amiga Unix hardware.
+
+Nothing here is a fix. It is the map that says where to look.
+
+## What the bench engages
+
+The bench profile is a 68030 with a 68030 MMU, `cpu_compatible=false`,
+`cpu_cycle_exact=false`, `cachesize=0` (no JIT), `cpu_data_cache=false`. That
+selects, in order:
+
+| step | result | where |
+|---|---|---|
+| run loop | `m68k_run_mmu030` | `newcpu.cpp:6966` selects it; body at `newcpu.cpp:6232` |
+| instruction table | mode 5 → `op_smalltbl_32` | `build_cpufunctbl`, `newcpu.cpp:1890`+ |
+| generated handlers | `cpuemu_32.cpp` (`op_XXXX_32_ff`) | `x_cp_*` bound to `*_mmu030_state`, `newcpu.cpp:306` |
+| fault → frame | `Exception_mmu030` → `Exception_build_stack_frame` | `newcpu.cpp:2972`, `newcpu_common.cpp` case `0xA`/`0xB` |
+| resume | `m68k_do_rte_mmu030` | `cpummu30.cpp:2890` |
+
+None of the `cpu_compatible` (`*_mmu030c_*`) variants run here.
+
+### How a page fault is resumed
+
+Worth stating plainly, because two of the defects below are only visible once it is.
+
+Each memory access an instruction makes is numbered. `mmu030_idx` counts accesses in
+the current attempt; `mmu030_idx_done` counts how many completed before the fault, and
+their values live in `mmu030_ad[]` (`cpummu030.h:284`-`318`). On a fault the run loop's
+`CATCH` (`newcpu.cpp:6344`) restores the condition codes, undoes any `(An)+`/`-(An)`
+side effect via `cpu_restore_fixup()`, and builds a 68030 bus-fault frame carrying that
+progress state in the frame's internal-register fields.
+
+When the guest's handler executes `RTE`, `m68k_do_rte_mmu030` reloads the progress
+state, performs the access that faulted, and sets `mmu030_retry`. Control returns into
+the **inner retry loop** at `newcpu.cpp:6285`, which re-dispatches the *original*
+faulting instruction — accesses below `mmu030_idx_done` replay their recorded values
+instead of touching memory, so the instruction resumes rather than restarts.
+
+The inner loop is entered only this way: `mmu030_retry = true` is set in
+`m68k_do_rte_mmu030` and nowhere else (`cpummu30.cpp:2916`).
+
+Nine slots sound too few for that — a `MOVEM` moves sixteen registers, and a
+double memory-indirect `MOVE` fetches eleven instruction words. Two escapes keep
+the count down, and knowing them is what makes the ranking below possible:
+
+* `MOVEM` never uses `mmu030_ad[]`. It records a *register counter* in
+  `mmu030_state[0]` and re-runs its loop skipping transfers below it
+  (`cpuemu_32.cpp:18631`-`18655`).
+* Effective-address computation does not consume slots either. `get_disp_ea_020_mmu030`
+  performs its extension-word fetches and any memory-indirect read, then **rewinds**
+  `mmu030_idx` and `mmu030_idx_done` to their entry values and stores just the
+  computed address in `mmu030_disp_store[idx]`, with a flag in `mmu030_state[1]` and
+  the PC advance in `mmu030_state[2]` (`cpummu30.cpp:3173`, `3223`-`3225`). The
+  replay path returns that address and re-advances the PC without touching the index
+  at all (`3168`-`3171`), so both paths leave `mmu030_idx` where they found it.
+
+What is left to record is the opcode word and the operand accesses — a handful.
+
+## Comparison against the sibling 68030 PMMU port
+
+The sibling emulator is a UAE-derived 68030 PMMU that boots Amiga Unix on real
+hardware, and states its own provenance as this codebase's v5.6.0 core (= WinUAE
+4.4.0). Its thirteen MMU commits are therefore directly comparable. The dominant
+finding is structural: that port had **stripped the format-`$B` frame builder down to
+storing zeros**, and most of its campaign was putting upstream back. Those are not
+defects here — this tree still has the upstream code.
+
+| # | sibling fix | what it restored/changed | here? | evidence |
+|---|---|---|---|---|
+| 1 | `Exception(2)` must use the engine's SSW/fault address; frame `0x14` = opcode, `0x18` = pending write; `mmufixup[2]`; MMU reset on CPU reset | upstream | **present** | `newcpu.cpp:3000`-`3005` picks `$A`/`$B` by `LASTWRITE` and stacks `regs.mmu_ssw`; `newcpu_common.cpp:1583` `regs.wb3_data`; `newcpu.cpp:143` `mmufixup[2]`; `newcpu.cpp:3712` `mmu030_reset` |
+| 2a | IACK autovector must not walk user page tables | new | **n/a** | `iack_cycle` returns before any memory access for `cpu_model >= 68020` (`newcpu.cpp:2754`) |
+| 2b | MOVES `(An)+` write handlers advanced PC before the faulting store | consequence of their simplified frame | **n/a** | advancing PC before a last write is *correct* here: `$A` means the instruction is complete but for the write, and the write is replayed by the RTE with `mmu030_retry=false` (`cpummu30.cpp:3134`). No restart, so nothing to roll back |
+| 2c | bitfield ops bypassed the PMMU | new | **n/a** | `x_get_bitfield`/`x_put_bitfield` (`newcpu_common.cpp:338`) go through `x_cp_get_*`, bound to `*_mmu030_state` at `newcpu.cpp:306` |
+| 3 | roll back MOVES `(An)+` on a write fault | consequence of 2b | **n/a** | as 2b; `cpu_restore_fixup()` here is real (`newcpu_common.cpp:1663`), not a stub |
+| 4 | restart faulting `(An)` writes from instruction-start PC | consequence of 2b | **n/a** | their blanket "always rebuild from instruction start" would be *wrong* here — it would break the `$A` last-write case |
+| 5 | stage-B address field stacked 0 for instruction faults | upstream | **present, and stronger** | `newcpu_common.cpp:1562` stacks a tracked `mm030_stageb_address`, not a reused fault address |
+| 6 | prefetch-fault sentinel (`ps` bit 31) and opcode slot | upstream | **present** | `newcpu_common.cpp:1555` sets bit 31 when `mmu030_opcode == -1`; `1586` stacks `mmu030_opcode` for `$B`, `regs.irc` for `$A` |
+| 7 | full `$B` frame storage — `mmu030_ad[]`, the `0x36` index word, `mmu030_state[]`, `disp_store[]` | upstream | **present** | `newcpu_common.cpp:1508`-`1544` |
+| 8 | gate `$A` restart by PC advance; `$A` `0x08` = `mmu030_state[1]`; real `cpu_restore_fixup` | mix of upstream + consequence of their restart model | **present / n/a** | `0x08` = `regs.wb2_address` at `newcpu_common.cpp:1599`; `cpu_restore_fixup` real at `1663`. The restart gate is moot — `$A` never restarts here |
+| 9 | PMOVE config exception no longer also raises F-line (upstream `a333766b`, post-4.4.0) | upstream, newer than 4.4.0 | **present** | `mmu_op30_pmove` already returns `int` tri-state (`cpummu30.cpp:337`, `cpummu030.h:72`) |
+| 10 | diagnostics only | — | **n/a** | the sibling's own ledger marks it drop |
+| 11 | **multi-fault continuation corrupts the frame PC** | genuine | **DEFECT PRESENT** | see A below |
+| 12 | scope-gating of their own changes | — | **n/a** | |
+| 13 | **in-RTE retry-access re-fault mis-attributes the frame** | genuine | **DEFECT PRESENT** | see B below |
+
+So of thirteen, eleven are already-present upstream code or artefacts of the sibling's
+simplified frame. **Two describe defects this tree still has**, and both are in the
+multi-fault path — the one part of the machinery the sibling reached only after its
+frame builder was complete, i.e. the part its campaign explored *beyond* upstream.
+
+A third defect was found here independently and has no sibling counterpart (C).
+
+## The defects
+
+### A. A second fault in one instruction frames the wrong PC
+
+`regs.instruction_pc` is sampled once per *instruction*, at the outer loop
+(`newcpu.cpp:6245`):
+
+```c
+insretry:
+    regs.instruction_pc = m68k_getpc ();
+```
+
+The inner retry loop (`newcpu.cpp:6285`-`6314`) re-dispatches the resumed instruction
+without re-sampling it. But the inner loop is only ever reached *through an RTE* — so
+by then `regs.instruction_pc` holds the PC of the guest's `RTE` instruction, in the
+kernel's fault handler, not the PC of the instruction being resumed.
+
+If the resumed instruction faults again — a `MOVEM` crossing into a second
+not-yet-resident page is the canonical case — the `CATCH` does
+`m68k_setpci(regs.instruction_pc)` (`newcpu.cpp:6363`) and `Exception_mmu030` stacks
+`m68k_getpc()` as the frame PC (`newcpu.cpp:2974`, `newcpu_common.cpp:1608`). The
+second frame therefore carries a *kernel* PC with the faulting task's *user* SR. When
+the guest RTEs from it, the process resumes at a kernel address in user mode.
+
+The `LASTWRITE` (`$A`) case is unaffected: those handlers assign
+`regs.instruction_pc = m68k_getpci()` themselves before the final store, and `$A`
+never re-enters the inner loop.
+
+Fix shape: re-sample at the continuation point, after the `goto insretry` guard —
+`regs.instruction_pc = m68k_getpc();`. At that point the PC is the one
+`m68k_do_rte_mmu030` restored from the frame, i.e. the resumed instruction's own.
+
+### B. The in-RTE retry access re-faults under the RTE's identity
+
+`m68k_do_rte_mmu030` performs the faulted access *inside* the RTE
+(`cpummu30.cpp:3058`-`3125`), after `m68k_setpci(pc)` at `3051`. If that access faults
+again — the page is still not resident — the frame is rebuilt while:
+
+* `regs.instruction_pc` is still the RTE's (defect A, one level earlier), and
+* `regs.opcode`/`regs.irc` are still `0x4E73`, because the inner loop assigns
+  `regs.opcode = regs.irc = mmu030_opcode` at `newcpu.cpp:6286` for the RTE's own
+  dispatch and `m68k_do_rte_mmu030` never re-points them.
+
+`regs.irc` is what the `$A` builder stacks in the opcode slot
+(`newcpu_common.cpp:1588`), so an `$A` rebuild here records `RTE` as the faulting
+instruction. Fixing A alone does not cover this, because A's re-sample runs only after
+the RTE handler returns.
+
+Fix shape: immediately after `m68k_setpci(pc)`, add `regs.instruction_pc = pc;` and
+`regs.opcode = regs.irc = mmu030_opcode;` (already restored from the frame above).
+Both `m68k_do_rte_mmu030` and the `mmu030c` twin (`cpummu30.cpp:3320`) need it.
+
+### C. FMOVEM continuation state is saved but never restored
+
+The `$B` builder stashes `mmu030_fmovem_store[0..1]` in the last two access slots when
+the live state says the faulting instruction was an FMOVEM (`newcpu_common.cpp:1521`) —
+correct, the state is live at fault time. The reader guards the matching load on the
+*global* `mmu030_state[1]` instead of the frame-local `mmu030_state_1` it read two
+lines earlier (`cpummu30.cpp:2968`, and identically at `3416`):
+
+```c
+uae_u32 mmu030_state_1 = get_word_mmu030(a7 + 0x32);   /* 2961: the frame's value */
+...
+if (mmu030_state[1] & MMU030_STATEFLAG1_FMOVEM) {      /* 2968: the global's value */
+```
+
+The globals are zeroed at the top of every instruction (`newcpu.cpp:6254`), and the
+instruction executing here is the guest's `RTE`, which sets no FMOVEM flag. The test is
+therefore always false and `mmu030_fmovem_store[]` always restores as zero: a faulted
+FMOVEM resumes with its register/address continuation state lost. One-word fix —
+`mmu030_state_1`.
+
+## Ranking these against the D245 signature
+
+D245's signature is unusually restrictive: thousands of address-sized words holding
+*wrong values* in a linker's output, the guest's own checkers pass, and nothing faults.
+Silence is the discriminator, and it is what makes the ranking uncomfortable.
+
+| rank | candidate | fit | reasoning |
+|---|---|---|---|
+| 1 | **C — FMOVEM restore** | silent, but narrow | The only confirmed defect whose failure mode is *wrong data with no exception*. Against it: the guest must execute an FMOVEM that faults, which on this workload means FP context save/restore, and a linker's address arithmetic is integer. Cheap to fix regardless |
+| 2 | **A / B — multi-fault frame attribution** | severe, but loud | Confirmed present, and confirmed reachable in a sibling under the same OS and the same workload class (fork/exec + stack growth). But the failure mode is a user process resuming at a kernel address — SIGSEGV/SIGBUS, which the guest reports. D245 reports nothing. These cannot *be* D245 unless a benign landing exists |
+| 3 | `mmu030_ad[]` overflow | silent if reachable | `newcpu_common.cpp:1511` writes `mmu030_ad[mmu030_idx_done]` and `1513` stacks `mmu030_idx_done + 1` longs, both unchecked: the bounds tests at `1504` and `cpummu30.cpp:3128` are inside `#if MMU030_DEBUG`, and `MMU030_DEBUG` is `0` (`cpummu030.h:4`). The array is 10 entries and is immediately followed by `ismoves030, islrmw030` (`cpummu30.cpp:80`-`81`) — flags that decide MOVES and locked-RMW semantics. An overflow would corrupt them silently. **Reachability is unproven**: no instruction has been shown to exceed nine tracked accesses before faulting |
+| 4 | ordinal replay desync | silent if reachable | Replay is by access *ordinal*, not address (`cpummu030.h:284`). Any path where a resumed instruction issues a different sequence of accesses than its first attempt would feed a recorded value to the wrong operand. Nothing found that does this — the `CATCH` restores flags and undoes fixups, so the re-run should be deterministic — but it is the shape that would produce exactly D245's symptom |
+
+The honest reading: **the CPU/MMU hypothesis is not confirmed by this comparison.** The
+frame machinery here is the complete upstream implementation, not the stripped one the
+sibling had to rebuild, and the two defects the sibling found beyond upstream have a
+loud signature that D245 lacks. Candidates 3 and 4 fit the signature but have no
+demonstrated trigger.
+
+## Limits of this comparison
+
+Two, both worth knowing before trusting the table.
+
+*Upstream history was not consulted.* This checkout is a shallow clone, so
+`git log` over the MMU sources reaches back only a handful of commits and cannot
+say when any of the code above arrived, or whether a later upstream release
+changed it. Every "present" verdict is a reading of the current source, not of
+history. There is one direct sign that this tree is ahead of the 4.4.0 baseline
+the sibling names: `mmu_op30_pmove` already returns the tri-state `int`
+(`cpummu30.cpp:337`) that upstream introduced *after* 4.4.0 to stop an MMU
+configuration exception also raising an F-line. So "we are at 4.4.0" is a floor,
+not a description, and defect A and B should be re-checked against current
+upstream before being fixed here — an upstream fix, if one exists, is the better
+thing to take.
+
+*Only the non-`cpu_compatible` path was audited in depth.* The bench does not set
+`cpu_compatible`, so `m68k_do_rte_mmu030c` and the `*_mmu030c_state` accessors do
+not execute here. Defect C was confirmed to exist in both variants
+(`cpummu30.cpp:2968` and `3416`); A and B were traced only through the variant the
+bench runs.
+
+## What 1.1d should do
+
+Ordered so that the cheapest disconfirming evidence comes first.
+
+1. **Instrument before fixing.** Add counters, behind the existing opt-in env-var
+   pattern, for: entries into the inner retry loop; second-and-later faults within one
+   instruction; in-RTE retry-access re-faults; `mmu030_idx_done` high-water mark; and
+   FMOVEM faults. One capture run answers, for a few lines of code and no risk,
+   whether any of these paths is taken during a D245 round at all. If the multi-fault
+   counters read zero across a corrupting round, A and B are excluded as D245 causes
+   (they remain worth fixing) and the high-water mark settles candidate 3.
+2. **Fix C** — one word, `cpummu30.cpp:2968` and `3416`. No blast radius beyond
+   faulted FMOVEM.
+3. **Fix A and B** — a line in the inner loop, two in each RTE variant. Blast radius is
+   confined to the multi-fault path, which by construction is unreachable unless an
+   instruction faults twice; single-fault paging, by far the common case, is untouched.
+   Both are correctness fixes on their own merits: a sibling proved the same defects
+   crash real Amiga Unix under fork/exec load, which is a reason to land them whatever
+   D245 turns out to be.
+4. **Re-measure with the D245 harness.** The bar is the existing one: at 8 MB the
+   corruption rate is 28–85 % per round today; the fix must produce 0 across a run long
+   enough that the upper bound of the binomial confidence interval sits below the
+   observed floor. A null result here is informative, not a failure — it moves the
+   remaining suspects to the linker's own computation and the guest's VM.
+5. **Only then** consider hardening candidate 3 (compile the bounds checks in
+   unconditionally, or make the overflow a hard stop rather than a silent write). Doing
+   it earlier would mask the high-water-mark measurement from step 1.
