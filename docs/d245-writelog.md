@@ -1,0 +1,164 @@
+# Emulated-disk I/O capture (the "D245 write log")
+
+Opt-in, off by default, and free when off: diagnostic instrumentation that records
+every block transfer the emulator performs against a hardfile backing store, with
+enough fidelity to reconstruct byte-for-byte what the backing file should contain
+after a run.
+
+## Why it exists
+
+A guest can write a file to an emulated hard disk and find it corrupt afterwards
+while every guest-side check passes. Two very different explanations fit that
+observation:
+
+* the guest produced bad bytes and the emulator stored them faithfully, or
+* the guest produced good bytes and the emulator mis-stored them.
+
+No amount of guest-side evidence separates the two, because the guest can only
+read the disk back through the same emulated path that is under suspicion. A
+host-side capture does separate them, because it makes three independent
+questions answerable:
+
+| question | how the capture answers it |
+|---|---|
+| Did the backing store receive the corruption? | Look at the payload of the writes that covered the damaged region. |
+| Did the backing store apply the writes faithfully? | Replay the whole capture onto the pre-run image; it must reproduce the post-run image exactly. |
+| Did the guest ever read something the disk did not hold? | Recompare each read record's hash against the state reconstructed at that point in the run. |
+
+The capture is taken at `hdf_write()` / `hdf_read()` in `src/hardfile.cpp` — the
+single funnel every hardfile controller reaches — so it is controller-agnostic
+(A3000/A2091 WD33C93, A4091, IDE, Z3660, the uaehf filesystem path) and records
+what the emulator was *told* to put on the disk. Everything downstream of that
+point is then checked by replay; everything upstream is what the analysis is
+trying to attribute.
+
+## Enabling it
+
+Nothing happens unless `AMIBERRY_D245_LOG` is set. With it unset, each entry
+point returns after a single load-and-branch: no allocation, no syscall, no
+change to emulator behaviour, output or timing.
+
+| variable | meaning |
+|---|---|
+| `AMIBERRY_D245_LOG` | **required to enable.** Path *prefix*; segments are written as `<prefix>.NNNNNN.d245w`. The directory must exist. |
+| `AMIBERRY_D245_LOG_UNITS` | substring of the backing path; only matching units are captured (default: all) |
+| `AMIBERRY_D245_LOG_READS` | `hash` (record a FNV-1a-64 of each read), `full` (record the bytes), `0`/unset (skip reads — the default) |
+| `AMIBERRY_D245_LOG_DMA` | `1` to also record one record per contiguous DMA gather segment on the Commodore (A2091/A3000) SCSI path: guest address, SCSI-buffer offset, length |
+| `AMIBERRY_D245_LOG_SEGMB` | megabytes per segment file before rotating (default 1024) |
+| `AMIBERRY_D245_LOG_BUFKB` | output buffer, KB (default 4096) |
+
+Writes carry their full payload, so budget roughly the volume the guest actually
+writes plus 56 bytes per transfer. Read records with `hash` cost 64 bytes each
+and no payload, which is what makes a long batch affordable.
+
+The stream is flushed at least every two seconds, so killing the emulator (as a
+teardown script does) costs at most the last moments of the run; a truncated
+trailing record is detected and dropped by the analyser rather than being
+mistaken for data.
+
+## Record format
+
+Little-endian throughout. Each segment begins with a 48-byte header:
+
+| offset | size | field |
+|---|---|---|
+| 0 | 8 | magic `D245WLOG` |
+| 8 | 4 | format version (1) |
+| 12 | 4 | header length (48) |
+| 16 | 4 | segment index |
+| 20 | 4 | pid |
+| 24 | 8 | wall-clock microseconds since the epoch at segment open |
+| 32 | 8 | monotonic microseconds since capture start at segment open |
+
+Then a sequence of records, each a uniform 56-byte fixed part followed by
+`payload_len` payload bytes:
+
+| offset | size | field |
+|---|---|---|
+| 0 | 1 | type: `U` unit, `W` write, `R` read, `D` dma, `M` mark |
+| 1 | 1 | flags: 0x01 payload is the transferred bytes, 0x02 payload is an 8-byte FNV-1a-64 of them |
+| 2 | 2 | reserved |
+| 4 | 4 | payload length |
+| 8 | 8 | sequence number (global, monotonic, orders a replay) |
+| 16 | 8 | monotonic microseconds since capture start |
+| 24 | 8 | field a |
+| 32 | 8 | field b |
+| 40 | 8 | field c |
+| 48 | 8 | field d |
+
+| type | a | b | c | d | payload |
+|---|---|---|---|---|---|
+| `U` unit | unit id | virtual_size | physsize | blocksize | backing path (UTF-8) |
+| `W` write | unit id | offset | length | bytes accepted (signed) | the bytes written |
+| `R` read | unit id | offset | length | bytes returned (signed) | hash, or the bytes |
+| `D` dma | guest address | SCSI-buffer offset | length | direction (>0 = to device) | — |
+| `M` mark | — | — | — | — | free text |
+
+`offset` is the hardfile-relative offset as `hdf_write()` sees it; the backing
+file offset is `offset - virtual_size`, and `virtual_size` is recorded with the
+unit (it is 0 for a plain image with a real RDB, non-zero only when the emulator
+synthesises one).
+
+**A unit id identifies one open of a backing file, not the file.** The emulator
+re-opens its hardfiles across a reset, so a single run normally yields several
+ids for one image; the analyser folds together every id sharing a path and orders
+their records by the global sequence number.
+
+## Analysing a capture
+
+`tools/d245-writelog.py` reads the stream. Every subcommand takes the log prefix
+(or explicit `.d245w` files).
+
+```sh
+tools/d245-writelog.py stats  LOGPREFIX
+tools/d245-writelog.py units  LOGPREFIX
+
+# Did the backing-store path apply the writes faithfully?
+tools/d245-writelog.py verify LOGPREFIX --before pre-run.hdf --after post-run.hdf
+
+# Did the read path ever hand the guest something the disk did not hold?
+tools/d245-writelog.py readcheck LOGPREFIX --before pre-run.hdf
+
+# Was a (corrupt) file's content already present in the write payloads?
+tools/d245-writelog.py match  LOGPREFIX --file suspect.bin --list
+
+# What was written to a disk range, in order?
+tools/d245-writelog.py region LOGPREFIX --offset 0x1fd75800 --len 0x2000
+
+# Recover host-side or guest-side event boundaries from the stream itself
+tools/d245-writelog.py marks  LOGPREFIX --grep 'round='
+```
+
+`verify` is the load-bearing one: it copies the pre-run image, applies every
+logged write in sequence order, and byte-diffs the result against the real
+post-run image. An exact match means the emulator put on disk precisely what it
+was told to; any differing run is a defect in the backing-store path itself
+(offset arithmetic, a short or lost write, ordering) and is reported with its
+offset both absolutely and as a position inside its 512-byte sector.
+
+`match` streams the capture against the block digests of the file you are
+chasing, so its memory cost is set by that file and not by the size of the
+capture. Blocks that recur inside the file (zero-fill, mostly) are dropped —
+they match everywhere and mean nothing.
+
+`readcheck` compiles a small C helper for the read hash on first use, because a
+pure-Python FNV-1a cannot chew through a multi-gigabyte capture; it falls back to
+Python (bound it with `--max-bytes` or a `--from-seq`/`--to-seq` window) if no
+compiler is available.
+
+## Caveats worth knowing before quoting a result
+
+* **Capture perturbs.** Every logged write costs a buffer copy and eventually a
+  host write. If the behaviour under investigation is timing-sensitive, the act
+  of capturing can change its frequency. Record the capture settings alongside
+  any rate you quote, and compare only like with like.
+* **`hdf_write()` is a boundary, not an origin.** A payload that is already
+  corrupt proves the damage predates the backing store; it does not by itself
+  distinguish "the guest computed bad bytes" from "something upstream of
+  `hdf_write` mangled good ones". `AMIBERRY_D245_LOG_DMA=1` narrows that
+  further on the Commodore SCSI path by recording where in guest memory each
+  gather segment came from.
+* **Round boundaries come for free.** If the guest writes a progress or log file
+  to the same disk, those writes are in the capture: `marks --grep` finds them
+  and their sequence numbers partition the stream into the guest's own units of
+  work. No emulator-side marker mechanism is needed.

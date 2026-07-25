@@ -40,6 +40,7 @@
 #include "cpuboard.h"
 #include "rtc.h"
 #include "devices.h"
+#include "d245_writelog.h"
 #ifdef DEBUGGER
 #include "debug.h"
 #endif
@@ -812,6 +813,11 @@ static bool do_dma_commodore(struct wd_state *wd, struct scsi_data *scsi, bool s
 #if WD33C93_DEBUG || XT_DEBUG > 0
 		uaecptr odmac_acr = wd->cdmac.dmac_acr;
 #endif
+		/* Where in guest memory this gather starts, and where in the SCSI
+		 * buffer it lands: the pair that lets a capture of the eventual
+		 * block write be mapped back onto guest addresses. */
+		const uaecptr d245_addr = wd->cdmac.dmac_acr & wd->dma_mask;
+		const int d245_bufoff = scsi->offset;
 		bool run = true;
 		while (run) {
 			uae_u8 data[4];
@@ -846,6 +852,10 @@ static bool do_dma_commodore(struct wd_state *wd, struct scsi_data *scsi, bool s
 #if WD33C93_DEBUG || XT_DEBUG > 0
 		write_log (_T("%s Done DMA to WD, %d/%d %08x\n"), WD33C93, scsi->offset, scsi->data_len, odmac_acr);
 #endif
+		if (scsi->offset > d245_bufoff) {
+			d245_log_dma_segment((uae_u32)d245_addr, (uae_u32)d245_bufoff,
+				(uae_u32)(scsi->offset - d245_bufoff), 1);
+		}
 		return true;
 	}
 	return false;

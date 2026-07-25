@@ -30,6 +30,7 @@
 #include "ini.h"
 #include "rommgr.h"
 #include "zarchive.h"
+#include "d245_writelog.h"
 
 #ifdef WITH_CHD
 #include "archivers/chd/chd.h"
@@ -1255,9 +1256,11 @@ int hdf_read(struct hardfiledata *hfd, void *buffer, uae_u64 offset, int len)
 
 	if (!hfd->adide) {
 		v = hdf_cache_read(hfd, buffer, offset, len);
+		d245_log_hdf_read(hfd, buffer, offset, len, v);
 	} else {
 		offset += 512;
 		v = hdf_cache_read(hfd, buffer, offset, len);
+		d245_log_hdf_read(hfd, buffer, offset, len, v);
 		adide_decode(buffer, len);
 	}
 	if (hfd->byteswap) {
@@ -1278,10 +1281,12 @@ int hdf_write(struct hardfiledata *hfd, void *buffer, uae_u64 offset, int len)
 	}
 	if (!hfd->adide) {
 		v = hdf_cache_write(hfd, buffer, offset, len);
+		d245_log_hdf_write(hfd, buffer, offset, len, v);
 	} else {
 		offset += 512;
 		adide_encode(buffer, len);
 		v = hdf_cache_write(hfd, buffer, offset, len);
+		d245_log_hdf_write(hfd, buffer, offset, len, v);
 		adide_decode(buffer, len);
 	}
 	if (hfd->byteswap) {
