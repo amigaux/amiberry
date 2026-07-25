@@ -251,6 +251,25 @@ single contiguous 2048-byte gather from one guest address, and every gather
 address lies inside the guest's RAM window. Nothing in the SCSI DMA path
 gathered from anywhere unexpected or re-arranged the bytes on the way in.
 
+A capture is also worth more than its subcommands, because the replay machinery
+reconstructs the disk *at any point in the run* — so two points can be compared.
+Here the guest recompiles the same sources every round, which means its inputs to
+the link ought to be byte-identical from one round to the next, and that is
+checkable without decoding a single filesystem structure. Reconstructing at both
+link points and diffing: of the 16 638 blocks round 2 rewrote, 7 642 were
+rewritten with byte-identical content, and of what did change, 4.4 MB was the
+paging area (the guest is deliberately short of RAM — that is what makes the
+fault frequent), 66 KB was the two copies of the kernel, and the remaining 90 KB
+was 98 scattered extents with a median size of one sector. Re-checking every
+block the guest *read* during round 2 against what the disk held at the round-1
+link point, only 44 distinct blocks differed outside the paging area, in 32
+groups of 512 to 1536 bytes — the granularity of inode and directory updates,
+which the round's own file deletions account for, rather than of object-file
+data. The link therefore consumed the same bytes in both rounds and emitted
+different ones. (That last step is an inference from size and scatter: the
+capture does not decode the filesystem, so it can say the differing blocks are
+not shaped like file data, not that no file data differed.)
+
 Two details of the damage are worth recording because they show what the capture
 buys beyond the verdict. First, the guest's own symbol-level checks (`nm -u`
 empty, and the SVR4 kernel's own `checkunix`) passed on the corrupt link —
