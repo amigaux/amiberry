@@ -10,6 +10,14 @@ That window has a lower bound and an upper bound, and both are easy to get
 wrong in a way that looks like an emulator or driver bug. This note records
 them so the next person sizing it does not have to rediscover either.
 
+> **Before sizing anything, check the other trap in these same configs.** A
+> hand-written `.uae` that never mentions cycle-exactness selects the
+> cycle-exact 68030 core, which an Amix guest does not survive — and the
+> resulting `/sbin/init` bus error was for a day mistaken for a RAM-vs-board
+> interaction and sent a `debugmem_size` bisect down a dead end. Every
+> hand-written Amix config must pin `cycle_exact=false`:
+> [`amix-guest-cycle-exact.md`](amix-guest-cycle-exact.md).
+
 ## Why the window has to be there at all
 
 `BOUNCE_THRESH` is `0x08000000`: the driver bounces guest buffers below that
