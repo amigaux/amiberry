@@ -202,14 +202,39 @@ def cmd_match(args):
     print("\n%d of %d displacement(s) appear as a logged register movement."
           % (hits, len(set(want))))
     if not hits:
-        print("No logged register movement equals any damage displacement, so"
-              " the fixup\npath did not produce these bytes -- at least not in"
-              " one step.")
+        print("No single logged movement equals a damage displacement.  That is"
+              " the expected\nanswer when the pointer was moved repeatedly by"
+              " one operand at a time rather\nthan once by a lot -- see the"
+              " accumulation test below, which is the one that\ndoes not need"
+              " the whole displacement to happen in a single step.")
     big = sorted(d for d in seen if d > MAX_LEGITIMATE)
     if big:
         print("\nregister movements larger than one operand, for reference:")
         for d in big[:args.limit]:
             print("  %+d x%d" % (d, seen[d]))
+
+    # The accumulation test.  Every fixup applied while framing a fault has to
+    # be undone exactly once when its frame is resumed, so the two counts must
+    # agree.  Each one in excess is a pointer moved with nothing to justify it,
+    # and every such move has to surface as displacement in the output.
+    at_fault = sum(1 for r in rows if r["kind"] == "fixflt")
+    at_rte = sum(1 for r in rows if r["kind"] == "fixrte")
+    phantom = at_rte - at_fault
+    print("\naccumulation test")
+    print("  fixups applied while framing a fault : %d" % at_fault)
+    print("  fixups undone while resuming         : %d" % at_rte)
+    print("  unmatched (undone with nothing to undo): %d" % phantom)
+    print("  that is %d bytes of pointer movement" % (phantom * 4))
+    print("  total measured displacement            : %d bytes" % sum(want))
+    if phantom * 4 == sum(want) and phantom:
+        print("\n  EQUAL.  Every phantom fixup surfaces as four bytes of"
+              " displacement:\n  the damage is this defect, not a correlate of"
+              " it.")
+    elif phantom:
+        print("\n  Not equal -- %+d bytes unaccounted for."
+              % (phantom * 4 - sum(want)))
+    else:
+        print("\n  No unmatched fixups at all in this window.")
 
 
 def main(argv):

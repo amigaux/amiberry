@@ -255,6 +255,13 @@ distinguishes the two. What has changed is that the shape now names a specific
 kind of event to look for, in a specific place, instead of a class of memory
 corruption in general.
 
+**That measurement was made, and it found the defect** — in the fault-resume
+path, though not in `cpu_restore_fixup()` itself. See `d245-fixup-defect.md`.
+The displacement of the damage turns out to equal, to the byte, four times the
+number of times the emulator undoes an address-register side effect that it has
+already undone; fixing that took the corruption rate at 8 MB from 55–59% to
+0 of 39.
+
 ## Reproducing
 
 ```sh
