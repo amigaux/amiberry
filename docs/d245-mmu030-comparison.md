@@ -83,23 +83,33 @@ defects here — this tree still has the upstream code.
 | 8 | gate `$A` restart by PC advance; `$A` `0x08` = `mmu030_state[1]`; real `cpu_restore_fixup` | mix of upstream + consequence of their restart model | **present / n/a** | `0x08` = `regs.wb2_address` at `newcpu_common.cpp:1599`; `cpu_restore_fixup` real at `1663`. The restart gate is moot — `$A` never restarts here |
 | 9 | PMOVE config exception no longer also raises F-line (upstream `a333766b`, post-4.4.0) | upstream, newer than 4.4.0 | **present** | `mmu_op30_pmove` already returns `int` tri-state (`cpummu30.cpp:337`, `cpummu030.h:72`) |
 | 10 | diagnostics only | — | **n/a** | the sibling's own ledger marks it drop |
-| 11 | **multi-fault continuation corrupts the frame PC** | genuine | **DEFECT PRESENT** | see A below |
+| 11 | **multi-fault continuation corrupts the frame PC** | genuine against 4.4.0-era code | **not present — checked and withdrawn** | see A below |
 | 12 | scope-gating of their own changes | — | **n/a** | |
 | 13 | **in-RTE retry-access re-fault mis-attributes the frame** | genuine | **DEFECT PRESENT** | see B below |
 
-So of thirteen, eleven are already-present upstream code or artefacts of the sibling's
-simplified frame. **Two describe defects this tree still has**, and both are in the
-multi-fault path — the one part of the machinery the sibling reached only after its
-frame builder was complete, i.e. the part its campaign explored *beyond* upstream.
+So of thirteen, twelve are already-present upstream code, artefacts of the sibling's
+simplified frame, or — number 11 — a defect this tree does not have. **One describes a
+defect this tree still has**, number 13, in the multi-fault path: the one part of the
+machinery the sibling reached only after its frame builder was complete, i.e. the part
+its campaign explored *beyond* upstream.
 
-A third defect was found here independently and has no sibling counterpart (C).
+Number 11 was carried here as a second such defect for a while, and it is not one.
+Section A below was written as a defect report and has been rewritten to say why it
+fell; the verdict in the table is the corrected one.
+
+A further defect was found here independently and has no sibling counterpart (C).
 
 ## The defects
 
-### A. A second fault in one instruction frames the wrong PC
+### A. A second fault in one instruction frames the wrong PC — CHECKED AND WITHDRAWN
 
-`regs.instruction_pc` is sampled once per *instruction*, at the outer loop
-(`newcpu.cpp:6245`):
+**This is not a defect in this tree, and no patch for it should be sent anywhere.**
+The section is kept, and kept in this position, because the reasoning that produced it
+is sound as far as it goes and anyone auditing this path will produce it again. What
+follows is that reasoning, and then the thing it misses.
+
+The reasoning. `regs.instruction_pc` is sampled once per *instruction*, at the outer
+loop (`newcpu.cpp:6245`):
 
 ```c
 insretry:
@@ -107,44 +117,76 @@ insretry:
 ```
 
 The inner retry loop (`newcpu.cpp:6285`-`6314`) re-dispatches the resumed instruction
-without re-sampling it. But the inner loop is only ever reached *through an RTE* — so
-by then `regs.instruction_pc` holds the PC of the guest's `RTE` instruction, in the
-kernel's fault handler, not the PC of the instruction being resumed.
+without re-sampling it, and the inner loop is only ever reached *through an RTE*. So on
+the face of it, by the time the resumed instruction runs, `regs.instruction_pc` holds
+the PC of the guest's `RTE`, inside the kernel's fault handler. If that instruction then
+faults again — a `MOVEM` crossing into a second not-yet-resident page is the canonical
+case — the `CATCH` does `m68k_setpci(regs.instruction_pc)` (`newcpu.cpp:6363`) and
+`Exception_mmu030` stacks `m68k_getpc()` as the frame PC (`newcpu.cpp:2974`,
+`newcpu_common.cpp:1608`), pairing a *kernel* PC with the faulting task's *user* SR.
 
-If the resumed instruction faults again — a `MOVEM` crossing into a second
-not-yet-resident page is the canonical case — the `CATCH` does
-`m68k_setpci(regs.instruction_pc)` (`newcpu.cpp:6363`) and `Exception_mmu030` stacks
-`m68k_getpc()` as the frame PC (`newcpu.cpp:2974`, `newcpu_common.cpp:1608`). The
-second frame therefore carries a *kernel* PC with the faulting task's *user* SR. When
-the guest RTEs from it, the process resumes at a kernel address in user mode.
+**What it misses: `regs.instruction_pc` does not still hold the RTE's PC.**
+`m68k_setpci()` assigns it together with `regs.pc` (`src/include/newcpu.h:513`):
 
-The `LASTWRITE` (`$A`) case is unaffected: those handlers assign
-`regs.instruction_pc = m68k_getpci()` themselves before the final store, and `$A`
-never re-enters the inner loop.
+```c
+STATIC_INLINE void m68k_setpci(uaecptr newpc)
+{
+	regs.instruction_pc = regs.pc = newpc;
+}
+```
 
-Fix shape: re-sample at the continuation point, after the `goto insretry` guard —
-`regs.instruction_pc = m68k_getpc();`. At that point the PC is the one
-`m68k_do_rte_mmu030` restored from the frame, i.e. the resumed instruction's own.
+and `m68k_do_rte_mmu030` calls it with the frame's own PC (`cpummu30.cpp:3072`) —
+before it performs the replayed access, and before it returns. Nothing between that call
+and the re-dispatch writes `regs.instruction_pc`: the generated RTE handler returns
+immediately for `$A` and `$B` frames, and the inner loop assigns only
+`regs.opcode`/`regs.irc` and clears `mmu030_idx`. The value is already the resumed
+instruction's own PC, which is exactly what the "fix" would have restored.
+
+Two compiler proofs, either sufficient on its own:
+
+* adding `regs.instruction_pc = pc;` immediately after that `m68k_setpci(pc)` produces a
+  **byte-identical** `cpummu30.cpp.o` — all 67 functions, `-O3`, no debug info;
+* removing the re-sample from the continuation point changes exactly one function in
+  `newcpu.cpp.o`, `m68k_run_mmu030`, by exactly the four instructions of the inlined
+  `m68k_getpc()` and its store — 1276 → 1260 bytes, with no other symbol's size or
+  content moved.
+
+Both assignments were landed on `d245-writelog` and then taken out again: `5e9cc51`
+added the re-sample and `a742a14` carried the RTE-side store; two corrective commits
+remove them, with the reasoning in their messages.
+
+Why the sibling's finding was real anyway — this is the part worth keeping. That port
+states its provenance as this codebase's v5.6.0 core, i.e. **WinUAE 4.4.0**, and it
+root-caused this defect on real Amiga Unix hardware under fork/exec load, at a constant
+wild PC. Both can be true: either its own `m68k_setpci` had lost the `instruction_pc`
+assignment, or the assignment reached `m68k_setpci` upstream after 4.4.0. Against
+current source there is nothing to fix. The *Limits* section below flagged precisely
+this risk — "every 'present' verdict is a reading of the current source, not of history"
+— and A is the entry where it bit.
 
 ### B. The in-RTE retry access re-faults under the RTE's identity
 
 `m68k_do_rte_mmu030` performs the faulted access *inside* the RTE
 (`cpummu30.cpp:3058`-`3125`), after `m68k_setpci(pc)` at `3051`. If that access faults
-again — the page is still not resident — the frame is rebuilt while:
-
-* `regs.instruction_pc` is still the RTE's (defect A, one level earlier), and
-* `regs.opcode`/`regs.irc` are still `0x4E73`, because the inner loop assigns
-  `regs.opcode = regs.irc = mmu030_opcode` at `newcpu.cpp:6286` for the RTE's own
-  dispatch and `m68k_do_rte_mmu030` never re-points them.
+again — the page is still not resident — the frame is rebuilt while `regs.opcode` and
+`regs.irc` are still `0x4E73`: the inner loop assigned
+`regs.opcode = regs.irc = mmu030_opcode` at `newcpu.cpp:6286` for the RTE's own
+dispatch, and `m68k_do_rte_mmu030` never re-points them.
 
 `regs.irc` is what the `$A` builder stacks in the opcode slot
 (`newcpu_common.cpp:1588`), so an `$A` rebuild here records `RTE` as the faulting
-instruction. Fixing A alone does not cover this, because A's re-sample runs only after
-the RTE handler returns.
+instruction. Format `$B` rebuilds are unaffected — they stack `mmu030_opcode`, restored
+from the frame a few lines earlier. The frame *PC* is not affected either, for the
+reason §A turns on: `m68k_setpci(pc)` has already set `regs.instruction_pc` to the
+frame's PC.
 
-Fix shape: immediately after `m68k_setpci(pc)`, add `regs.instruction_pc = pc;` and
-`regs.opcode = regs.irc = mmu030_opcode;` (already restored from the frame above).
-Both `m68k_do_rte_mmu030` and the `mmu030c` twin (`cpummu30.cpp:3320`) need it.
+Fix shape: immediately after `m68k_setpci(pc)`, add
+`regs.opcode = regs.irc = mmu030_opcode;`, guarded on `mmu030_opcode != -1` for the
+prefetch-fault case where no opcode was ever in hand. `regs.irc` is the load-bearing
+half; `regs.opcode` is assigned with it only to match what the run loop does. Not
+applied to the `mmu030c` twin (`cpummu30.cpp:3320`): `regs.irc` is a live
+prefetch-pipeline word on that path, so the same write there would trade one defect for
+another.
 
 ### C. FMOVEM continuation state is saved but never restored
 
@@ -175,15 +217,15 @@ Silence is the discriminator, and it is what makes the ranking uncomfortable.
 | rank | candidate | fit | reasoning |
 |---|---|---|---|
 | 1 | **C — FMOVEM restore** | silent, but narrow | The only confirmed defect whose failure mode is *wrong data with no exception*. Against it: the guest must execute an FMOVEM that faults, which on this workload means FP context save/restore, and a linker's address arithmetic is integer. Cheap to fix regardless |
-| 2 | **A / B — multi-fault frame attribution** | severe, but loud | Confirmed present, and confirmed reachable in a sibling under the same OS and the same workload class (fork/exec + stack growth). But the failure mode is a user process resuming at a kernel address — SIGSEGV/SIGBUS, which the guest reports. D245 reports nothing. These cannot *be* D245 unless a benign landing exists |
+| 2 | **B — in-RTE retry mis-attribution** | severe, but loud | Confirmed present, and reachable in a sibling under the same OS and the same workload class (fork/exec + stack growth). But the predicted failure mode is loud — a frame naming `RTE` as the faulting instruction, and (as A had it, before A was withdrawn) a user process resuming at a kernel address: SIGSEGV/SIGBUS, which the guest reports. D245 reports nothing. This cannot *be* D245 unless a benign landing exists |
 | 3 | `mmu030_ad[]` overflow | silent if reachable | `newcpu_common.cpp:1511` writes `mmu030_ad[mmu030_idx_done]` and `1513` stacks `mmu030_idx_done + 1` longs, both unchecked: the bounds tests at `1504` and `cpummu30.cpp:3128` are inside `#if MMU030_DEBUG`, and `MMU030_DEBUG` is `0` (`cpummu030.h:4`). The array is 10 entries and is immediately followed by `ismoves030, islrmw030` (`cpummu30.cpp:80`-`81`) — flags that decide MOVES and locked-RMW semantics. An overflow would corrupt them silently. **Reachability is unproven**: no instruction has been shown to exceed nine tracked accesses before faulting |
 | 4 | ordinal replay desync | silent if reachable | Replay is by access *ordinal*, not address (`cpummu030.h:284`). Any path where a resumed instruction issues a different sequence of accesses than its first attempt would feed a recorded value to the wrong operand. Nothing found that does this — the `CATCH` restores flags and undoes fixups, so the re-run should be deterministic — but it is the shape that would produce exactly D245's symptom |
 
 The honest reading: **the CPU/MMU hypothesis is not confirmed by this comparison.** The
 frame machinery here is the complete upstream implementation, not the stripped one the
-sibling had to rebuild, and the two defects the sibling found beyond upstream have a
-loud signature that D245 lacks. Candidates 3 and 4 fit the signature but have no
-demonstrated trigger.
+sibling had to rebuild, and the defects the sibling found beyond upstream have a loud
+signature that D245 lacks — one of them, A, turned out not to be here at all.
+Candidates 3 and 4 fit the signature but have no demonstrated trigger.
 
 ## Limits of this comparison
 
@@ -201,11 +243,17 @@ not a description, and defect A and B should be re-checked against current
 upstream before being fixed here — an upstream fix, if one exists, is the better
 thing to take.
 
+> That warning was written before either was fixed, and it was right about A,
+> which the current source already handles (§A). It was checked too late: A was
+> landed as a fix first and withdrawn afterwards. Read this paragraph as a
+> standing instruction, not a caveat.
+
 *Only the non-`cpu_compatible` path was audited in depth.* The bench does not set
 `cpu_compatible`, so `m68k_do_rte_mmu030c` and the `*_mmu030c_state` accessors do
 not execute here. Defect C was confirmed to exist in both variants
 (`cpummu30.cpp:2968` and `3416`); A and B were traced only through the variant the
-bench runs.
+bench runs. A was afterwards shown to be no defect in either (§A); B's fix is
+deliberately not applied to the `mmu030c` twin.
 
 ## The plan for 1.1d
 
@@ -226,6 +274,8 @@ Ordered so that the cheapest disconfirming evidence comes first.
    Both are correctness fixes on their own merits: a sibling proved the same defects
    crash real Amiga Unix under fork/exec load, which is a reason to land them whatever
    D245 turns out to be.
+   *(As planned, not as it ended: A is not a defect here and was withdrawn — see §A.
+   What actually stands is B's one guarded line in `m68k_do_rte_mmu030`.)*
 4. **Re-measure with the D245 harness.** The bar is the existing one: at 8 MB the
    corruption rate is 28–85 % per round today; the fix must produce 0 across a run long
    enough that the upper bound of the binomial confidence interval sits below the
@@ -250,13 +300,16 @@ One capture-mode run: `--batch 1`, disk capture on, the probe's own
 
 Per round, as deltas between counter dumps:
 
-| round | verdict | faults | resumes | RTE replayed accesses | **B** re-faults | **A** re-faults |
+| round | verdict | faults | resumes | RTE replayed accesses | in-RTE re-faults (`rte_access_fault`, **B**) | re-faults in resume (`refault_in_resume`) |
 |---|---|---|---|---|---|---|
 | ref | — | 2,560 | 1,289 | 2,267 | 1 | 0 |
 | 1 | clean | 14,080 | 4,270 | 12,992 | **695** | 1 |
 | 2 | clean | 14,080 | 4,939 | 13,315 | 2 | 3 |
 | 3 | clean | 18,176 | 5,381 | 16,960 | **1,333** | 1 |
 | 4 | **corrupt** | 13,568 | 5,049 | 12,820 | 6 | 2 |
+
+(The last column was headed "**A** re-faults" when this was written. It counts
+multi-fault resumes, which are real; the defect A attributed to them is not — §A.)
 
 Reading it defect by defect:
 
@@ -266,13 +319,17 @@ Reading it defect by defect:
   broken restore is never reached. Whatever D245 is, it is not this. The rank-1
   placement above was wrong, and for the reason the entry itself flagged: a
   linker's address arithmetic is integer.
-* **A — multi-fault frame PC: reachable, but rare and flat.** 9 events in 70,479
-  faults, distributed 1/3/1/2 across the four rounds. No relationship to the
-  corrupt round.
+* **The multi-fault resume path: reachable, but rare and flat.** A resumed
+  instruction faults again 9 times in 70,479 faults, 1/3/1/2 of them inside the
+  four round windows and the other two between them. No relationship to the
+  corrupt round. This is the population defect A claimed to mis-frame; the claim
+  has since been withdrawn (§A) but the traffic measurement stands.
 * **B — in-RTE retry access: very reachable, and it *anti*-correlates.** 2,037
-  events, 3.1 % of replayed accesses. But they arrive in bursts, and the bursts
-  land on the *clean* rounds: 695 and 1,333 in clean rounds 1 and 3, against 6 in
-  the corrupt round. The two heaviest B rounds produced byte-perfect output.
+  events, 3.1 % of replayed accesses — an upper bound on B's mis-attribution,
+  since only the `$A` subset of the rebuilt frames stacks `regs.irc`. But they
+  arrive in bursts, and the bursts land on the *clean* rounds: 695 and 1,333 in
+  clean rounds 1 and 3, against 6 in the corrupt round. The two heaviest B rounds
+  produced byte-perfect output.
 * **Candidate 3 — `mmu030_ad[]` overflow: unreachable.** High-water marks are
   `mmu030_idx` 4 and `mmu030_idx_done` 3, against a bound of
   `MAX_MMU030_ACCESS` 9, in every run measured. No instruction on this workload
@@ -285,9 +342,10 @@ Sanity of the instrumentation: `catch` equals `frame_a + frame_b` exactly
 population. The counters are counting what they claim to.
 
 **Phase-1 verdict: the CPU/MMU-defect hypothesis is weakened, not supported.**
-One of the three defects never runs at all; one runs at noise level; the third
-runs hard and does so most on the rounds that come out clean. The fourth suspect
-is out of reach by a factor of two. Nothing here names a mechanism for D245.
+Of the three candidates, C never runs at all; the path A named runs at noise
+level, and A itself later proved not to be a defect (§A); B runs hard and does so
+most on the rounds that come out clean. The fourth suspect is out of reach by a
+factor of two. Nothing here names a mechanism for D245.
 
 ### Phase 2 — the fixes, and the ablation
 
@@ -296,6 +354,13 @@ All three were fixed anyway, on their own merits (three commits on
 existing pre-fix baselines were measured hours earlier in a different build
 directory — a matched pre-fix control immediately afterwards: same arm, same
 `.uae`, same golden, the same binary with only the three fix commits reverted.
+
+One correction to what "the three fixes" means, established after this was run
+and not changing any number in it: of the three commits reverted for the control,
+A's was a no-op (§A) and C's never executes on this workload (phase 1). The
+execution difference measured below is therefore the work of a *single* change —
+B's `regs.irc` re-pointing — which makes this a cleaner single-variable ablation
+than it was designed to be.
 
 | run | corrupt / linked | rate |
 |---|---|---|
@@ -309,34 +374,52 @@ directory — a matched pre-fix control immediately afterwards: same arm, same
 shows how wide this workload's run-to-run spread is — 28 % to 59 % pre-fix — and
 is the reason not to read the post-fix 55 % against the midday 28 %.)
 
-What makes this a real ablation rather than a change that did nothing: the fixes
+What makes this a real ablation rather than a change that did nothing: the fix
 **did** measurably alter execution. Between the matched pair, total bus faults
-rose 21 % (748,544 → 903,902) and the share of in-RTE replayed accesses that
-fault again rose from 20.4 % to 34.9 %, while resumptions stayed level (246,919
+rose 21 % (749,379 → 903,902) and the share of in-RTE replayed accesses that
+fault again rose from 20.4 % to 34.9 %, while resumptions stayed level (247,118
 → 245,956). That is the expected shape — with the frame correctly attributed the
 guest re-attempts the same access instead of being sent elsewhere, so genuine
 multi-fault sequences now run to completion. The emulator's paging behaviour
 changed substantially and the corruption rate did not follow it.
 
+(All four figures are the `exit` row of each run's `mmustats.csv`. An earlier
+draft quoted the control's last periodic `tick` row instead — 748,544 faults and
+246,919 resumptions — which undercounts the tail of the run. The percentages are
+unaffected.)
+
 It is also worth recording plainly, because it contradicts the "loud" prediction
-in the ranking above: the unfixed build built **142,365** mis-attributed frames
-across 39 rounds and the guest linked 16 of them byte-perfectly, with no fault
-reported. Defect B's mis-attribution is absorbed benignly by this guest at very
-high rates. Loudness was the reason A and B were ranked below C; the ranking was
-wrong about that too, and the right conclusion is simply that neither is D245.
+in the ranking above: across those 39 rounds the unfixed build took **142,365**
+in-RTE re-faults — that is `rte_access_fault`, *every* replayed access that
+faulted again — and the guest still linked 16 of the 39 rounds byte-perfectly,
+with no fault reported.
+
+That count is an **upper bound on the mis-attribution, not a measurement of it**.
+Only a rebuilt format-`$A` frame stacks `regs.irc` and so only that subset can
+name `RTE` as the faulting instruction; `$B` rebuilds stack `mmu030_opcode` and
+are correct either way. The counters are not broken down by frame format, so the
+`$A` share of those 142,365 is uncounted. For scale, `$A` frames were 40,574 of
+the 70,479 frames built in the phase-1 run.
+
+Whatever that subset is, this guest absorbs it benignly at very high rates.
+Loudness was the reason A and B were ranked below C; the ranking was wrong about
+that too, and with A withdrawn the conclusion is simply that B is not D245.
 
 ### Where that leaves D245
 
 All four candidates this comparison raised are now excluded as D245's mechanism:
-C never runs, candidate 3 is unreachable, and A and B survive a direct ablation
-with the rate unchanged. Candidate 4 — ordinal replay desync — remains
-undemonstrated; nothing found so far issues a different access sequence on
-re-run, and the resumption counters give no hint of one.
+A is not a defect in this tree at all, C never runs, candidate 3 is unreachable,
+and B survives a direct ablation with the rate unchanged. Candidate 4 — ordinal
+replay desync — remains undemonstrated; nothing found so far issues a different
+access sequence on re-run, and the resumption counters give no hint of one.
 
-The three fixes stay. They are correct, one of them is proven on real hardware in
-the sibling port, and they cost nothing on the common single-fault path. They are
-simply not the answer to this question. The remaining suspects are the ones the
-plan named for a null result: the linker's own computation and the guest's VM.
+Two of the three fixes stay: B's `regs.irc` re-pointing, which the sibling port
+hit on real Amiga Unix hardware (a user `clr.b` recorded in the frame as
+`0x4E73`), and C's one-word FMOVEM restore. Both are correct and cost nothing on
+the common single-fault path. A's was withdrawn — there was nothing there to fix.
+None of them is the answer to this question. The remaining suspects are the ones
+the plan named for a null result: the linker's own computation and the guest's
+VM.
 
 ## Addendum: the descriptor M bit, audited and cleared
 
