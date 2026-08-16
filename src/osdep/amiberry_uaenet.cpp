@@ -720,16 +720,31 @@ void uaenet_trigger(void *vsd)
         uae_u8 pkt[4000];
         int len = sizeof pkt;
         if (ud->getfunc(ud->userdata, pkt, &len)) {
+            // A frame that does not reach the backend here is gone for good. The
+            // emulated NIC has already handed the descriptor back to the guest and
+            // raised its transmit interrupt, so the guest believes the frame went
+            // out: nothing retries it and, until now, nothing reported it either.
+            // EAGAIN is not benign on this path (the tap fd is O_NONBLOCK and there
+            // is no send queue behind it to drain), and a short write puts a
+            // truncated frame on the wire, so both are logged as the losses they are.
 #ifdef WITH_UAENET_TAP
             if (ud->backend_type == UAENET_TAP) {
                 ssize_t ret = write(ud->tap_fd, pkt, len);
-                if (ret < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
-                    write_log(_T("UAENET: TAP write error: %s\n"), strerror(errno));
+                if (ret < 0) {
+                    write_log(_T("UAENET: TAP write dropped a %d byte frame: %s\n"),
+                              len, strerror(errno));
+                } else if (ret < len) {
+                    write_log(_T("UAENET: TAP short write, %d of %d bytes\n"),
+                              (int)ret, len);
+                }
             }
 #endif
 #ifdef WITH_UAENET_PCAP
             if (ud->backend_type == UAENET_PCAP) {
-                pcap_sendpacket(ud->handle, (const u_char *)pkt, len);
+                if (pcap_sendpacket(ud->handle, (const u_char *)pkt, len) != 0) {
+                    write_log(_T("UAENET: pcap dropped a %d byte frame: %s\n"),
+                              len, pcap_geterr(ud->handle));
+                }
             }
 #endif
         }
