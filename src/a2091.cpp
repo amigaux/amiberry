@@ -291,10 +291,25 @@ static struct wd_state *scsi_units[MAX_SCSI_UNITS + 1];
 static void wd_init(void);
 static void wd_addreset(void);
 
+static void stop_scsi_thread(struct wd_state *wd)
+{
+	if (wd->scsi_thread_running <= 0)
+		return;
+	wd->scsi_thread_running = 0;
+	write_comm_pipe_u32 (&wd->requests, 0xffffffff, 1);
+	while (wd->scsi_thread_running == 0)
+		sleep_millis (10);
+	wd->scsi_thread_running = 0;
+	destroy_comm_pipe (&wd->requests);
+}
+
 static void freencrunit(struct wd_state *wd)
 {
 	if (!wd)
 		return;
+	// The worker thread blocks on wd->requests and touches wd->scsis,
+	// so it has to be gone before any of that is released.
+	stop_scsi_thread(wd);
 	for (int i = 0; i < MAX_SCSI_UNITS; i++) {
 		if (scsi_units[i] == wd) {
 			scsi_units[i] = NULL;
@@ -4074,17 +4089,7 @@ bool a3000scsi_init(struct autoconfig_info *aci)
 
 static void a3000scsi_free (void)
 {
-	struct wd_state *wd = wd_a3000;
-	if (!wd)
-		return;
-	freencrunit(wd);
-	if (wd->scsi_thread_running > 0) {
-		wd->scsi_thread_running = 0;
-		write_comm_pipe_u32 (&wd->requests, 0xffffffff, 1);
-		while(wd->scsi_thread_running == 0)
-			sleep_millis (10);
-		wd->scsi_thread_running = 0;
-	}
+	freencrunit(wd_a3000);
 }
 
 void a2090_add_scsi_unit(int ch, struct uaedev_config_info *ci, struct romconfig *rc)
