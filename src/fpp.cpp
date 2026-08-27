@@ -1375,13 +1375,38 @@ static bool fault_if_unimplemented_6888x (uae_u16 opcode, uae_u16 extra, uaecptr
 	return false;
 }
 
+// 68060 "unimplemented effective address" exception, vector 60.
+//
+// The 68060 detects these operand forms in the integer unit, while the
+// effective address is still being calculated, and before the instruction is
+// dispatched to the FPU. The exception is therefore also taken by a part that
+// has no FPU at all: measured on 68LC060 silicon, FMOVE.X #<imm>,FPn
+// (F23C 4800) and FMOVE.P #<imm>,FPn (F23C 4C00) take vector 60 with a four
+// word format $0 frame whose PC field is the faulting instruction. They do
+// not take the F-line (vector 11) that an unsupported floating point
+// instruction takes. Motorola's 68060 software package is written for this:
+// its unimplemented effective address handler starts by testing the PCR,
+// because the FPU can be disabled when that handler is entered.
+//
+// Hence 68LC060/68EC060 configurations (fpu_model == 0) always take it. It is
+// deliberately not keyed on the PCR FPU disable bit as well, even though real
+// silicon would: maybe_disable_fpu() sets that bit at reset on any 68060
+// configuration without an accelerator board ROM, so a full 68060 would then
+// take vector 60 for everything executed before its 68060.library enables the
+// FPU. That is a much larger behaviour change than the hardware detail is
+// worth here.
+//
+// When an FPU is configured this is emulated only if the unimplemented
+// instruction emulation is being modelled (fpu_no_unimplemented), because
+// otherwise the emulated FPU handles these forms directly.
 static bool fault_if_60 (void)
 {
-	if (currprefs.cpu_model == 68060 && currprefs.fpu_model && currprefs.fpu_no_unimplemented) {
-		Exception(60);
-		return true;
-	}
-	return false;
+	if (currprefs.cpu_model != 68060)
+		return false;
+	if (currprefs.fpu_model && !currprefs.fpu_no_unimplemented)
+		return false;
+	Exception(60);
+	return true;
 }
 
 static bool fault_if_no_fpu_u (uae_u16 opcode, uae_u16 extra, uaecptr ea, bool easet, uaecptr oldpc)
@@ -3256,7 +3281,9 @@ static void fpuop_arithmetic2 (uae_u32 opcode, uae_u16 extra)
 				if ((extra & 0x2000) == 0) {
 					// FMOVE(M) #imm,Control Register(s)
 					uae_u32 ext[3];
-					// 68060 FMOVEM.L #imm,more than 1 control register: unimplemented EA
+					// 68060 FMOVEM.L #imm,more than 1 control register: unimplemented EA.
+					// Tested before fault_if_no_fpu() below, which is what makes an
+					// FPU-less 68060 take vector 60 here rather than the F-line.
 					uae_u16 bits = extra & (0x1000 | 0x0800 | 0x0400);
 					if (bits && bits != 0x1000 && bits != 0x0800 && bits != 0x400) {
 						if (fault_if_60())
@@ -3408,6 +3435,15 @@ static void fpuop_arithmetic2 (uae_u32 opcode, uae_u16 extra)
 					fpu_noinst(opcode, pc);
 					return;
 				}
+				// FMOVEM.X with a dynamic register list is an unimplemented
+				// effective address on the 68060 (see fault_if_60). Because the
+				// integer unit detects it before the instruction reaches the FPU,
+				// a 68060 with no FPU takes vector 60 here instead of the F-line
+				// that fault_if_no_fpu() would raise below. With an FPU
+				// configured, nothing changes: the check keeps its original place
+				// further down, after the unsupported addressing mode tests.
+				if (!currprefs.fpu_model && (extra & 0x0800) && fault_if_60())
+					return;
 				if (fault_if_no_fpu (opcode, extra, ad, adset, pc))
 					return;
 
