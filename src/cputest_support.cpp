@@ -8,6 +8,7 @@
 #include "fpp.h"
 #include "mmu_common.h"
 #include "cpummu030.h"
+#include "cputest_host.h"
 
 cpuop_func *loop_mode_table[65536];
 int cpuipldelay2, cpuipldelay4;
@@ -26,7 +27,9 @@ void write_log(const TCHAR *format, ...)
 {
 
 }
-void f_out(void *f, const TCHAR *format, ...)
+/* This stub arrived with a void * first parameter; sysdeps.h in this tree
+   declares f_out() as taking a FILE *, and disasm.cpp calls it that way. */
+void f_out(FILE *f, const TCHAR *format, ...)
 {
 
 }

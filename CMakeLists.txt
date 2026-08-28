@@ -67,6 +67,7 @@ option(WITH_PGO_GENERATE "Generate profile data for Profile-Guided Optimization"
 option(WITH_PGO_USE      "Use profile data for Profile-Guided Optimization" OFF)
 option(WITH_OPTIMIZE     "Enable GCC native CPU optimizations" OFF)
 option(BUNDLE_SDL        "Bundle SDL3 shared libraries into the package (for distros without SDL3)" OFF)
+option(BUILD_CPUTEST_GEN "Build the UAE 680x0 CPU tester corpus generator (host tool, not part of Amiberry)" OFF)
 set(PGO_PROFILE_DIR "" CACHE PATH "Directory containing Profile-Guided Optimization data")
 set(QEMU_UAE_PLUGIN "" CACHE FILEPATH "Path to a prebuilt qemu-uae plugin artifact to bundle")
 set(QEMU_UAE_PLUGIN_DIR "" CACHE PATH "Directory containing the QEMU-UAE plugin artifact and any sidecar runtime files")
@@ -215,6 +216,10 @@ set(AMIBERRY_PACKAGE_METADATA_EXCLUDES
 include(cmake/StandardProjectSettings.cmake)
 include(cmake/SourceFiles.cmake)
 include(cmake/Dependencies.cmake)
+
+# Optional host tool, OFF by default: the 680x0 CPU tester corpus generator.
+# Needs SDL3/ZLIB, so it goes after dependency discovery.
+include(cmake/CpuTestGen.cmake)
 
 # Install rules may need dependency targets, such as SDL3 and SDL3_image,
 # so include them after dependency discovery.

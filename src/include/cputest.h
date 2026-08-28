@@ -7,6 +7,18 @@
 #include "newcpu.h"
 
 #include "cputest/cputest_defines.h"
+#include "cputest_host.h"
+
+/*
+ * The tester carries its own copies of two routines that the emulator also
+ * defines: cctrue() as a static inline in machdep/m68k.h, my_trim() as an
+ * extern in sysdeps.h. Rename the tester's copies rather than #ifdef the
+ * emulator's away, so this stays contained to the tester's own header.
+ * cputest.cpp calls my_trim() before defining it, hence the declaration.
+ */
+#define cctrue cputest_cctrue
+#define my_trim cputest_my_trim
+static void my_trim(TCHAR *);
 
 
 typedef uae_u32 REGPARAM3 cpuop_func(uae_u32) REGPARAM;
