@@ -1,10 +1,16 @@
 # The D245 fix is transparent to guest output
 
-`5291157` changed how the 68030 MMU resumes a faulted instruction. That is not a
-peripheral code path: every guest memory access on this branch's bench profile
-goes through it, and a fault-resume defect had already been shown to alter bytes
-the guest writes to disk. So a fix there is only safe once something has checked
-that the *undamaged* path still produces exactly what it produced before.
+The D245 fix changed how the 68030 MMU resumes a faulted instruction — masking
+the frame word that packs `wb3_status` beside `mmu030_state[2]`, written up in
+[`d245-fixup-defect.md`](d245-fixup-defect.md). The run below measured the form
+landed on the investigation branch as `5291157`; this branch carries upstream's
+byte-identical form instead (`e1fc1c7`, `cpummu30.cpp:2999`).
+
+That is not a peripheral code path: every guest memory access on this branch's
+bench profile goes through it, and a fault-resume defect had already been shown
+to alter bytes the guest writes to disk. So a fix there is only safe once
+something has checked that the *undamaged* path still produces exactly what it
+produced before.
 
 This note records that check. It is one run, and its result is a single number.
 
