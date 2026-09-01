@@ -56,6 +56,22 @@ teardown script does) costs at most the last moments of the run; a truncated
 trailing record is detected and dropped by the analyser rather than being
 mistaken for data.
 
+### The companion 68030 MMU counters
+
+A second, independent instrument lives in `src/d245_mmustats.cpp`: fault-path
+counters and a fixup event log, used to decide whether a suspect MMU path runs
+at all during a workload. It is gated the same way and by its own variables —
+the disk capture above neither enables nor needs it. What it counts and what it
+settled is in [`d245-fixup-defect.md`](d245-fixup-defect.md) and
+[`d245-mmu030-comparison.md`](d245-mmu030-comparison.md); the knobs are:
+
+| variable | meaning |
+|---|---|
+| `AMIBERRY_D245_MMUSTATS` | **required to enable the counters.** Path of the CSV they are dumped to; rows are tagged `start`, `tick` and `exit` |
+| `AMIBERRY_D245_MMUSTATS_SECS` | seconds between `tick` rows (default 5; accepted range 1-3600, a value outside it keeps the default) |
+| `AMIBERRY_D245_MMUEVENTS` | **required to enable the event log**, and only honoured when the counters are already on. Path of the per-event CSV |
+| `AMIBERRY_D245_MMUEVENTS_MAX` | row cap for that log (default 4000000; accepted range 1000-200000000). On reaching it the file is closed and event recording stops for the rest of the run - a bound on disk use, not a ring buffer |
+
 ## Record format
 
 Little-endian throughout. Each segment begins with a 48-byte header:
