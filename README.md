@@ -9,6 +9,11 @@
 
 Built on the WinUAE emulation core, Amiberry delivers full Amiga compatibility across ARM, x86, RISC-V, and LoongArch64 hardware — from a Raspberry Pi to a desktop workstation. Custom JIT compilation for ARM64 and x86-64 provides maximum emulation speed.
 
+> **This is a fork**, tracking upstream BlitterStudio/amiberry and adding a bench for
+> Amiga Unix (SVR4/68k) work: Z3660 native SCSI emulation plus opt-in diagnostics, all
+> inert unless asked for. Branch of record: `amix-v830`, on upstream v8.3.0.
+> What it adds, how to build it, and its docs: **[docs/amix-fork.md](docs/amix-fork.md)**.
+
 ## Sponsors
 
 A huge thank you to the companies and individuals who support Amiberry development.

@@ -1,0 +1,118 @@
+# This fork: Amiberry as an Amiga Unix bench
+
+Upstream Amiberry is a general-purpose Amiga emulator. This fork exists for one
+narrow job on top of that: to be the machine that Amiga Unix (**Amix**, SVR4/68k)
+work is developed and tested against — kernel drivers, install media, accelerator
+firmware interop — where an emulated Amiga is faster to iterate on than the metal
+and can be instrumented in ways the metal cannot.
+
+Everything here is meant to stay a thin layer. Fork changes are either something
+upstream has no reason to want (a board only this project cares about, diagnostic
+instrumentation for one investigation) or something upstream should simply have,
+in which case the right destination is upstream — see *Already upstream* below
+for how much of that has already happened.
+
+## Branch of record
+
+**`amix-v830`.** It is upstream `v8.3.0` (`110ab1b`, 2026-08-05) plus the fork's
+own commits, rebased onto that tag on 2026-08-13. All fork work lands here.
+
+`master` is a stale copy of upstream's branch and is not used; take upstream from
+`origin/master`.
+
+## What it carries over v8.3.0
+
+| addition | what it is | where |
+|---|---|---|
+| **Z3660 native SCSI** | The Z3660 accelerator's onboard SCSI — the PiStorm `piscsi` mailbox — as a Zorro III AutoConfig board. No SCSI chip, no CDB parsing: a register file plus a block engine over hardfile/ISO backing. Exists nowhere upstream. | `src/z3660_scsi.cpp`, [`z3660-scsi.md`](z3660-scsi.md) |
+| **D245 disk-I/O capture** | Opt-in host-side capture of every block transfer at `hdf_write()`/`hdf_read()`, with enough fidelity to replay a run and check the backing store byte for byte, plus three Python analysers. | `src/d245_writelog.cpp`, `tools/d245-*.py`, [`d245-writelog.md`](d245-writelog.md) |
+| **68030 MMU fault counters** | Opt-in counters and an event log for the 68030 demand-paging fault/resume paths — built to answer "did this suspect path run at all while the corruption happened". | `src/d245_mmustats.cpp` |
+| **Four standalone emulator fixes** | `a2091` stops the WD33C93 worker thread before freeing its state; `fpp` makes a 68060 without an FPU still take the unimplemented-EA exception; `a2065` stops hex-dumping every transmitted frame when logging is off; `uaenet` reports frames the backend fails to put on the wire. Each is upstreamable on its own merits. | `src/a2091.cpp`, `src/fpp.cpp`, `src/a2065.cpp`, `src/osdep/amiberry_uaenet.cpp` |
+| **CPU-tester build wiring** | The 680x0 CPU tester corpus generator built as an optional host tool, `BUILD_CPUTEST_GEN=OFF` by default, with 68030/68040 generator configs. Nothing in the emulator changes. | `cmake/CpuTestGen.cmake`, [`cputest-generator.md`](cputest-generator.md) |
+
+Both D245 instruments are **off by default and free when off**: with their environment
+variables unset every call site is a load and a not-taken branch, and no emulator
+behaviour, output or timing changes. Nothing in the list above is enabled by a
+default build except the Z3660 board, which is compiled in (`WITH_Z3660`) but
+inert until a config asks for it.
+
+## Building the bench binary
+
+Out-of-tree, Ninja:
+
+```sh
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+ninja -C build amiberry
+```
+
+The binary is `build/amiberry`. Reconfiguring is only needed after a CMake
+change; day to day, `ninja -C build amiberry` is the whole loop.
+
+Two switches this fork adds, both off unless asked for:
+
+* `-DBUILD_CPUTEST_GEN=ON` — also build the `cputest_gen` host tool
+  ([`cputest-generator.md`](cputest-generator.md)).
+* `-DCMAKE_CXX_FLAGS=-DZ3660_DEBUG` — trace the Z3660 mailbox
+  ([`z3660-scsi.md`](z3660-scsi.md)). Use a separate build directory for it.
+
+## The fork's documentation
+
+| doc | what it is |
+|---|---|
+| [`z3660-scsi.md`](z3660-scsi.md) | The Z3660 native SCSI board: enabling it, the register map, transfer and bounce semantics, what is not modelled |
+| [`z3660-amix-guest-ram.md`](z3660-amix-guest-ram.md) | Sizing the RAM window on the Z3660 rig — why it must exist at `0x08000000`, and the ~128 MB guest ceiling past which an Amix guest dies silently |
+| [`amix-guest-cycle-exact.md`](amix-guest-cycle-exact.md) | A hand-written `.uae` that omits `cycle_exact` *selects* the cycle-exact core, which an Amix guest does not survive. Read before writing a config |
+| [`d245-writelog.md`](d245-writelog.md) | The emulated-disk I/O capture: what it records, how to enable it, the record format, and how to analyse a capture |
+| [`d245-damage-shape.md`](d245-damage-shape.md) | What shape the D245 damage is — displaced byte-exact copies, not wrong values, which excluded every page-granular mechanism |
+| [`d245-mmu030-comparison.md`](d245-mmu030-comparison.md) | Which 68030 MMU path the bench runs, and an audit of its fault-resume code against a sibling PMMU port |
+| [`d245-fixup-defect.md`](d245-fixup-defect.md) | The defect that turned out to be D245: a frame word packing two fields, one of which outlived its frame |
+| [`d245-install-parity.md`](d245-install-parity.md) | Evidence that the fix leaves undamaged guest output bit-identical |
+| [`upstream-patchset-mmu030.md`](upstream-patchset-mmu030.md) | The three further MMU patches sent upstream, their measured blast radius, and the fourth candidate withdrawn |
+| [`cputest-generator.md`](cputest-generator.md) | The 680x0 CPU tester corpus generator: what is built, what is not, and the licence position |
+
+Everything else in `docs/` is upstream's — including the Jekyll site that builds
+`amiberry.com`.
+
+> **Keep GitHub Pages disabled on this fork.** `docs/CNAME` contains
+> `amiberry.com`. It is upstream's file and should stay as it is, but a fork that
+> turned Pages on would publish a site claiming upstream's domain. The fork docs
+> above are deliberately indexed from here rather than added to upstream's card
+> grid in `docs/index.md`, for the same reason: that page is upstream's.
+
+## Already upstream — do not re-patch
+
+Three things this project depends on look like fork features and are not. They
+are upstream code, reached by staying current with upstream rather than by
+carrying a patch:
+
+* **A4091 / 53C710 SCSI, tape and CD.** Upstream work in `src/ncr_scsi.cpp` and
+  `src/qemuvga/lsi53c710.cpp` — Bernie Innocenti's PRs #2156, #2157 and #2158,
+  plus upstream maintenance since (#2174). This fork has never patched either
+  file.
+* **The a2065 hsync receive poll.** Merged upstream on 2026-07-08 as `9890eec`
+  (PR #2153). The only local `a2065` change left is the TX log gating above.
+* **The 68030 MMU fault-resume fixes.** Found here, fixed upstream on 2026-07-26
+  as `e1fc1c7` and `135c94d`, both in `v8.3.0`. This tree carries no local MMU
+  patch; the notes above are the investigation, not a patch set.
+
+## History
+
+* **2026-07-11** — Z3660 native SCSI emulation lands, with optional mailbox
+  tracing.
+* **2026-07-25 – 07-26** — the D245 campaign: an emulation-only corruption of a
+  guest linker's output under demand paging. Disk capture and MMU counters
+  built, the damage characterised, the mechanism found in the 68030 fault-resume
+  path, and the fix measured at 0 corrupt links in 39 against 55 % and 59 % on
+  matched controls.
+* **2026-07-26** — the resulting patches go upstream and are accepted the same
+  day (`e1fc1c7`, `135c94d`), covering both RTE variants. The fork's own MMU
+  patches stay on the investigation branch and never reach the branch of record;
+  what this tree runs is upstream's code.
+* **2026-08-13** — the fork is rebased onto upstream `v8.3.0`; `amix-v830`
+  becomes the branch of record.
+* **2026-08-16 – 08-27** — four small standalone emulator fixes (a2065, uaenet,
+  a2091, fpp).
+* **2026-08-28** — the 680x0 CPU tester generator is wired into the build as an
+  optional host tool.
+* **2026-09-01** — this page, `z3660-scsi.md`, and a pass correcting the MMU
+  notes to record that their defects were fixed upstream.
