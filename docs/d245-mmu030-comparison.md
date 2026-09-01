@@ -7,6 +7,19 @@ UAE lineage whose demand-paging bugs were root-caused on real Amiga Unix hardwar
 
 Nothing here is a fix. It is the map that says where to look.
 
+> **Status 2026-07-26: both live defects this note raised were fixed upstream.**
+> `135c94d` re-points `regs.opcode`/`regs.irc` at the resumed instruction — in
+> *both* RTE variants, not just the one §B proposes it for — and gates the FMOVEM
+> restore on the frame's state word rather than the per-instruction global (§C).
+> The third defect, A, was withdrawn here and never was one. The separate
+> address-register fixup defect that this campaign went on to find got its own
+> upstream fix the same day, `e1fc1c7` (see `d245-fixup-defect.md`). Both commits
+> are in this branch's base, upstream `v8.3.0` (`110ab1b`), so this tree carries
+> **upstream's fix, not a local patch** — `upstream-patchset-mmu030.md` records
+> what was sent and what came back. What follows is the audit as it stood before
+> that, with the verdict column corrected and dated notes added where the source
+> has since moved.
+
 ## What the bench engages
 
 The bench profile is a 68030 with a 68030 MMU, `cpu_compatible=false`,
@@ -85,13 +98,14 @@ defects here — this tree still has the upstream code.
 | 10 | diagnostics only | — | **n/a** | the sibling's own ledger marks it drop |
 | 11 | **multi-fault continuation corrupts the frame PC** | genuine against 4.4.0-era code | **not present — checked and withdrawn** | see A below |
 | 12 | scope-gating of their own changes | — | **n/a** | |
-| 13 | **in-RTE retry-access re-fault mis-attributes the frame** | genuine | **DEFECT PRESENT** | see B below |
+| 13 | **in-RTE retry-access re-fault mis-attributes the frame** | genuine | **was present; fixed upstream (`135c94d`)** | see B below |
 
 So of thirteen, twelve are already-present upstream code, artefacts of the sibling's
-simplified frame, or — number 11 — a defect this tree does not have. **One describes a
-defect this tree still has**, number 13, in the multi-fault path: the one part of the
-machinery the sibling reached only after its frame builder was complete, i.e. the part
-its campaign explored *beyond* upstream.
+simplified frame, or — number 11 — a defect this tree does not have. **One described a
+defect this tree had when the audit was written**, number 13, in the multi-fault path:
+the one part of the machinery the sibling reached only after its frame builder was
+complete, i.e. the part its campaign explored *beyond* upstream. It was reported and is
+now fixed upstream (`135c94d`); §B below is kept as the analysis that found it.
 
 Number 11 was carried here as a second such defect for a while, and it is not one.
 Section A below was written as a defect report and has been rewritten to say why it
@@ -188,6 +202,11 @@ applied to the `mmu030c` twin (`cpummu30.cpp:3320`): `regs.irc` is a live
 prefetch-pipeline word on that path, so the same write there would trade one defect for
 another.
 
+> As shipped upstream in `135c94d`, the guarded write **is** in both variants —
+> `cpummu30.cpp:3073` and `:3553` in the current worktree. The reservation above was
+> ours and upstream did not share it; a reader following the line numbers will find
+> the twin patched.
+
 ### C. FMOVEM continuation state is saved but never restored
 
 The `$B` builder stashes `mmu030_fmovem_store[0..1]` in the last two access slots when
@@ -243,10 +262,14 @@ not a description, and defect A and B should be re-checked against current
 upstream before being fixed here — an upstream fix, if one exists, is the better
 thing to take.
 
-> That warning was written before either was fixed, and it was right about A,
-> which the current source already handles (§A). It was checked too late: A was
-> landed as a fix first and withdrawn afterwards. Read this paragraph as a
-> standing instruction, not a caveat.
+> That warning was written before either was fixed, and it was right twice over.
+> It was right about A, which the current source already handles (§A), and it was
+> checked too late: A was landed as a fix first and withdrawn afterwards. And its
+> "if one exists" is now settled — B and C were reported upstream and fixed there
+> on 2026-07-26 (`e1fc1c7`, `135c94d`), so the better thing to take does exist and
+> is what this branch carries. Read this paragraph as a standing instruction, not
+> a caveat: the shallow clone is still shallow, and every "present" verdict above
+> is still a reading of source rather than of history.
 
 *Only the non-`cpu_compatible` path was audited in depth.* The bench does not set
 `cpu_compatible`, so `m68k_do_rte_mmu030c` and the `*_mmu030c_state` accessors do

@@ -234,6 +234,11 @@ built at one guest address, `0x07800544`, executing opcode `0x0e98`:
 
 ## The fix
 
+*(As written here, and as landed on the investigation branch. It is **not** what
+this branch carries — upstream fixed it independently the same day, in a
+different but equivalent place. See "Outcome" at the end before matching any of
+the line numbers below against the source.)*
+
 Restore only the byte that belongs to `mmu030_state[2]`
 (`cpummu30.cpp:3047` and the `cpu_compatible` variant at `:3535`):
 
@@ -311,3 +316,33 @@ tools/d245-mmuevents.py match   mmuevents.csv --ref ref.unix --bad bad.unix
 The counter to watch is the difference between `fixup_rte` and `fixup_fault` in
 `mmustats.csv`, which on a correct build is 0 and on a build with this defect is
 the damage displacement divided by four.
+
+## Outcome: fixed upstream, 2026-07-26
+
+The defect was reported upstream and fixed there the same day, so **this fork
+carries no local patch for it**. Upstream's commits are in `v8.3.0`'s history
+(`110ab1b`) and therefore in this branch:
+
+* `e1fc1c7` — "68030 MMU MMU030_REG_FIXUP possible fix when bus error handler
+  exceptions are stacked": the same one-liner in `m68k_do_rte_mmu030`, placed at
+  the *extraction* rather than at the write-back —
+
+  ```c
+  regs.wb3_status = mmu030_state_2 >> 8;
+  mmu030_state_2 &= 0x00ff;          /* cpummu30.cpp:2999 */
+  ```
+
+  which is exactly equivalent: between that point and `mmu030_state[2] =
+  mmu030_state_2;` at `:3047`, the local has no other reader in the function.
+* `135c94d` — the same line for the `cpu_compatible` twin, `:3461`, feeding the
+  store at `:3527`. That variant was section 1 of the follow-up patch set
+  (`upstream-patchset-mmu030.md`), which upstream took whole.
+
+So a reader who goes to `cpummu30.cpp:3047` looking for the mask above will not
+find it there; it is 48 lines up. What the mask does, and why the field must not
+outlive its frame, is unchanged.
+
+The measurement in *Validation* stands as it was taken — 55 % and 59 % corrupt on
+two matched pre-fix baselines against 0 of 39 after — and is now validation of
+upstream's code rather than of ours, the two being byte-identical objects (the
+comparison is in `upstream-patchset-mmu030.md`).

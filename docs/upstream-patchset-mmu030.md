@@ -235,3 +235,25 @@ core (a fork of the Z3660 accelerator firmware). So either their port had
 dropped the `instruction_pc` assignment out of `m68k_setpci`, or it arrived
 upstream after 4.4.0. Either way, current source is fine and we are not sending
 a patch for it.
+
+---
+
+## Outcome: accepted upstream, 2026-07-26
+
+All three landed the same day they were sent, in two upstream commits by
+Dimitris Panokostas:
+
+| here | upstream | where it sits now |
+|---|---|---|
+| 1 — frame-word aliasing in the `c` twin | `135c94d` | `cpummu30.cpp:3461`, `mmu030_state_2 &= 0x00ff;` (the non-`c` variant had already got it in `e1fc1c7`, `:2999`) |
+| 2 — re-point `regs.opcode`/`regs.irc` at the resumed instruction | `135c94d` | `:3073` and `:3553`, both RTE variants, under the comment "Restore PC and current opcode to retried instruction" |
+| 3 — gate the FMOVEM restore on the frame's state word | `135c94d` | `:2985` and `:3447`, both variants, `if (mmu030_state_1 & MMU030_STATEFLAG1_FMOVEM)` |
+
+`e1fc1c7` ("68030 MMU MMU030_REG_FIXUP possible fix when bus error handler
+exceptions are stacked") is the fix for the address-register fixup report this
+note follows up on, written the way section 1 above predicted it would be —
+masking next to the `>> 8` rather than at the `mmu030_state[2] =` store.
+
+This fork therefore carries **no local 68030 MMU patch**. Everything the
+campaign produced reached this tree through upstream, in `v8.3.0`'s history
+(`110ab1b`), and the line numbers above are readings of the current worktree.
