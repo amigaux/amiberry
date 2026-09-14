@@ -485,7 +485,6 @@ extern int last_y;
 
 extern struct romdata *scan_single_rom (const TCHAR *path);
 extern void update_gui_screen();
-extern void cap_fps(uint64_t start);
 extern long get_file_size(const std::string& filename);
 extern bool download_file(const std::string& source, const std::string& destination, bool keep_backup);
 extern bool download_file(const std::string& source, const std::string& destination, bool keep_backup,
@@ -535,6 +534,7 @@ extern void load_default_theme();
 extern void load_default_dark_theme();
 extern void apply_imgui_theme();
 extern void rebuild_gui_fonts();
+extern void invalidate_gui_window_size_init();
 
 extern void SetLastLoadedConfig(const char* filename);
 extern void set_last_active_config(const char* filename);
