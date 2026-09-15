@@ -970,7 +970,11 @@ static void zz_set_pan(zz9000_state *data, uae_u32 base, int x, int y,
 		(static_cast<int64_t>(x) << shift) +
 		static_cast<int64_t>(y) * (static_cast<int64_t>(width) << shift);
 	data->pan_offset = offset < 0 ? 0 : static_cast<uae_u32>(offset);
-	data->pan_width = width;
+	// A zero pan width means "the mode's own width". The firmware only
+	// overrides the scanout stride when the panning width is both non-zero and
+	// different from the mode width (ZZ9000OS/Z3660 video.c:809-812); storing
+	// the zero verbatim gave a pitch of 0 and repeated row 0 down the screen.
+	data->pan_width = width ? width : static_cast<uae_u32>(data->width);
 	data->modified = true;
 }
 
