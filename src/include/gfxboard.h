@@ -49,6 +49,7 @@ extern struct gfxboard_func a2410_func;
 extern struct gfxboard_func harlequin_func;
 extern struct gfxboard_func rainbowii_func;
 extern struct gfxboard_func zz9000_func;
+extern struct gfxboard_func z3660_rtg_func;
 
 extern void vga_io_put(int board, int portnum, uae_u8 v);
 extern uae_u8 vga_io_get(int board, int portnum);
@@ -113,6 +114,7 @@ void gfxboard_intreq(void *p, int act, bool safe);
 #define GFXBOARD_ID_VOODOO5_PCI 42
 #define GFXBOARD_ID_ZZ9000_Z2 43
 #define GFXBOARD_ID_ZZ9000_Z3 44
+#define GFXBOARD_ID_Z3660_RTG 45
 
 #define GFXBOARD_BUSTYPE_Z 0
 #define GFXBOARD_BUSTYPE_PCI 1

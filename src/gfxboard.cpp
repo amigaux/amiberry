@@ -454,6 +454,20 @@ static const struct gfxboard boards[] =
 		0x00000000, 0x08000000, 0x08000000, 0x08000000, 0, 3, 6, false, true,
 		0, 0x83, &zz9000_func, {}, 0x20
 	},
+#ifdef WITH_Z3660
+	// Fork-only bench board: the Z3660 accelerator's RTG as its firmware
+	// presents it with autoconfig_rtg NO - hard-mapped at a fixed address,
+	// no manufacturer/product, never in the guest's AutoConfig walk. The
+	// non-autoconfig configtype is what keeps it out of that walk; the board
+	// maps its own window from z3660_rtg_init(). See docs/z3660-rtg.md.
+	{
+		GFXBOARD_ID_Z3660_RTG,
+		_T("Z3660 RTG [hard-mapped]"), _T("Z3660"), _T("Z3660_RTG"),
+		0, 0, 0, 0,
+		0x00000000, 0x08000000, 0x08000000, 0x08000000, 0, BOARD_NONAUTOCONFIG_BEFORE, -1, false, false,
+		0, 0, &z3660_rtg_func
+	},
+#endif
 #if 0
 	{
 		GFXBOARD_ID_GD5446_PCI,

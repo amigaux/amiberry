@@ -31,6 +31,7 @@ sources came through byte-identical. All fork work lands here.
 | addition | what it is | where |
 |---|---|---|
 | **Z3660 native SCSI** | The Z3660 accelerator's onboard SCSI — the PiStorm `piscsi` mailbox — as a Zorro III AutoConfig board. No SCSI chip, no CDB parsing: a register file plus a block engine over hardfile/ISO backing. Exists nowhere upstream. | `src/z3660_scsi.cpp`, [`z3660-scsi.md`](z3660-scsi.md) |
+| **Z3660 RTG stand-in** | The Z3660 accelerator's onboard RTG as its firmware presents it with `autoconfig_rtg NO`: a 128 MB window hard-mapped at `0x10000000` with no AutoConfig entry at all, a 32-bit register file that is a re-spin of the ZZ9000's, and the framebuffer at `+0x200000`. Modelled on the ZZ9000 board's state, blitter and scanout rather than on a copy of them. Exists nowhere upstream. | `src/zz9000.cpp`, [`z3660-rtg.md`](z3660-rtg.md) |
 | **D245 disk-I/O capture** | Opt-in host-side capture of every block transfer at `hdf_write()`/`hdf_read()`, with enough fidelity to replay a run and check the backing store byte for byte, plus three Python analysers. | `src/d245_writelog.cpp`, `tools/d245-*.py`, [`d245-writelog.md`](d245-writelog.md) |
 | **68030 MMU fault counters** | Opt-in counters and an event log for the 68030 demand-paging fault/resume paths — built to answer "did this suspect path run at all while the corruption happened". | `src/d245_mmustats.cpp` |
 | **Four standalone emulator fixes** | `a2091` stops the WD33C93 worker thread before freeing its state; `fpp` makes a 68060 without an FPU still take the unimplemented-EA exception; `a2065` stops hex-dumping every transmitted frame when logging is off; `uaenet` reports frames the backend fails to put on the wire. Each is upstreamable on its own merits. | `src/a2091.cpp`, `src/fpp.cpp`, `src/a2065.cpp`, `src/osdep/amiberry_uaenet.cpp` |
@@ -72,6 +73,7 @@ Two switches this fork adds, both off unless asked for:
 | doc | what it is |
 |---|---|
 | [`z3660-scsi.md`](z3660-scsi.md) | The Z3660 native SCSI board: enabling it, the register map, transfer and bounce semantics, what is not modelled |
+| [`z3660-rtg.md`](z3660-rtg.md) | The Z3660 RTG stand-in: enabling it, why it carries no AutoConfig entry, the register file, the mode ids, and the panning-width rule the bench depends on |
 | [`z3660-amix-guest-ram.md`](z3660-amix-guest-ram.md) | Sizing the RAM window on the Z3660 rig — why it must exist at `0x08000000`, and the ~128 MB guest ceiling past which an Amix guest dies silently |
 | [`amix-guest-cycle-exact.md`](amix-guest-cycle-exact.md) | A hand-written `.uae` that omits `cycle_exact` *selects* the cycle-exact core, which an Amix guest does not survive. Read before writing a config |
 | [`d245-writelog.md`](d245-writelog.md) | The emulated-disk I/O capture: what it records, how to enable it, the record format, and how to analyse a capture |
@@ -137,3 +139,6 @@ carrying a patch:
   any other board that owns its VRAM outside `gfxmem_banks[0]`) no longer throws
   away guest boot state when its VRAM size is seen to differ. It lands two lines
   above this fork's Z3660 board entry in `src/expansion.cpp`.
+* **2026-09-15** — `zz_set_pan` stops reading a zero panning width as a literal
+  pitch of 0, and the Z3660 RTG stand-in lands beside the ZZ9000 model
+  ([`z3660-rtg.md`](z3660-rtg.md)) for the `amix-z3660rtg` driver's bench step 2.

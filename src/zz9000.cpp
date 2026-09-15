@@ -6,6 +6,12 @@
  * allocator and packed-YUV video overlay use the same GFXData command
  * interface as the hardware.
  *
+ * The end of this file also carries the Z3660 accelerator's RTG, a
+ * fork-only bench stand-in.  Its register file is a 32-bit re-spin of the
+ * same ABI at a different base with a different board identity, so it is
+ * modelled on the state, blitter and scanout code above rather than on a
+ * copy of it; see docs/z3660-rtg.md.
+ *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include "sysconfig.h"
@@ -33,6 +39,24 @@ static constexpr uae_u32 ZZ9000_SURFACE_HEAP_SIZE = 0x02b00000;
 static constexpr uae_u32 ZZ9000_SURFACE_HEAP_END =
 	ZZ9000_SURFACE_HEAP + ZZ9000_SURFACE_HEAP_SIZE;
 static constexpr int ZZ9000_MAX_SURFACES = 1024;
+
+/* --- Z3660 RTG stand-in (fork only) ------------------------------------- *
+ * Placement and window layout are firmware facts: the board is hard-mapped
+ * at 0x10000000 by reset_autoconfig() and never enters the guest's
+ * AutoConfig walk (Z3660 firmware cpu_emulator.cpp:221-226,
+ * uae_emulator.cpp:1019-1023); the framebuffer starts at +0x200000
+ * (memorymap.h:18) and the register file occupies the first 4 KB, with the
+ * firmware's UART-logged "test area" right behind it at +0x1000
+ * (rtg.c:573-577,646-673).                                                 */
+static constexpr uae_u32 Z3660_RTG_BASE = 0x10000000;
+static constexpr uae_u32 Z3660_RTG_SIZE = 0x08000000;
+static constexpr uae_u32 Z3660_RTG_REGISTERS_SIZE = 0x00001000;
+static constexpr uae_u32 Z3660_RTG_TEST_AREA_END = 0x00002000;
+static constexpr uae_u32 Z3660_RTG_MEMORY_BASE = 0x00200000;
+// (REVISION_MAJOR << 8) | REVISION_MINOR, REVISION_BETA (rtg.c:805-812)
+static constexpr uae_u32 Z3660_RTG_FW_VERSION = 0x00000103;
+static constexpr uae_u32 Z3660_RTG_FW_BETA = 21;
+static constexpr int Z3660_RTG_LOG_LIMIT = 8;
 
 enum zz9000_color_mode {
 	ZZ_COLOR_CLUT,
@@ -87,6 +111,36 @@ enum zz9000_register {
 	ZZ_REG_FW_VERSION = 0xc0,
 	ZZ_REG_CONFIG_KEY = 0xe8,
 	ZZ_REG_CONFIG_PRESENT = 0xea
+};
+
+/* Z3660 register file: 32-bit words from 0x100 (firmware rtg/zzregs.h).
+ * Nothing answers below 0x100 - a model that replied to the ZZ9000's
+ * HW_VERSION at 0x00 or FW_VERSION at 0xc0 there would make a ZZ9000 driver
+ * row attach to this board, which must not happen. */
+enum z3660_rtg_register {
+	Z3660_REG_MODE = 0x100,
+	Z3660_REG_CONFIG = 0x104,
+	Z3660_REG_X1 = 0x110,
+	Z3660_REG_Y1 = 0x114,
+	Z3660_REG_X2 = 0x118,
+	Z3660_REG_Y2 = 0x11c,
+	Z3660_REG_PAN = 0x120,
+	Z3660_REG_ROW_PITCH = 0x124,
+	Z3660_REG_X3 = 0x128,
+	Z3660_REG_Y3 = 0x12c,
+	Z3660_REG_RGB = 0x130,
+	Z3660_REG_FILLRECT = 0x134,
+	Z3660_REG_COPYRECT = 0x138,
+	Z3660_REG_BLIT_SRC = 0x140,
+	Z3660_REG_BLIT_DST = 0x144,
+	Z3660_REG_COLORMODE = 0x148,
+	Z3660_REG_SRC_PITCH = 0x14c,
+	Z3660_REG_VBLANK_STATUS = 0x17c,
+	Z3660_REG_SET_SPLIT_POS = 0x188,
+	Z3660_REG_FW_VERSION = 0x1a0,
+	Z3660_REG_FW_BETA = 0x280,
+	Z3660_REG_FW_ALFA = 0x284,
+	Z3660_REG_OP_CAPTUREMODE = 0x30c
 };
 
 enum zz9000_dma_op {
@@ -174,6 +228,19 @@ struct zz9000_state {
 	int devnum;
 	int monitor_id;
 	bool z3;
+	// Z3660 RTG stand-in: a different register ABI over the same machinery.
+	bool z3660;
+	bool mode_valid;
+	uae_u32 memory_base;
+	uae_u32 config_register;
+	uae_u8 z3660_shadow[Z3660_RTG_REGISTERS_SIZE + 4];
+	uae_u32 z3660_log_last_offset;
+	uae_u32 z3660_log_last_value;
+	bool z3660_log_last_valid;
+	int z3660_log_unmapped_write;
+	int z3660_log_unmapped_read;
+	int z3660_log_test_area;
+	int z3660_log_gap;
 	uae_u32 configured;
 	uae_u32 card_size;
 	uae_u8 *memory;
@@ -296,7 +363,9 @@ static inline void zz_write_le32(uae_u8 *p, uae_u32 value)
 
 static uae_u8 *zz_memory_ptr(zz9000_state *data, uae_u32 offset, uae_u32 size = 1)
 {
-	const uae_u64 card_offset = static_cast<uae_u64>(ZZ9000_MEMORY_BASE) + offset;
+	// Guest-visible framebuffer offsets are relative to the board's memory
+	// window: 0x10000 on the ZZ9000, 0x200000 on the Z3660.
+	const uae_u64 card_offset = static_cast<uae_u64>(data->memory_base) + offset;
 	if (card_offset + size > data->card_size)
 		return nullptr;
 	return data->memory + card_offset;
@@ -400,6 +469,41 @@ static bool zz_mode_dimensions(int mode, int *width, int *height)
 		case 11: *width = 2560; *height = 1440; break;
 		case 16: *width = 640; *height = 400; break;
 		case 17: *width = 1920; *height = 800; break;
+		default: return false;
+	}
+	return true;
+}
+
+/* Z3660 mode ids (firmware rtg/zz_video_modes.h:3-27). Ids 0-11 are the
+ * ZZ9000's, except that 7 (1920x1080p50) does exist here; 12-15 are the
+ * 720x576/720x480 non-standard PAL/NTSC variants, 16-21 differ from the
+ * ZZ9000's table outright - 17 is 1280x800, not 1920x800 - and 22 (CUSTOM)
+ * is refused. All 60 Hz as far as the emulated output is concerned. */
+static bool z3660_mode_dimensions(int mode, int *width, int *height)
+{
+	switch (mode) {
+		case 0: *width = 1280; *height = 720; break;
+		case 1: *width = 800; *height = 600; break;
+		case 2: *width = 640; *height = 480; break;
+		case 3: *width = 1024; *height = 768; break;
+		case 4: *width = 1280; *height = 1024; break;
+		case 5: *width = 1920; *height = 1080; break;
+		case 6: *width = 720; *height = 576; break;
+		case 7: *width = 1920; *height = 1080; break;
+		case 8: *width = 720; *height = 480; break;
+		case 9: *width = 640; *height = 512; break;
+		case 10: *width = 1600; *height = 1200; break;
+		case 11: *width = 2560; *height = 1440; break;
+		case 12: *width = 720; *height = 576; break;
+		case 13: *width = 720; *height = 480; break;
+		case 14: *width = 720; *height = 576; break;
+		case 15: *width = 720; *height = 480; break;
+		case 16: *width = 640; *height = 400; break;
+		case 17: *width = 1280; *height = 800; break;
+		case 18: *width = 1920; *height = 1200; break;
+		case 19: *width = 1600; *height = 900; break;
+		case 20: *width = 1680; *height = 1050; break;
+		case 21: *width = 1366; *height = 768; break;
 		default: return false;
 	}
 	return true;
@@ -1281,8 +1385,17 @@ static void zz_set_mode(zz9000_state *data, uae_u16 value)
 	const int mode = value & 0xff;
 	const int color_mode = (value >> 8) & 0x0f;
 	const int scale_mode = (value >> 12) & 0x0f;
-	if (!zz_mode_dimensions(mode, &width, &height) || !zz_bytes_per_pixel(color_mode))
+	const bool known = data->z3660 ? z3660_mode_dimensions(mode, &width, &height) :
+		zz_mode_dimensions(mode, &width, &height);
+	if (!known || !zz_bytes_per_pixel(color_mode))
 		return;
+	// The Z3660 firmware reprograms its output only when the (mode, colour,
+	// scale) triple actually changes; an unchanged triple is a no-op and it
+	// prints "video mode cached" (rtg.c:1111-1132).
+	if (data->z3660 && data->mode_valid && data->mode_id == mode &&
+		data->color_mode == color_mode && data->scale_mode == scale_mode)
+		return;
+	data->mode_valid = true;
 	data->mode_id = mode;
 	data->color_mode = color_mode;
 	data->scale_mode = scale_mode;
@@ -1297,6 +1410,11 @@ static void zz_set_mode(zz9000_state *data, uae_u16 value)
 	data->modified = true;
 	if (data->capture_mode) {
 		data->capture_mode = false;
+		gfxboard_set(data->monitor_id, true);
+	} else if (data->z3660 && !data->visible) {
+		// The Z3660 owns its single output with no capture input and no
+		// switch-back register: the firmware shows its own splash until the
+		// guest's first MODE write reprograms the display (video.c:245-270).
 		gfxboard_set(data->monitor_id, true);
 	}
 }
@@ -1857,6 +1975,7 @@ static bool zz9000_init(autoconfig_info *aci)
 	data->devnum = aci->devnum;
 	data->monitor_id = aci->prefs->rtgboards[aci->devnum].monitor_id;
 	data->z3 = z3;
+	data->memory_base = ZZ9000_MEMORY_BASE;
 	data->card_size = z3 ? ZZ9000_Z3_SIZE : ZZ9000_Z2_SIZE;
 	data->memory = xcalloc(uae_u8, data->card_size);
 	if (!data->memory) {
@@ -1881,4 +2000,425 @@ gfxboard_func zz9000_func = {
 	zz9000_refresh,
 	zz9000_toggle,
 	zz9000_configured
+};
+
+/* ======================================================================== *
+ *  Z3660 RTG stand-in (fork only; see docs/z3660-rtg.md)
+ *
+ *  A bench model of the RTG the Z3660 accelerator's firmware presents to the
+ *  guest in its shipped `autoconfig_rtg NO` configuration: a 128 MB window
+ *  hard-mapped at 0x10000000 with no AutoConfig entry, a 32-bit register file
+ *  from 0x100, and the framebuffer at +0x200000.  The register ABI is a
+ *  re-spin of the ZZ9000's, so everything above this line that does not
+ *  depend on the ZZ9000's register numbering - the mode/colour state, the
+ *  blitter, the panning arithmetic, the scanout and the toggle/vsync hooks -
+ *  is reused as-is; only the decode, the window layout and the board
+ *  identity are new.
+ * ======================================================================== */
+
+static zz9000_state *z3660_rtg_board;
+
+static uae_u32 REGPARAM2 z3660_rtg_lget(uaecptr addr);
+static uae_u32 REGPARAM2 z3660_rtg_wget(uaecptr addr);
+static uae_u32 REGPARAM2 z3660_rtg_bget(uaecptr addr);
+static void REGPARAM2 z3660_rtg_lput(uaecptr addr, uae_u32 value);
+static void REGPARAM2 z3660_rtg_wput(uaecptr addr, uae_u32 value);
+static void REGPARAM2 z3660_rtg_bput(uaecptr addr, uae_u32 value);
+static int REGPARAM2 z3660_rtg_check(uaecptr addr, uae_u32 size);
+static uae_u8 *REGPARAM2 z3660_rtg_xlate(uaecptr addr);
+
+static addrbank z3660_rtg_bank = {
+	z3660_rtg_lget, z3660_rtg_wget, z3660_rtg_bget,
+	z3660_rtg_lput, z3660_rtg_wput, z3660_rtg_bput,
+	z3660_rtg_xlate, z3660_rtg_check, nullptr, nullptr, _T("Z3660 RTG"),
+	z3660_rtg_lget, z3660_rtg_wget,
+	/* Same reasoning as the ZZ9000 bank: the window is a private allocation,
+	 * not the board's natmem address, so JIT accesses go through the bank
+	 * translation instead of replaying a faulting direct access. */
+	ABFLAG_IO, S_READ | S_N_ADDR, S_WRITE | S_N_ADDR
+};
+
+static zz9000_state *z3660_rtg_find(uaecptr addr)
+{
+	zz9000_state *data = z3660_rtg_board;
+	if (!data || !data->configured || addr < data->configured)
+		return nullptr;
+	if (static_cast<uae_u64>(addr) >=
+		static_cast<uae_u64>(data->configured) + data->card_size)
+		return nullptr;
+	return data;
+}
+
+/* The firmware's test area at +0x1000 prints on the ARM UART on every access,
+ * and the 0x2000..0x1FFFFF gap belongs to piscsi and the boot ROM, neither of
+ * which this stand-in models.  The driver touches neither; log the first few
+ * so the bench can prove that, and then stay quiet. */
+static void z3660_rtg_note_window_access(zz9000_state *data, uae_u32 offset, bool write)
+{
+	if (offset >= Z3660_RTG_MEMORY_BASE)
+		return;
+	int *counter;
+	const TCHAR *what;
+	if (offset < Z3660_RTG_TEST_AREA_END) {
+		counter = &data->z3660_log_test_area;
+		what = _T("firmware test area");
+	} else {
+		counter = &data->z3660_log_gap;
+		what = _T("unmodelled piscsi/boot-ROM gap");
+	}
+	if (*counter >= Z3660_RTG_LOG_LIMIT)
+		return;
+	(*counter)++;
+	write_log(_T("Z3660 RTG: %s of the %s at +%06x%s\n"),
+		write ? _T("write") : _T("read"), what, offset,
+		*counter == Z3660_RTG_LOG_LIMIT ? _T(" (further accesses not logged)") : _T(""));
+}
+
+static uae_u32 z3660_rtg_read_register(zz9000_state *data, uae_u32 offset)
+{
+	/* MODE, CONFIG-less X1/Y1/X2/Y2, PAN, ROW_PITCH, COLORMODE and
+	 * VBLANK_STATUS have no read case in the firmware's read_rtg_register(),
+	 * so they read back as an unmapped register does: all ones
+	 * (rtg.c:1023-1026). There is deliberately nothing below 0x100. */
+	switch (offset) {
+		case Z3660_REG_CONFIG:
+			return data->config_register;
+		case Z3660_REG_FW_VERSION:
+			return Z3660_RTG_FW_VERSION;
+		case Z3660_REG_FW_BETA:
+			return Z3660_RTG_FW_BETA;
+		case Z3660_REG_FW_ALFA:
+			return 0;
+		default:
+			if (offset < 0x100 && data->z3660_log_unmapped_read < Z3660_RTG_LOG_LIMIT) {
+				data->z3660_log_unmapped_read++;
+				write_log(_T("Z3660 RTG: read of unmapped register %03x -> ffffffff%s\n"),
+					offset, data->z3660_log_unmapped_read == Z3660_RTG_LOG_LIMIT ?
+					_T(" (further such reads not logged)") : _T(""));
+			}
+			return 0xffffffff;
+	}
+}
+
+static void z3660_rtg_write_register(zz9000_state *data, uae_u32 offset, uae_u32 value)
+{
+	switch (offset) {
+		case Z3660_REG_MODE:
+			zz_set_mode(data, static_cast<uae_u16>(value));
+			break;
+		case Z3660_REG_CONFIG:
+			// Interrupt enable/ack on metal; the RTG driver never writes it.
+			data->config_register = value;
+			break;
+		case Z3660_REG_X1: data->x[0] = static_cast<uae_u16>(value); break;
+		case Z3660_REG_Y1: data->y[0] = static_cast<uae_u16>(value); break;
+		case Z3660_REG_X2: data->x[1] = static_cast<uae_u16>(value); break;
+		case Z3660_REG_Y2: data->y[1] = static_cast<uae_u16>(value); break;
+		case Z3660_REG_X3: data->x[2] = static_cast<uae_u16>(value); break;
+		case Z3660_REG_Y3: data->y[2] = static_cast<uae_u16>(value); break;
+		case Z3660_REG_PAN:
+			// rtg.c:1055-1066: one 32-bit register, and the firmware folds
+			// X1/Y1 into the offset and snapshots X2 as the pan width - the
+			// same arithmetic the ZZ9000's PAN_HI/PAN_LO pair ends up doing.
+			zz_set_pan(data, value, static_cast<int16_t>(data->x[0]),
+				static_cast<int16_t>(data->y[0]), data->x[1], data->blit_color_mode);
+			data->sprite_x_offset = static_cast<int16_t>(data->x[0]);
+			data->sprite_y_offset = static_cast<int16_t>(data->y[0]);
+			break;
+		case Z3660_REG_ROW_PITCH:
+			data->destination_pitch = static_cast<uae_u16>(value);
+			break;
+		case Z3660_REG_SRC_PITCH:
+			data->source_pitch = static_cast<uae_u16>(value);
+			break;
+		case Z3660_REG_RGB:
+			// rtg.c:1214, rect_rgb = swap32(zdata): byte-reversed, exactly
+			// what the ZZ9000's byte-swapped RGB_HI/RGB_LO pair produces.
+			data->foreground = (value >> 24) | ((value >> 8) & 0xff00) |
+				((value << 8) & 0xff0000) | (value << 24);
+			break;
+		case Z3660_REG_BLIT_SRC: data->source_offset = value; break;
+		case Z3660_REG_BLIT_DST: data->destination_offset = value; break;
+		case Z3660_REG_COLORMODE:
+			data->blit_color_mode = value & 0x0f;
+			// 15-bit is stored as 565 (rtg.c:1080-1085), so PAN's shift and
+			// every blit below already see the remapped mode.
+			if (data->blit_color_mode == ZZ_COLOR_RGB555)
+				data->blit_color_mode = ZZ_COLOR_RGB565;
+			data->blit_high = static_cast<uae_u8>(value >> 8);
+			break;
+		case Z3660_REG_FILLRECT:
+			zz_fill_rect(data, data->destination_offset, data->destination_pitch * 4,
+				data->x[0], data->y[0], data->x[1], data->y[1], data->blit_color_mode,
+				data->foreground, value & 0xff);
+			break;
+		case Z3660_REG_COPYRECT:
+			if (value == 1) {
+				zz_copy_rect(data, data->destination_offset, data->destination_pitch * 4,
+					data->x[2], data->y[2], data->destination_offset,
+					data->destination_pitch * 4, data->x[0], data->y[0], data->x[1],
+					data->y[1], data->blit_color_mode, data->blit_high, ZZ_MINTERM_SRC);
+			} else if (value == 2) {
+				zz_copy_rect(data, data->source_offset, data->source_pitch * 4,
+					data->x[2], data->y[2], data->destination_offset,
+					data->destination_pitch * 4, data->x[0], data->y[0], data->x[1],
+					data->y[1], data->blit_color_mode, 0xff, data->blit_high);
+			}
+			break;
+		case Z3660_REG_SET_SPLIT_POS:
+			data->split_offset = data->source_offset;
+			data->split_position = static_cast<int16_t>(value);
+			data->modified = true;
+			break;
+		default:
+			// Unmapped and unmodelled registers: writes ignored
+			// (rtg.c:2417-2420). OP_CAPTUREMODE is a firmware stub too.
+			break;
+	}
+}
+
+static void z3660_rtg_log_register_write(zz9000_state *data, uae_u32 offset, int size,
+	uae_u32 value, uae_u32 dispatched)
+{
+	if (offset < 0x100) {
+		if (data->z3660_log_unmapped_write >= Z3660_RTG_LOG_LIMIT)
+			return;
+		data->z3660_log_unmapped_write++;
+		write_log(_T("Z3660 RTG: ignored %d-byte write %08x to unmapped register %03x%s\n"),
+			size, value, offset, data->z3660_log_unmapped_write == Z3660_RTG_LOG_LIMIT ?
+			_T(" (further such writes not logged)") : _T(""));
+		return;
+	}
+	if (data->z3660_log_last_valid && data->z3660_log_last_offset == offset &&
+		data->z3660_log_last_value == dispatched)
+		return;
+	data->z3660_log_last_valid = true;
+	data->z3660_log_last_offset = offset;
+	data->z3660_log_last_value = dispatched;
+	write_log(_T("Z3660 RTG: W %03x = %08x (%d-byte write of %0*x)\n"),
+		offset & ~3U, dispatched, size, size * 2, value);
+}
+
+/* The real-CPU path re-reads the longword the FPGA landed in DDR at the raw
+ * address and dispatches it to the handler for (address & ~3), so a 16-bit
+ * write at 0x102 arrives at the 0x100 handler as value<<16 | stale(0x104) and
+ * a HI/LO pair never composes (rtg.c:570-583, write_rtg_register():1039-1042).
+ * The shadow image below is that DDR word. */
+static void z3660_rtg_register_write(zz9000_state *data, uae_u32 offset, int size,
+	uae_u32 value)
+{
+	for (int i = 0; i < size; ++i)
+		data->z3660_shadow[offset + i] =
+			static_cast<uae_u8>(value >> ((size - 1 - i) * 8));
+	const uae_u32 dispatched = zz_read_be32(data->z3660_shadow + offset);
+	z3660_rtg_log_register_write(data, offset, size, value, dispatched);
+	z3660_rtg_write_register(data, offset & ~3U, dispatched);
+}
+
+// A narrower read returns one lane of the 32-bit register (rtg.c:676-683):
+// FW_VERSION is 0x0000 as a word at 0x1a0 and 0x0103 as a word at 0x1a2.
+static uae_u32 z3660_rtg_register_read(zz9000_state *data, uae_u32 offset, int size)
+{
+	const uae_u32 value = z3660_rtg_read_register(data, offset & ~3U);
+	switch (size) {
+		case 4:
+			return value;
+		case 2:
+			return (offset & 2) ? (value & 0xffff) : (value >> 16);
+		default:
+			return (value >> ((3 - (offset & 3)) * 8)) & 0xff;
+	}
+}
+
+static uae_u32 REGPARAM2 z3660_rtg_lget(uaecptr addr)
+{
+	zz9000_state *data = z3660_rtg_find(addr);
+	if (!data)
+		return 0xffffffff;
+	const uae_u32 offset = addr - data->configured;
+	if (offset < Z3660_RTG_REGISTERS_SIZE)
+		return z3660_rtg_register_read(data, offset, 4);
+	z3660_rtg_note_window_access(data, offset, false);
+	if (offset + 4 > data->card_size)
+		return 0xffffffff;
+	return zz_read_be32(data->memory + offset);
+}
+
+static uae_u32 REGPARAM2 z3660_rtg_wget(uaecptr addr)
+{
+	zz9000_state *data = z3660_rtg_find(addr);
+	if (!data)
+		return 0xffff;
+	const uae_u32 offset = addr - data->configured;
+	if (offset < Z3660_RTG_REGISTERS_SIZE)
+		return z3660_rtg_register_read(data, offset, 2);
+	z3660_rtg_note_window_access(data, offset, false);
+	if (offset + 2 > data->card_size)
+		return 0xffff;
+	return zz_read_be16(data->memory + offset);
+}
+
+static uae_u32 REGPARAM2 z3660_rtg_bget(uaecptr addr)
+{
+	zz9000_state *data = z3660_rtg_find(addr);
+	if (!data)
+		return 0xff;
+	const uae_u32 offset = addr - data->configured;
+	if (offset < Z3660_RTG_REGISTERS_SIZE)
+		return z3660_rtg_register_read(data, offset, 1);
+	z3660_rtg_note_window_access(data, offset, false);
+	return offset < data->card_size ? data->memory[offset] : 0xff;
+}
+
+static void REGPARAM2 z3660_rtg_lput(uaecptr addr, uae_u32 value)
+{
+	zz9000_state *data = z3660_rtg_find(addr);
+	if (!data)
+		return;
+	const uae_u32 offset = addr - data->configured;
+	if (offset < Z3660_RTG_REGISTERS_SIZE) {
+		z3660_rtg_register_write(data, offset, 4, value);
+		return;
+	}
+	z3660_rtg_note_window_access(data, offset, true);
+	if (offset + 4 > data->card_size)
+		return;
+	zz_write_be32(data->memory + offset, value);
+	data->modified = true;
+}
+
+static void REGPARAM2 z3660_rtg_wput(uaecptr addr, uae_u32 value)
+{
+	zz9000_state *data = z3660_rtg_find(addr);
+	if (!data)
+		return;
+	const uae_u32 offset = addr - data->configured;
+	if (offset < Z3660_RTG_REGISTERS_SIZE) {
+		z3660_rtg_register_write(data, offset, 2, value & 0xffff);
+		return;
+	}
+	z3660_rtg_note_window_access(data, offset, true);
+	if (offset + 2 > data->card_size)
+		return;
+	data->memory[offset] = static_cast<uae_u8>(value >> 8);
+	data->memory[offset + 1] = static_cast<uae_u8>(value);
+	data->modified = true;
+}
+
+static void REGPARAM2 z3660_rtg_bput(uaecptr addr, uae_u32 value)
+{
+	zz9000_state *data = z3660_rtg_find(addr);
+	if (!data)
+		return;
+	const uae_u32 offset = addr - data->configured;
+	if (offset < Z3660_RTG_REGISTERS_SIZE) {
+		z3660_rtg_register_write(data, offset, 1, value & 0xff);
+		return;
+	}
+	z3660_rtg_note_window_access(data, offset, true);
+	if (offset >= data->card_size)
+		return;
+	data->memory[offset] = static_cast<uae_u8>(value);
+	data->modified = true;
+}
+
+static int REGPARAM2 z3660_rtg_check(uaecptr addr, uae_u32 size)
+{
+	zz9000_state *data = z3660_rtg_find(addr);
+	if (!data)
+		return 0;
+	const uae_u32 offset = addr - data->configured;
+	// The register page must always go through the handlers above, or a
+	// block-copying guest would read the raw allocation instead of the
+	// all-ones a write-only register owes it.
+	return offset >= Z3660_RTG_REGISTERS_SIZE && offset < data->card_size &&
+		size <= data->card_size - offset;
+}
+
+static uae_u8 *REGPARAM2 z3660_rtg_xlate(uaecptr addr)
+{
+	zz9000_state *data = z3660_rtg_find(addr);
+	if (!data)
+		return default_xlate(addr);
+	const uae_u32 offset = addr - data->configured;
+	if (offset < Z3660_RTG_REGISTERS_SIZE || offset >= data->card_size)
+		return default_xlate(addr);
+	data->modified = true;
+	return data->memory + offset;
+}
+
+static void z3660_rtg_free(void *userdata)
+{
+	auto *data = static_cast<zz9000_state *>(userdata);
+	if (!data)
+		return;
+#ifdef AMIBERRY
+	picasso_clear_external_host_cursor(data->monitor_id);
+#endif
+	if (z3660_rtg_board == data)
+		z3660_rtg_board = nullptr;
+	xfree(data->memory);
+	data->memory = nullptr;
+	xfree(data);
+}
+
+static void z3660_rtg_configured(void *userdata, uae_u32 address)
+{
+	auto *data = static_cast<zz9000_state *>(userdata);
+	data->configured = address;
+}
+
+static bool z3660_rtg_init(autoconfig_info *aci)
+{
+	aci->label = _T("Z3660 RTG");
+	aci->start = Z3660_RTG_BASE;
+	aci->size = Z3660_RTG_SIZE;
+	// Never presented to the guest's AutoConfig walk: the firmware maps the
+	// board itself and sets configured_z3 so the walk skips it
+	// (cpu_emulator.cpp:221-236). The Amix driver's Z3660 row depends on
+	// there being no autoconfig entry to find.
+	aci->zorro = -1;
+	if (!aci->doinit)
+		return true;
+
+	auto *data = xcalloc(zz9000_state, 1);
+	if (!data)
+		return false;
+	data->devnum = aci->devnum;
+	data->monitor_id = aci->prefs->rtgboards[aci->devnum].monitor_id;
+	data->z3 = true;
+	data->z3660 = true;
+	data->memory_base = Z3660_RTG_MEMORY_BASE;
+	data->card_size = Z3660_RTG_SIZE;
+	data->memory = xcalloc(uae_u8, data->card_size);
+	if (!data->memory) {
+		xfree(data);
+		return false;
+	}
+	data->sprite_colors[0] = 0x00ff00ff;
+	data->sprite_visible = false;
+	data->modified = true;
+	data->configured = Z3660_RTG_BASE;
+	z3660_rtg_board = data;
+	aci->addrbank = &z3660_rtg_bank;
+	aci->userdata = data;
+
+	map_banks(&z3660_rtg_bank, Z3660_RTG_BASE >> 16, Z3660_RTG_SIZE >> 16, 0);
+	write_log(_T("Z3660 RTG hard-mapped at %08x (%u MB), no autoconfig entry; ")
+		_T("registers %08x, framebuffer %08x, fw %x.%02x beta %u\n"),
+		Z3660_RTG_BASE, Z3660_RTG_SIZE >> 20, Z3660_RTG_BASE,
+		Z3660_RTG_BASE + Z3660_RTG_MEMORY_BASE,
+		Z3660_RTG_FW_VERSION >> 8, Z3660_RTG_FW_VERSION & 0xff, Z3660_RTG_FW_BETA);
+	return true;
+}
+
+gfxboard_func z3660_rtg_func = {
+	z3660_rtg_init,
+	z3660_rtg_free,
+	zz9000_reset,
+	zz9000_hsync,
+	zz9000_vsync,
+	zz9000_refresh,
+	zz9000_toggle,
+	z3660_rtg_configured
 };

@@ -3700,10 +3700,18 @@ static void expansion_add_autoconfig(struct uae_prefs *p)
 		struct rtgboardconfig *rbc = &p->rtgboards[i];
 		int type = gfxboard_get_configtype(rbc);
 		if (rbc->rtgmem_size && rbc->rtgmem_type >= GFXBOARD_HARDWARE && (type == BOARD_NONAUTOCONFIG_BEFORE || type == BOARD_PCI)) {
-			cards_set[cardno].flags = 4 | (i << 16);
 			cards_set[cardno].name = _T("MainBoardRTG");
 			cards_set[cardno].zorro = type;
-			cards_set[cardno++].initnum = gfxboard_init_memory;
+			if (gfxboard_get_func(rbc)) {
+				// Board with its own model (it maps its own window and is
+				// never offered to the AutoConfig walk), as in the Z2/Z3
+				// branches below.
+				cards_set[cardno].flags = (i << 16);
+				cards_set[cardno++].initnum = gfxboard_init_board;
+			} else {
+				cards_set[cardno].flags = 4 | (i << 16);
+				cards_set[cardno++].initnum = gfxboard_init_memory;
+			}
 		}
 	}
 #endif
