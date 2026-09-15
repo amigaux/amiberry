@@ -14,8 +14,14 @@ for how much of that has already happened.
 
 ## Branch of record
 
-**`amix-v830`.** It is upstream `v8.3.0` (`110ab1b`, 2026-08-05) plus the fork's
-own commits, rebased onto that tag on 2026-08-13. All fork work lands here.
+**`amix-v830`.** It started as upstream `v8.3.0` (`110ab1b`, 2026-08-05) plus the
+fork's own commits, rebased onto that tag on 2026-08-13, and has been kept
+current by merging upstream in since. The latest merge is `1140aaa`
+(2026-09-14), which brought the branch up to BlitterStudio `master` `808881e` —
+v8.3.0 plus 36 commits. Only `.gitignore` conflicted textually (upstream dropped
+its block of editor/tooling ignores, and the fork's `build.log` / `testdata/`
+lines sat immediately after it); everything else auto-merged and the fork's own
+sources came through byte-identical. All fork work lands here.
 
 `master` is a stale copy of upstream's branch and is not used; take upstream from
 `origin/master`.
@@ -47,6 +53,12 @@ ninja -C build amiberry
 
 The binary is `build/amiberry`. Reconfiguring is only needed after a CMake
 change; day to day, `ninja -C build amiberry` is the whole loop.
+
+On Linux and FreeBSD the build now also defines `AMIBERRY_GLES_FALLBACK`
+(`cmake/Dependencies.cmake`), which adds GL context modes 4 and 5 — a GLES 3.0
+context — to the end of the ladder tried in `src/osdep/gfx_window.cpp`. A bench
+log line `Requesting OpenGL ES 3.0 context (mode=4, ...)` after modes 0-3 have
+been tried is that new last-resort tier doing its job, not a regression.
 
 Two switches this fork adds, both off unless asked for:
 
@@ -116,3 +128,12 @@ carrying a patch:
   optional host tool.
 * **2026-09-01** — this page, `z3660-scsi.md`, and a pass correcting the MMU
   notes to record that their defects were fixed upstream.
+* **2026-09-14** — upstream `master` `808881e` (v8.3.0 + 36 commits) is merged
+  into `amix-v830` as `1140aaa`, the first upstream merge since the 08-13 rebase.
+  One textual conflict, in `.gitignore`. The change that matters to this bench is
+  upstream `06ff250`, *fix(rtg): preserve early startup choices on warm reset*:
+  `allocate_expamem()` now calls `memory_hardreset()` only when the RTG board is a
+  UAE graphics allocation, so a `GFXBOARD_HARDWARE` board (ZZ9000, A2410 — and
+  any other board that owns its VRAM outside `gfxmem_banks[0]`) no longer throws
+  away guest boot state when its VRAM size is seen to differ. It lands two lines
+  above this fork's Z3660 board entry in `src/expansion.cpp`.
