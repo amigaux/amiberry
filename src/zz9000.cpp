@@ -2076,13 +2076,12 @@ static void z3660_rtg_note_window_access(zz9000_state *data, uae_u32 offset, boo
 
 static uae_u32 z3660_rtg_read_register(zz9000_state *data, uae_u32 offset)
 {
-	/* MODE, CONFIG-less X1/Y1/X2/Y2, PAN, ROW_PITCH, COLORMODE and
-	 * VBLANK_STATUS have no read case in the firmware's read_rtg_register(),
-	 * so they read back as an unmapped register does: all ones
-	 * (rtg.c:1023-1026). There is deliberately nothing below 0x100. */
+	/* Only the three version registers have a read case in the firmware's
+	 * read_rtg_register() (rtg.c:772-1027). CONFIG, MODE, X1/Y1/X2/Y2, PAN,
+	 * ROW_PITCH, COLORMODE and VBLANK_STATUS do not, so they read back as an
+	 * unmapped register does: all ones (rtg.c:1023-1026). There is
+	 * deliberately nothing below 0x100 either. */
 	switch (offset) {
-		case Z3660_REG_CONFIG:
-			return data->config_register;
 		case Z3660_REG_FW_VERSION:
 			return Z3660_RTG_FW_VERSION;
 		case Z3660_REG_FW_BETA:
@@ -2107,7 +2106,8 @@ static void z3660_rtg_write_register(zz9000_state *data, uae_u32 offset, uae_u32
 			zz_set_mode(data, static_cast<uae_u16>(value));
 			break;
 		case Z3660_REG_CONFIG:
-			// Interrupt enable/ack on metal; the RTG driver never writes it.
+			// Interrupt enable/ack on metal; the RTG driver never writes it,
+			// and the firmware offers no way to read it back.
 			data->config_register = value;
 			break;
 		case Z3660_REG_X1: data->x[0] = static_cast<uae_u16>(value); break;
