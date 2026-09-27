@@ -103,6 +103,26 @@
 #define Z3660_DBG(...)	do { } while (0)
 #endif
 
+#ifdef Z3660_DEBUG
+/*
+ * Per-command accounting. Every trigger write is one command; it is "issued"
+ * when the write arrives and "completed" when the transfer (or the firmware's
+ * no-op for an unmapped unit / zero length / read-only medium) has returned.
+ * The model is synchronous, so the two must match whenever the guest is not
+ * inside a trigger write; the running totals make a missing completion
+ * visible in the log instead of inferred from gaps in the IO trace.
+ */
+static uae_u64 z3660_cmd_issued, z3660_cmd_completed;
+static uae_u32 z3660_unmodelled_reads;
+
+static void z3660_dbg_counts(const TCHAR *why)
+{
+	write_log(_T("Z3660: commands issued=%llu completed=%llu (%s)\n"),
+		(unsigned long long)z3660_cmd_issued,
+		(unsigned long long)z3660_cmd_completed, why);
+}
+#endif
+
 /* --- State --------------------------------------------------------------- */
 
 struct z3660_unit {
@@ -204,10 +224,10 @@ static void z3660_do_io(int unit, bool write, uae_u32 cmd)
 
 	bool bounced = guest < BOUNCE_THRESH;
 
-	Z3660_DBG(_T("Z3660: IO unit=%d %s cmd=0x%02x lba=%llu len=%u guest=0x%08x %s\n"),
+	Z3660_DBG(_T("Z3660: IO unit=%d %s cmd=0x%02x lba=%llu len=%u guest=0x%08x %s #%llu\n"),
 		unit, write ? _T("WRITE") : _T("READ"), cmd,
 		(unsigned long long)(off / (u->block_size ? u->block_size : 512)), len, (uae_u32)guest,
-		bounced ? _T("bounce") : _T("direct"));
+		bounced ? _T("bounce") : _T("direct"), (unsigned long long)z3660_cmd_issued);
 
 	if (write) {
 		if (u->is_cd || u->readonly) {
@@ -306,6 +326,19 @@ static uae_u32 z3660_reg_read(uae_u32 reg)
 	}
 }
 
+static void z3660_trigger(int unit, bool write, uae_u32 cmd)
+{
+#ifdef Z3660_DEBUG
+	z3660_cmd_issued++;
+#endif
+	z3660_do_io(unit, write, cmd);
+#ifdef Z3660_DEBUG
+	z3660_cmd_completed++;
+	if ((z3660_cmd_completed & 1023) == 0)
+		z3660_dbg_counts(_T("periodic"));
+#endif
+}
+
 static void z3660_reg_write(uae_u32 reg, uae_u32 val)
 {
 	if (reg >= PI_READ_ADDR1 && reg <= PI_READ_ADDR4) {
@@ -327,12 +360,12 @@ static void z3660_reg_write(uae_u32 reg, uae_u32 val)
 	case PI_READ:
 	case PI_READBYTES:
 	case PI_READ64:
-		z3660_do_io((int)val, false, reg);
+		z3660_trigger((int)val, false, reg);
 		break;
 	case PI_WRITE:
 	case PI_WRITEBYTES:
 	case PI_WRITE64:
-		z3660_do_io((int)val, true, reg);
+		z3660_trigger((int)val, true, reg);
 		break;
 	case PI_DEBUGME:
 		write_log(_T("Z3660: DEBUGME %u\n"), val);
@@ -391,6 +424,13 @@ static uae_u32 z3660_read(uaecptr addr, int size)
 		return v;
 	}
 
+#ifdef Z3660_DEBUG
+	/* The rest of the window (the ethernet register file and RX/TX frame
+	 * areas on real hardware) is not modelled and reads as 0. Say so, so a
+	 * guest probe that fails on it is visible in the log. */
+	if (z3660_unmodelled_reads++ < 64)
+		write_log(_T("Z3660: read of unmodelled board+0x%08x (size %d) -> 0\n"), off, size);
+#endif
 	return 0;
 }
 
@@ -447,6 +487,9 @@ static void z3660_free_units(void)
 
 static void z3660_free(void)
 {
+#ifdef Z3660_DEBUG
+	z3660_dbg_counts(_T("exit"));
+#endif
 	z3660_free_units();
 	xfree(z3660.rom);
 	xfree(z3660.bounce);
@@ -460,6 +503,9 @@ static void z3660_free(void)
 
 static void z3660_reset(int hardreset)
 {
+#ifdef Z3660_DEBUG
+	z3660_dbg_counts(_T("reset"));
+#endif
 	z3660.configured = 0;
 	z3660.cur_drive = 0;
 	z3660.used_dma = 0;
