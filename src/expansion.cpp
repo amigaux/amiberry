@@ -5052,6 +5052,25 @@ static struct expansionboardsettings lanrover_settings[] ={
 		NULL
 	}
 };
+#ifdef WITH_Z3660
+/* Z3660 accelerator board: its ethernet register file is either an idle,
+ * link-less NIC with a station address (default) or left unmodelled. */
+static const struct expansionboardsettings z3660_settings[] = {
+	{
+		_T("Ethernet\0") _T("Identity (idle, no link)\0") _T("None\0"),
+		_T("eth\0") _T("eth_identity\0") _T("eth_none\0"),
+		EXPANSIONBOARD_MULTI, false, 0
+	},
+	{
+		_T("Ethernet MAC (xx:xx:xx:xx:xx:xx)\0"),
+		_T("mac\0"),
+		EXPANSIONBOARD_STRING, false, 0
+	},
+	{
+		NULL
+	}
+};
+#endif
 static struct expansionboardsettings ethernet_settings[] = {
 	{
 		_T("MAC (xx:xx:xx:xx:xx:xx)\0"),
@@ -6590,7 +6609,7 @@ const struct expansionromtype expansionroms[] = {
 		NULL, 0,
 		false, EXPANSIONTYPE_SCSI,
 		0, 0, 0, false, NULL,
-		false, 0, NULL,
+		false, 0, z3660_settings,
 		{ 0x83, 0x01, 0x20, 0x00, 0x14, 0x4b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }
 	},
 #endif

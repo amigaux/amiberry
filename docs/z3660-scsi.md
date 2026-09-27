@@ -77,8 +77,10 @@ PAL supplies it on hardware).
 (The decode window for both is `0x002000`-`0x011FFF`; everything from offset
 `0x4000` within it is the ROM.)
 
-Everything else in the window reads 0 and ignores writes. On real hardware the
-ethernet rings live much higher up; they are not modelled here.
+The ethernet register file (`0x000104`-`0x0001A8`) and frame windows
+(`0x07ED0000`-`0x07EFFFFF`) are modelled as an idle NIC with no link; see
+"Ethernet identity" below. Everything else in the window reads 0 and ignores
+writes.
 
 Registers are 32-bit ports. Reads at byte and word width are served by
 extracting from the long, big-endian; only a long write with the low two address
@@ -167,14 +169,52 @@ what the Amix bootinfo autocon table needs, and the ROM bytes are there for
 inspection only. Enabling autoboot on the board advertises DIAGVALID if you want
 a controlled ROM experiment.
 
+## Ethernet identity
+
+The firmware's ethernet is not emulated as a NIC: no frame reaches a host
+network. What is modelled is what a guest driver's probe and idle poll see on a
+board whose PHY has no link, so a driver such as the Amix `z3660eth` attaches
+and plumbs its interface the way it does on metal. The semantics follow the
+firmware's `read_rtg_register()`/`write_rtg_register()` (`rtg/rtg.c`):
+
+| board offset | register | here |
+|---|---|---|
+| `0x104` | `CONFIG` | writes kept; no read case, so it reads `0xFFFFFFFF` |
+| `0x190` | `ETH_TX` | a length write "sends": the frame is dropped and the register then reads 1, the firmware's "GEM not ready / no link" |
+| `0x194` | `ETH_RX` | consume strobe; the backlog is empty, nothing moves |
+| `0x198` | `ETH_MAC_HI` | `MAC[0]<<8 \| MAC[1]`; writable |
+| `0x19C` | `ETH_MAC_LO` | `MAC[2..5]`; writable |
+| `0x1A4` | `ETH_RX_ADDRESS` | always `0x07ED0000`, backlog slot 0 |
+| `0x1A8` | `INT_STATUS` | 0, never asserts |
+
+Other offsets in `0x104`-`0x1FF` read `0xFFFFFFFF`, as unlisted registers do on
+metal. The backlog, TX staging and GEM RX frames (`0x07ED0000`-`0x07EFFFFF`)
+read as zeros and drop writes, so slot 0's serial reads 0 and a driver that
+starts from serial 0 sees an empty ring.
+
+Two board options, on the `z3660_rom_options` line:
+
+```ini
+# default: identity, station address 02:00:00:00:36:60
+z3660_rom_options=mac=02:00:00:00:36:61
+# leave the ethernet unmodelled (all reads 0), to exercise a driver's
+# "no ethernet" path
+z3660_rom_options=eth_none
+```
+
+The default MAC is locally administered. A driver that treats a zero
+`MAC[0..1]` as open bus will call a `mac=00:00:...` board absent.
+
 ## Tracing the mailbox
 
 Build with `-DZ3660_DEBUG` to log the driver conversation — unit probes
 (`DRVTYPE`, `PDT`) and one line per transfer giving unit, direction, command,
 LBA, length, guest address and whether it bounced. Off in a normal build, where
-the log carries only the unit-attach lines, the `DEBUGME` register and the error
-paths (rejected write, clamped bounce length, a backing file that would not
-open).
+the log carries only the unit-attach lines, the ethernet identity line, the
+`DEBUGME` register and the error paths (rejected write, clamped bounce length, a
+backing file that would not open). The debug build also logs the first 32
+accesses to the ethernet registers and frames (`Z3660 eth: R|W board+...`) and
+the first 64 reads of the unmodelled rest of the window.
 
 Nothing in the build system turns it on, so pass it as a compile flag — in a
 separate build directory, so the normal one keeps its normal binary:
@@ -186,8 +226,9 @@ ninja -C build-z3660dbg amiberry
 
 ## What is not modelled
 
-* **Ethernet.** The Z3660's emulated ethernet is phase 2 and absent here. The
-  bench uses an `a2065` on a tap device instead.
+* **Ethernet traffic.** Only the identity and idle state are modelled (see
+  "Ethernet identity"); nothing is sent or received. The bench network is an
+  `a2065` on a tap device.
 * **A SCSI bus.** No phases, no arbitration, no interrupts, no sense data, no
   CDB parsing — the drivers synthesise all of that from the registers.
 * **The PiStorm firmware boot protocol.** Writes to command registers outside

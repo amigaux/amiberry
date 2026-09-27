@@ -19,8 +19,10 @@
  *
  * Board identity: Zorro III AutoConfig, manufacturer 0x144B, product 0x01. The
  * register window is at board_base + 0x2000; the bounce buffer at
- * board_base + 0x80000 (64KB). The board is a large Z3 window (ethernet rings
- * live much higher on real hardware - not modelled here, phase 2).
+ * board_base + 0x80000 (64KB). The board is a large Z3 window; the firmware's
+ * ethernet register file (board_base + 0x104..0x1A8) and its frame windows
+ * (board_base + 0x07ED0000..) are modelled as an idle NIC with no link - see
+ * "Ethernet identity" below.
  *
  * Register map and transfer semantics are the protocol owned by the Z3660
  * firmware (repo Z3660: z3660-firmware/.../scsi/scsi.c + z3660_scsi_enums.h) and
@@ -42,6 +44,7 @@
 #include "filesys.h"
 #include "blkdev.h"
 #include "gui.h"
+#include "ethernet.h"
 #include "z3660_scsi.h"
 
 /* --- Board geometry ------------------------------------------------------ */
@@ -94,6 +97,31 @@
 
 #define PDT_DISK		0x00
 #define PDT_CDROM		0x05
+
+/*
+ * Ethernet register file (board-relative, 32-bit big-endian ports) and frame
+ * windows, as the firmware lays them out (z3660-drivers/common/z3660_regs.h,
+ * firmware rtg/rtg.c read_rtg_register()/write_rtg_register(), memorymap.h).
+ */
+#define ZZ_CONFIG		0x104		/* W: int enable / ack; no read case  */
+#define ZZ_ETH_TX		0x190		/* W length = send; R = send result   */
+#define ZZ_ETH_RX		0x194		/* W = consume the current RX slot    */
+#define ZZ_ETH_MAC_HI	0x198		/* R/W: MAC[0..1]                     */
+#define ZZ_ETH_MAC_LO	0x19C		/* R/W: MAC[2..5]                     */
+#define ZZ_ETH_RX_ADDR	0x1A4		/* R: board offset of current RX slot */
+#define ZZ_INT_STATUS	0x1A8		/* R: pending ETH=1 AUDIO=2 USB=4     */
+#define ZZ_ETH_REGS_END	0x200
+#define ETH_RX_BACKLOG	0x07ED0000	/* RX backlog ring, 2 KB slots        */
+#define ETH_FRAMES_END	0x07F00000	/* + TX frame 0x07EE0000, GEM RX 0x07EF0000 */
+#define ETH_TX_NO_LINK	1			/* ethernet_send_frame(): GEM not ready */
+#define ETH_LOG_LIMIT	32
+
+enum z3660_eth_mode {
+	Z3660_ETH_IDENTITY = 0,			/* default: MAC + idle NIC, no link   */
+	Z3660_ETH_NONE = 1				/* unmodelled: every read returns 0   */
+};
+
+static const uae_u8 z3660_eth_default_mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x36, 0x60 };
 
 /* Optional verbose tracing of the mailbox (probe + block I/O). Off by default;
  * build with -DZ3660_DEBUG to follow the driver conversation during bring-up. */
@@ -156,6 +184,13 @@ struct z3660_state {
 	uae_u32 read_addr[4];
 	uae_u32 write_addr[4];
 	uae_u32 used_dma;
+
+	/* ethernet identity (z3660_rom_options: eth_identity|eth_none, mac=) */
+	int eth_mode;
+	uae_u8 eth_mac[6];
+	uae_u32 eth_config;
+	uae_u32 eth_tx_result;
+	int eth_logged;
 };
 
 static struct z3660_state z3660;
@@ -385,6 +420,142 @@ static void z3660_reg_write(uae_u32 reg, uae_u32 val)
 	}
 }
 
+/* --- Ethernet identity ---------------------------------------------------- */
+
+/*
+ * The Z3660's ethernet is not emulated as a NIC. What is modelled is what a
+ * driver's probe and idle poll see on a board whose PHY has no link: a stable
+ * station address, an empty RX backlog and a send path that answers "not
+ * ready". That is enough for a guest driver (the native Amix z3660eth) to
+ * attach and plumb its interface exactly as on metal; nothing is ever put on
+ * a host network. Semantics follow the firmware's register handlers:
+ *
+ *   MAC_HI/LO   read the station address; writes replace it (SetMac)
+ *   CONFIG      writes kept (interrupt enable/ack); no read case, all ones
+ *   ETH_TX      a length write sends: here dropped, and the result register
+ *               reads ETH_TX_NO_LINK (1), the firmware's "GEM not ready"
+ *   ETH_RX      consume strobe: the backlog is empty, so nothing moves
+ *   RX_ADDR     the cursor stays on backlog slot 0 (board+0x07ED0000)
+ *   INT_STATUS  never asserts
+ *   frames      0x07ED0000..0x07F00000 read as zeros, so slot 0's serial is 0
+ *               and a driver starting from serial 0 sees an empty ring;
+ *               writes (the TX staging frame) are dropped
+ *
+ * eth_none restores the unmodelled window (all reads 0), which is what makes a
+ * driver's "no ethernet" path reachable on the bench.
+ */
+static bool eth_on(void)
+{
+	return z3660.eth_mode == Z3660_ETH_IDENTITY;
+}
+
+static bool eth_window(uae_u32 off)
+{
+	return (off >= ZZ_CONFIG && off < ZZ_ETH_REGS_END) ||
+		(off >= ETH_RX_BACKLOG && off < ETH_FRAMES_END);
+}
+
+static void eth_log(const TCHAR *dir, uae_u32 off, int size, uae_u32 v)
+{
+#ifdef Z3660_DEBUG
+	if (z3660.eth_logged >= ETH_LOG_LIMIT)
+		return;
+	z3660.eth_logged++;
+	write_log(_T("Z3660 eth: %s board+0x%08x size %d = 0x%08x%s\n"), dir, off, size, v,
+		z3660.eth_logged == ETH_LOG_LIMIT ? _T(" (further accesses not logged)") : _T(""));
+#endif
+}
+
+static uae_u32 eth_reg_read(uae_u32 reg)
+{
+	const uae_u8 *m = z3660.eth_mac;
+
+	switch (reg) {
+	case ZZ_ETH_MAC_HI:
+		return (m[0] << 8) | m[1];
+	case ZZ_ETH_MAC_LO:
+		return ((uae_u32)m[2] << 24) | (m[3] << 16) | (m[4] << 8) | m[5];
+	case ZZ_ETH_TX:
+		return z3660.eth_tx_result;
+	case ZZ_ETH_RX_ADDR:
+		return ETH_RX_BACKLOG;
+	case ZZ_INT_STATUS:
+		return 0;
+	default:
+		return 0xffffffff;			/* CONFIG and unlisted: no read case */
+	}
+}
+
+static void eth_reg_write(uae_u32 reg, uae_u32 val)
+{
+	uae_u8 *m = z3660.eth_mac;
+
+	switch (reg) {
+	case ZZ_CONFIG:
+		z3660.eth_config = val;
+		break;
+	case ZZ_ETH_TX:
+		z3660.eth_tx_result = ETH_TX_NO_LINK;	/* frame dropped */
+		break;
+	case ZZ_ETH_MAC_HI:
+		m[0] = (val >> 8) & 0xff;
+		m[1] = val & 0xff;
+		break;
+	case ZZ_ETH_MAC_LO:
+		m[2] = (val >> 24) & 0xff;
+		m[3] = (val >> 16) & 0xff;
+		m[4] = (val >> 8) & 0xff;
+		m[5] = val & 0xff;
+		break;
+	default:
+		break;						/* ETH_RX: empty backlog, nothing to consume */
+	}
+}
+
+static uae_u32 eth_read(uae_u32 off, int size)
+{
+	uae_u32 v = 0;
+	if (off < ZZ_ETH_REGS_END) {
+		uae_u32 rv = eth_reg_read(off & ~3u);
+		int boff = off & 3;
+		if (size == 4)
+			v = rv;
+		else if (size == 2)
+			v = (rv >> (8 * (2 - boff))) & 0xffff;
+		else
+			v = (rv >> (8 * (3 - boff))) & 0xff;
+	}
+	eth_log(_T("R"), off, size, v);
+	return v;
+}
+
+static void eth_write(uae_u32 off, uae_u32 val, int size)
+{
+	eth_log(_T("W"), off, size, val);
+	if (off < ZZ_ETH_REGS_END && size == 4 && (off & 3) == 0)
+		eth_reg_write(off, val);
+}
+
+static void eth_setup(struct romconfig *rc)
+{
+	z3660.eth_mode = rc ? (rc->device_settings & 1) : Z3660_ETH_IDENTITY;
+	memcpy(z3660.eth_mac, z3660_eth_default_mac, sizeof z3660.eth_mac);
+	if (rc && rc->configtext[0] && !ethernet_getmac(z3660.eth_mac, rc->configtext)) {
+		write_log(_T("Z3660: ethernet mac '%s' is not xx:xx:xx:xx:xx:xx, using the default\n"),
+			rc->configtext);
+		memcpy(z3660.eth_mac, z3660_eth_default_mac, sizeof z3660.eth_mac);
+	}
+	z3660.eth_config = 0;
+	z3660.eth_tx_result = 0;
+	z3660.eth_logged = 0;
+	const uae_u8 *m = z3660.eth_mac;
+	if (eth_on())
+		write_log(_T("Z3660: ethernet identity %02x:%02x:%02x:%02x:%02x:%02x, idle, no link\n"),
+			m[0], m[1], m[2], m[3], m[4], m[5]);
+	else
+		write_log(_T("Z3660: ethernet not modelled (eth_none)\n"));
+}
+
 /* --- Address-bank handlers ----------------------------------------------- */
 
 static uae_u32 z3660_read(uaecptr addr, int size)
@@ -424,10 +595,13 @@ static uae_u32 z3660_read(uaecptr addr, int size)
 		return v;
 	}
 
+	if (eth_on() && eth_window(off))
+		return eth_read(off, size);
+
 #ifdef Z3660_DEBUG
-	/* The rest of the window (the ethernet register file and RX/TX frame
-	 * areas on real hardware) is not modelled and reads as 0. Say so, so a
-	 * guest probe that fails on it is visible in the log. */
+	/* The rest of the window is not modelled and reads as 0 (with eth_none,
+	 * that includes the ethernet register file). Say so, so a guest probe
+	 * that fails on it is visible in the log. */
 	if (z3660_unmodelled_reads++ < 64)
 		write_log(_T("Z3660: read of unmodelled board+0x%08x (size %d) -> 0\n"), off, size);
 #endif
@@ -456,6 +630,9 @@ static void z3660_write(uaecptr addr, uae_u32 val, int size)
 		}
 		return;
 	}
+
+	if (eth_on() && eth_window(off))
+		eth_write(off, val, size);
 }
 
 static uae_u32 REGPARAM2 z3660_lget(uaecptr addr) { return z3660_read(addr, 4); }
@@ -583,6 +760,7 @@ bool z3660_scsi_init(struct autoconfig_info *aci)
 	z3660.enabled = true;
 	z3660.board_mask = Z3660_BOARD_MASK;
 	z3660.configured = 0;
+	eth_setup(aci->rc);
 
 	aci->addrbank = &z3660_bank;
 	aci->autoconfig_automatic = true;
