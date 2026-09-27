@@ -3031,6 +3031,11 @@ void cfgfile_save_options (struct zfile *f, struct uae_prefs *p, int type)
 						cfgfile_append_optionf(tmp2, sizeof tmp2 / sizeof(TCHAR), _T(","));
 					cfgfile_append_optionf(tmp2, sizeof tmp2 / sizeof(TCHAR), _T("initial"));
 				}
+				if (rbc->z3660_monitor_switch) {
+					if (tmp2[0])
+						cfgfile_append_optionf(tmp2, sizeof tmp2 / sizeof(TCHAR), _T(","));
+					cfgfile_append_optionf(tmp2, sizeof tmp2 / sizeof(TCHAR), _T("z3660_monitor_switch=%u"), rbc->z3660_monitor_switch);
+				}
 			if (tmp2[0]) {
 				if (i > 0)
 					_sntprintf(tmp, sizeof tmp, _T("gfxcard%d_options"), i + 1);
@@ -6584,6 +6589,11 @@ static int cfgfile_parse_hardware (struct uae_prefs *p, const TCHAR *option, TCH
 			}
 			rbc->autoswitch = !cfgfile_option_find(value, _T("noautoswitch"));
 			rbc->initial_active = cfgfile_option_find(value, _T("initial"));
+			s = cfgfile_option_get(value, _T("z3660_monitor_switch"));
+			if (s) {
+				rbc->z3660_monitor_switch = static_cast<uae_u32>(_tcstoul(s, nullptr, 0));
+				xfree(s);
+			}
 			if (cfgfile_option_find(value, _T("autoswitch"))) {
 				rbc->autoswitch = true;
 			}

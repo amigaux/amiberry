@@ -453,6 +453,8 @@ struct rtgboardconfig
 	int monitor_id;
 	bool autoswitch;
 	bool initial_active;
+	// Z3660_RTG only: what the firmware's monitor_switch register reads
+	uae_u32 z3660_monitor_switch;
 };
 struct boardloadfile
 {

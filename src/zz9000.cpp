@@ -140,7 +140,8 @@ enum z3660_rtg_register {
 	Z3660_REG_FW_VERSION = 0x1a0,
 	Z3660_REG_FW_BETA = 0x280,
 	Z3660_REG_FW_ALFA = 0x284,
-	Z3660_REG_OP_CAPTUREMODE = 0x30c
+	Z3660_REG_OP_CAPTUREMODE = 0x30c,
+	Z3660_REG_MONITOR_SWITCH = 0x318
 };
 
 enum zz9000_dma_op {
@@ -233,6 +234,7 @@ struct zz9000_state {
 	bool mode_valid;
 	uae_u32 memory_base;
 	uae_u32 config_register;
+	uae_u32 z3660_monitor_switch;
 	uae_u8 z3660_shadow[Z3660_RTG_REGISTERS_SIZE + 4];
 	uae_u32 z3660_log_last_offset;
 	uae_u32 z3660_log_last_value;
@@ -2076,7 +2078,8 @@ static void z3660_rtg_note_window_access(zz9000_state *data, uae_u32 offset, boo
 
 static uae_u32 z3660_rtg_read_register(zz9000_state *data, uae_u32 offset)
 {
-	/* Only the three version registers have a read case in the firmware's
+	/* Of the registers modelled here, only the three version registers and
+	 * MONITOR_SWITCH have a read case in the firmware's
 	 * read_rtg_register() (rtg.c:772-1027). CONFIG, MODE, X1/Y1/X2/Y2, PAN,
 	 * ROW_PITCH, COLORMODE and VBLANK_STATUS do not, so they read back as an
 	 * unmapped register does: all ones (rtg.c:1023-1026). There is
@@ -2088,6 +2091,10 @@ static uae_u32 z3660_rtg_read_register(zz9000_state *data, uae_u32 offset)
 			return Z3660_RTG_FW_BETA;
 		case Z3660_REG_FW_ALFA:
 			return 0;
+		case Z3660_REG_MONITOR_SWITCH:
+			// The preset's monitor_switch (rtg.c:867-870): the CIA-B line
+			// sum a driver drives on native/RTG changes.
+			return data->z3660_monitor_switch;
 		default:
 			if (offset < 0x100 && data->z3660_log_unmapped_read < Z3660_RTG_LOG_LIMIT) {
 				data->z3660_log_unmapped_read++;
@@ -2164,6 +2171,10 @@ static void z3660_rtg_write_register(zz9000_state *data, uae_u32 offset, uae_u32
 					data->destination_pitch * 4, data->x[0], data->y[0], data->x[1],
 					data->y[1], data->blit_color_mode, 0xff, data->blit_high);
 			}
+			break;
+		case Z3660_REG_MONITOR_SWITCH:
+			// rtg.c:2093-2099: the firmware stores it in the running preset.
+			data->z3660_monitor_switch = value;
 			break;
 		case Z3660_REG_SET_SPLIT_POS:
 			data->split_offset = data->source_offset;
@@ -2388,6 +2399,7 @@ static bool z3660_rtg_init(autoconfig_info *aci)
 	data->monitor_id = aci->prefs->rtgboards[aci->devnum].monitor_id;
 	data->z3 = true;
 	data->z3660 = true;
+	data->z3660_monitor_switch = aci->prefs->rtgboards[aci->devnum].z3660_monitor_switch;
 	data->memory_base = Z3660_RTG_MEMORY_BASE;
 	data->card_size = Z3660_RTG_SIZE;
 	data->memory = xcalloc(uae_u8, data->card_size);
@@ -2409,6 +2421,7 @@ static bool z3660_rtg_init(autoconfig_info *aci)
 		Z3660_RTG_BASE, Z3660_RTG_SIZE >> 20, Z3660_RTG_BASE,
 		Z3660_RTG_BASE + Z3660_RTG_MEMORY_BASE,
 		Z3660_RTG_FW_VERSION >> 8, Z3660_RTG_FW_VERSION & 0xff, Z3660_RTG_FW_BETA);
+	write_log(_T("Z3660 RTG: monitor_switch reads %u\n"), data->z3660_monitor_switch);
 	return true;
 }
 
