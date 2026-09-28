@@ -78,8 +78,8 @@ PAL supplies it on hardware).
 `0x4000` within it is the ROM.)
 
 The ethernet register file (`0x000104`-`0x0001A8`) and frame windows
-(`0x07ED0000`-`0x07EFFFFF`) are modelled as an idle NIC with no link; see
-"Ethernet identity" below. Everything else in the window reads 0 and ignores
+(`0x07ED0000`-`0x07EFFFFF`) are modelled as an idle NIC with no link, or as a
+NIC on a host tap; see "Ethernet identity" and "Ethernet on a host tap" below. Everything else in the window reads 0 and ignores
 writes.
 
 Registers are 32-bit ports. Reads at byte and word width are served by
@@ -205,6 +205,39 @@ z3660_rom_options=eth_none
 The default MAC is locally administered. A driver that treats a zero
 `MAC[0..1]` as open bus will call a `mac=00:00:...` board absent.
 
+## Ethernet on a host tap
+
+`eth_tap=<ifname>` gives the same register file a link: frames go to and come
+from a host tap device (or, given a bridge, a tap the emulator creates on it)
+through the same uaenet backend the `a2065=<ifname>` board uses. The guest's
+station address stays what `mac=` says.
+
+```ini
+z3660_rom_options=eth_tap=tap0,mac=02:00:00:00:36:61
+```
+
+The model is the firmware's (`ethernet.c`, `rtg/rtg.c`, `memorymap.h`):
+
+| what | here |
+|---|---|
+| RX backlog | `0x07ED0000`, 2048-byte slots; each frame is `[len.w][serial.w][frame]`, serial a 16-bit count of received frames starting at 1 |
+| `ETH_RX_ADDRESS` | `0x07ED0000 + consumed * 2048` |
+| `ETH_RX` | advances `consumed`; when it reaches the backlog both restart at 0 and the last serial is copied into slot 0, so a driver comparing serials stops |
+| receive filter | own unicast MAC and broadcast (the GEM defaults: no multicast, no promiscuous); FCS not included; short frames padded to 60 |
+| `ETH_TX` | sends the frame staged at `0x07EE0000` with the written length; reads 0 after a send |
+| `INT_STATUS` | ETH (bit 0) while enabled by `CONFIG` bit 0 and frames wait; `CONFIG` `8\|16` acks |
+
+Differences from metal: the backlog holds 32 slots and drops a frame that
+arrives when it is full (the firmware counts to 64, into the TX area, then
+restarts the backlog); the ETH interrupt is a status bit only, INT6 is not
+raised, so a driver must poll (the Amix `z3660eth` does); a reset empties the
+backlog and restarts the serial count.
+
+If the tap cannot be found or opened the log says so and the board falls back
+to the identity model (no link); `eth_none` overrides `eth_tap`. The log
+carries `Z3660: ethernet tap '<name>' bound, <mac>`, `Z3660: ethernet link up`
+and, at exit, the RX/TX counters.
+
 ## Tracing the mailbox
 
 Build with `-DZ3660_DEBUG` to log the driver conversation — unit probes
@@ -226,9 +259,9 @@ ninja -C build-z3660dbg amiberry
 
 ## What is not modelled
 
-* **Ethernet traffic.** Only the identity and idle state are modelled (see
-  "Ethernet identity"); nothing is sent or received. The bench network is an
-  `a2065` on a tap device.
+* **Ethernet interrupts.** With `eth_tap` frames move, but INT6 is never
+  raised (see "Ethernet on a host tap"); without it, nothing is sent or
+  received.
 * **A SCSI bus.** No phases, no arbitration, no interrupts, no sense data, no
   CDB parsing — the drivers synthesise all of that from the registers.
 * **The PiStorm firmware boot protocol.** Writes to command registers outside
