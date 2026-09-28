@@ -21,8 +21,8 @@
  * register window is at board_base + 0x2000; the bounce buffer at
  * board_base + 0x80000 (64KB). The board is a large Z3 window; the firmware's
  * ethernet register file (board_base + 0x104..0x1A8) and its frame windows
- * (board_base + 0x07ED0000..) are modelled as an idle NIC with no link - see
- * "Ethernet identity" below.
+ * (board_base + 0x07ED0000..) are modelled as an idle NIC with no link, or
+ * with eth_tap=<ifname> as a NIC on a host tap - see "Ethernet" below.
  *
  * Register map and transfer semantics are the protocol owned by the Z3660
  * firmware (repo Z3660: z3660-firmware/.../scsi/scsi.c + z3660_scsi_enums.h) and
@@ -45,6 +45,7 @@
 #include "blkdev.h"
 #include "gui.h"
 #include "ethernet.h"
+#include "uaenet.h"
 #include "z3660_scsi.h"
 
 /* --- Board geometry ------------------------------------------------------ */
@@ -118,7 +119,8 @@
 
 enum z3660_eth_mode {
 	Z3660_ETH_IDENTITY = 0,			/* default: MAC + idle NIC, no link   */
-	Z3660_ETH_NONE = 1				/* unmodelled: every read returns 0   */
+	Z3660_ETH_NONE = 1,				/* unmodelled: every read returns 0   */
+	Z3660_ETH_TAP = 2				/* eth_tap=<ifname>: frames on a host tap */
 };
 
 static const uae_u8 z3660_eth_default_mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x36, 0x60 };
@@ -185,12 +187,24 @@ struct z3660_state {
 	uae_u32 write_addr[4];
 	uae_u32 used_dma;
 
-	/* ethernet identity (z3660_rom_options: eth_identity|eth_none, mac=) */
+	/* ethernet (z3660_rom_options: eth_identity|eth_none, mac=, eth_tap=) */
 	int eth_mode;
 	uae_u8 eth_mac[6];
 	uae_u32 eth_config;
 	uae_u32 eth_tx_result;
 	int eth_logged;
+	/* eth_tap: host backend and the firmware's backlog state */
+	TCHAR eth_tapname[64];
+	struct netdriverdata *eth_ndd;
+	void *eth_sysdata;
+	uae_u8 *eth_frames;				/* board+0x07ED0000..0x07F00000 */
+	int eth_backlog;				/* frames_backlog */
+	int eth_consumed;				/* frames_received_from_backlog */
+	uae_u16 eth_serial;				/* frame_serial */
+	bool eth_int_pending;
+	int eth_tx_len;
+	uae_u32 eth_rx_frames, eth_rx_filtered, eth_rx_dropped;
+	uae_u32 eth_tx_frames, eth_tx_nolink, eth_tx_errors;
 };
 
 static struct z3660_state z3660;
@@ -420,15 +434,14 @@ static void z3660_reg_write(uae_u32 reg, uae_u32 val)
 	}
 }
 
-/* --- Ethernet identity ---------------------------------------------------- */
+/* --- Ethernet ------------------------------------------------------------- */
 
 /*
- * The Z3660's ethernet is not emulated as a NIC. What is modelled is what a
- * driver's probe and idle poll see on a board whose PHY has no link: a stable
- * station address, an empty RX backlog and a send path that answers "not
- * ready". That is enough for a guest driver (the native Amix z3660eth) to
- * attach and plumb its interface exactly as on metal; nothing is ever put on
- * a host network. Semantics follow the firmware's register handlers:
+ * Two models of the firmware's ethernet, chosen by z3660_rom_options:
+ *
+ * Identity (default). What a driver's probe and idle poll see on a board whose
+ * PHY has no link: a stable station address, an empty RX backlog and a send
+ * path that answers "not ready". Nothing reaches a host network.
  *
  *   MAC_HI/LO   read the station address; writes replace it (SetMac)
  *   CONFIG      writes kept (interrupt enable/ack); no read case, all ones
@@ -441,12 +454,55 @@ static void z3660_reg_write(uae_u32 reg, uae_u32 val)
  *               and a driver starting from serial 0 sees an empty ring;
  *               writes (the TX staging frame) are dropped
  *
+ * Tap (eth_tap=<ifname>). The same register file with a link: frames go to
+ * and come from a host tap (or a bridge, on which a tap is created) through
+ * the uaenet backend. The frame model is the firmware's (ethernet.c,
+ * rtg/rtg.c, memorymap.h):
+ *
+ *   RX backlog  board+0x07ED0000, 2048-byte slots; a received frame is stored
+ *               at slot[backlog] as [len.w][serial.w][frame] (RX_FRAME_PAD 4),
+ *               payload first, len and serial last; serial is a 16-bit count
+ *               of every received frame, starting at 1 (ethernet.c
+ *               xEmacPsRecvHandler)
+ *   RX_ADDR     backlog + consumed*2048 (ethernet_current_receive_ptr)
+ *   ETH_RX      ethernet_receive_frame(): consumed++; once consumed reaches
+ *               backlog both reset to 0 and the consumed slot's serial is
+ *               copied into slot 0, so a driver comparing serials stops there
+ *   filter      the GEM's default options: own unicast MAC and broadcast
+ *               only, FCS stripped; frames shorter than 60 bytes are padded
+ *               to the wire minimum
+ *   ETH_TX      the frame staged at board+0x07EE0000 is sent with the written
+ *               length; the register then reads 0 (sent)
+ *   INT_STATUS  ETH (bit 0) pends while the ETH interrupt is enabled
+ *               (CONFIG bit 0) and the backlog is not empty; CONFIG 8|16 acks
+ *
+ * Approximated: the backlog holds 32 slots (the 64 KB the memory map gives
+ * it and the bound drivers check against; the firmware counts to 64 into
+ * the TX area) and a frame arriving at a full backlog is dropped, where the
+ * firmware drops it and restarts the backlog at slot 0. The ETH interrupt is
+ * a status bit only: INT6 is not raised (the Amix driver polls). A reset
+ * clears the backlog and restarts the serial count.
+ *
  * eth_none restores the unmodelled window (all reads 0), which is what makes a
  * driver's "no ethernet" path reachable on the bench.
  */
+#define ETH_TX_FRAME	0x07EE0000	/* TX staging frame                    */
+#define ETH_FRAME_SIZE	2048
+#define ETH_RX_PAD		4			/* [len.w][serial.w] slot header        */
+#define ETH_RX_SLOTS	32
+#define ETH_MIN_FRAME	60
+#define ETH_MAX_FRAME	1518
+#define ETH_WINDOW_SIZE	(ETH_FRAMES_END - ETH_RX_BACKLOG)
+#define ETH_INT_ETH		1
+
 static bool eth_on(void)
 {
-	return z3660.eth_mode == Z3660_ETH_IDENTITY;
+	return z3660.eth_mode != Z3660_ETH_NONE;
+}
+
+static bool eth_tap_up(void)
+{
+	return z3660.eth_mode == Z3660_ETH_TAP && z3660.eth_ndd && z3660.eth_sysdata;
 }
 
 static bool eth_window(uae_u32 off)
@@ -466,6 +522,81 @@ static void eth_log(const TCHAR *dir, uae_u32 off, int size, uae_u32 v)
 #endif
 }
 
+static uae_u8 *eth_slot(int n)
+{
+	return z3660.eth_frames + n * ETH_FRAME_SIZE;
+}
+
+/* uaenet delivers host frames here, on the emulation thread (receive_poll). */
+static void eth_gotfunc(void *dev, const uae_u8 *data, int len)
+{
+	const uae_u8 *m = z3660.eth_mac;
+	static const uae_u8 bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+
+	if (!z3660.eth_frames || len < 14)
+		return;
+	if (memcmp(data, m, 6) && memcmp(data, bcast, 6)) {
+		z3660.eth_rx_filtered++;
+		return;
+	}
+	if (len > ETH_MAX_FRAME || z3660.eth_backlog >= ETH_RX_SLOTS) {
+		z3660.eth_rx_dropped++;
+		return;
+	}
+	uae_u8 *s = eth_slot(z3660.eth_backlog);
+	int flen = len < ETH_MIN_FRAME ? ETH_MIN_FRAME : len;
+	memcpy(s + ETH_RX_PAD, data, len);
+	if (flen > len)
+		memset(s + ETH_RX_PAD + len, 0, flen - len);
+	z3660.eth_serial++;
+	s[0] = flen >> 8;
+	s[1] = flen & 0xff;
+	s[2] = z3660.eth_serial >> 8;
+	s[3] = z3660.eth_serial & 0xff;
+	z3660.eth_backlog++;
+	z3660.eth_rx_frames++;
+}
+
+/* uaenet asks for the frame to send (ethernet_trigger, emulation thread). */
+static int eth_getfunc(void *dev, uae_u8 *d, int *len)
+{
+	int n = z3660.eth_tx_len;
+	if (n <= 0 || n > *len)
+		return 0;
+	memcpy(d, z3660.eth_frames + (ETH_TX_FRAME - ETH_RX_BACKLOG), n);
+	*len = n;
+	z3660.eth_tx_len = 0;
+	return 1;
+}
+
+static void eth_hsync(void)
+{
+	if (!eth_tap_up())
+		return;
+	ethernet_receive_poll(z3660.eth_ndd, z3660.eth_sysdata);
+	/* rtg.c ethernet_thread: re-assert ETH while enabled and frames wait */
+	if ((z3660.eth_config & 1) && z3660.eth_backlog > 0)
+		z3660.eth_int_pending = true;
+}
+
+/* ethernet.c ethernet_receive_frame() */
+static void eth_rx_strobe(void)
+{
+	if (z3660.eth_backlog > 0) {
+		uae_u8 *old = eth_slot(z3660.eth_consumed);
+		z3660.eth_consumed++;
+		if (z3660.eth_consumed >= z3660.eth_backlog) {
+			uae_u8 s2 = old[2], s3 = old[3];
+			z3660.eth_backlog = 0;
+			z3660.eth_consumed = 0;
+			eth_slot(0)[2] = s2;
+			eth_slot(0)[3] = s3;
+		}
+	} else {
+		z3660.eth_consumed = 0;
+	}
+}
+
 static uae_u32 eth_reg_read(uae_u32 reg)
 {
 	const uae_u8 *m = z3660.eth_mac;
@@ -478,12 +609,33 @@ static uae_u32 eth_reg_read(uae_u32 reg)
 	case ZZ_ETH_TX:
 		return z3660.eth_tx_result;
 	case ZZ_ETH_RX_ADDR:
-		return ETH_RX_BACKLOG;
+		return ETH_RX_BACKLOG + z3660.eth_consumed * ETH_FRAME_SIZE;
 	case ZZ_INT_STATUS:
+		if (eth_tap_up() && (z3660.eth_config & 1) && z3660.eth_int_pending)
+			return ETH_INT_ETH;
 		return 0;
 	default:
 		return 0xffffffff;			/* CONFIG and unlisted: no read case */
 	}
+}
+
+static void eth_send(uae_u32 len)
+{
+	if (!eth_tap_up()) {
+		z3660.eth_tx_result = ETH_TX_NO_LINK;	/* frame dropped */
+		z3660.eth_tx_nolink++;
+		return;
+	}
+	if (len == 0 || len > ETH_FRAME_SIZE) {
+		z3660.eth_tx_result = 2;				/* firmware: BdRingAlloc error */
+		z3660.eth_tx_errors++;
+		return;
+	}
+	z3660.eth_tx_len = len;
+	ethernet_trigger(z3660.eth_ndd, z3660.eth_sysdata);
+	z3660.eth_tx_len = 0;
+	z3660.eth_tx_result = 0;
+	z3660.eth_tx_frames++;
 }
 
 static void eth_reg_write(uae_u32 reg, uae_u32 val)
@@ -492,10 +644,22 @@ static void eth_reg_write(uae_u32 reg, uae_u32 val)
 
 	switch (reg) {
 	case ZZ_CONFIG:
-		z3660.eth_config = val;
+		/* rtg.c: bit 3 = ack (bit 4 ETH), else bit 0 = ETH interrupt enable */
+		if (val & 8) {
+			if (val & 16)
+				z3660.eth_int_pending = false;
+		} else {
+			z3660.eth_config = val;
+			if (!(val & 1))
+				z3660.eth_int_pending = false;
+		}
 		break;
 	case ZZ_ETH_TX:
-		z3660.eth_tx_result = ETH_TX_NO_LINK;	/* frame dropped */
+		eth_send(val);
+		break;
+	case ZZ_ETH_RX:
+		if (eth_tap_up())
+			eth_rx_strobe();
 		break;
 	case ZZ_ETH_MAC_HI:
 		m[0] = (val >> 8) & 0xff;
@@ -508,7 +672,7 @@ static void eth_reg_write(uae_u32 reg, uae_u32 val)
 		m[5] = val & 0xff;
 		break;
 	default:
-		break;						/* ETH_RX: empty backlog, nothing to consume */
+		break;
 	}
 }
 
@@ -524,6 +688,10 @@ static uae_u32 eth_read(uae_u32 off, int size)
 			v = (rv >> (8 * (2 - boff))) & 0xffff;
 		else
 			v = (rv >> (8 * (3 - boff))) & 0xff;
+	} else if (z3660.eth_frames) {
+		uae_u32 fo = off - ETH_RX_BACKLOG;
+		for (int i = 0; i < size; i++)
+			v = (v << 8) | (fo + i < ETH_WINDOW_SIZE ? z3660.eth_frames[fo + i] : 0);
 	}
 	eth_log(_T("R"), off, size, v);
 	return v;
@@ -532,28 +700,120 @@ static uae_u32 eth_read(uae_u32 off, int size)
 static void eth_write(uae_u32 off, uae_u32 val, int size)
 {
 	eth_log(_T("W"), off, size, val);
-	if (off < ZZ_ETH_REGS_END && size == 4 && (off & 3) == 0)
-		eth_reg_write(off, val);
+	if (off < ZZ_ETH_REGS_END) {
+		if (size == 4 && (off & 3) == 0)
+			eth_reg_write(off, val);
+	} else if (z3660.eth_frames) {
+		uae_u32 fo = off - ETH_RX_BACKLOG;
+		for (int i = 0; i < size; i++) {
+			if (fo + i < ETH_WINDOW_SIZE)
+				z3660.eth_frames[fo + i] = (val >> (8 * (size - 1 - i))) & 0xff;
+		}
+	}
+}
+
+static void eth_ring_reset(void)
+{
+	if (z3660.eth_frames)
+		memset(z3660.eth_frames, 0, ETH_WINDOW_SIZE);
+	z3660.eth_backlog = 0;
+	z3660.eth_consumed = 0;
+	z3660.eth_serial = 0;
+	z3660.eth_int_pending = false;
+	z3660.eth_config = 0;
+	z3660.eth_tx_result = 0;
+	z3660.eth_tx_len = 0;
+}
+
+static void eth_close(void)
+{
+	if (z3660.eth_ndd) {
+		ethernet_close(z3660.eth_ndd, z3660.eth_sysdata);
+		write_log(_T("Z3660: ethernet tap '%s' closed: rx %u (filtered %u, dropped %u), tx %u (no link %u, errors %u)\n"),
+			z3660.eth_tapname, z3660.eth_rx_frames, z3660.eth_rx_filtered, z3660.eth_rx_dropped,
+			z3660.eth_tx_frames, z3660.eth_tx_nolink, z3660.eth_tx_errors);
+	}
+	xfree(z3660.eth_sysdata);
+	xfree(z3660.eth_frames);
+	z3660.eth_sysdata = NULL;
+	z3660.eth_frames = NULL;
+	z3660.eth_ndd = NULL;
+}
+
+/* Bind a host tap (or bridge) by name. Returns false with the reason logged. */
+static bool eth_tap_open(const TCHAR *name)
+{
+#ifdef WITH_UAENET_TAP
+	struct netdriverdata *ndd = uaenet_tap_enumerate(name);
+	if (!ndd || !ndd->active || !ndd->name || _tcsicmp(ndd->name, name)) {
+		write_log(_T("Z3660: ethernet tap '%s' not found (no such tap or bridge in /sys/class/net)\n"), name);
+		return false;
+	}
+	z3660.eth_sysdata = xcalloc(uae_u8, ethernet_getdatalength(ndd));
+	z3660.eth_frames = xcalloc(uae_u8, ETH_WINDOW_SIZE);
+	if (!z3660.eth_sysdata || !z3660.eth_frames ||
+		!ethernet_open(ndd, z3660.eth_sysdata, NULL, eth_gotfunc, eth_getfunc, 0, z3660.eth_mac)) {
+		write_log(_T("Z3660: ethernet tap '%s' could not be opened\n"), name);
+		eth_close();
+		return false;
+	}
+	z3660.eth_ndd = ndd;
+	return true;
+#else
+	write_log(_T("Z3660: ethernet tap '%s' requested but this build has no tap backend\n"), name);
+	return false;
+#endif
 }
 
 static void eth_setup(struct romconfig *rc)
 {
+	const TCHAR *mac = NULL, *tap = NULL;
+
+	eth_close();
 	z3660.eth_mode = rc ? (rc->device_settings & 1) : Z3660_ETH_IDENTITY;
+	if (rc) {
+		/* configtext holds the string settings in order: mac, then eth_tap */
+		mac = rc->configtext;
+		tap = mac + _tcslen(mac) + 1;
+		if (tap >= rc->configtext + ROMCONFIG_CONFIGTEXT_LEN)
+			tap = NULL;
+	}
 	memcpy(z3660.eth_mac, z3660_eth_default_mac, sizeof z3660.eth_mac);
-	if (rc && rc->configtext[0] && !ethernet_getmac(z3660.eth_mac, rc->configtext)) {
-		write_log(_T("Z3660: ethernet mac '%s' is not xx:xx:xx:xx:xx:xx, using the default\n"),
-			rc->configtext);
+	if (mac && mac[0] && !ethernet_getmac(z3660.eth_mac, mac)) {
+		write_log(_T("Z3660: ethernet mac '%s' is not xx:xx:xx:xx:xx:xx, using the default\n"), mac);
 		memcpy(z3660.eth_mac, z3660_eth_default_mac, sizeof z3660.eth_mac);
 	}
-	z3660.eth_config = 0;
-	z3660.eth_tx_result = 0;
 	z3660.eth_logged = 0;
+	z3660.eth_rx_frames = z3660.eth_rx_filtered = z3660.eth_rx_dropped = 0;
+	z3660.eth_tx_frames = z3660.eth_tx_nolink = z3660.eth_tx_errors = 0;
+	z3660.eth_tapname[0] = 0;
+
+	if (tap && tap[0]) {
+		if (z3660.eth_mode == Z3660_ETH_NONE) {
+			write_log(_T("Z3660: ethernet eth_tap=%s ignored, eth_none is set\n"), tap);
+		} else {
+			_tcsncpy(z3660.eth_tapname, tap, sizeof z3660.eth_tapname / sizeof(TCHAR) - 1);
+			if (eth_tap_open(tap)) {
+				z3660.eth_mode = Z3660_ETH_TAP;
+			} else {
+				write_log(_T("Z3660: *** ethernet tap '%s' unavailable, FALLING BACK to identity (no link) ***\n"), tap);
+				z3660.eth_mode = Z3660_ETH_IDENTITY;
+			}
+		}
+	}
+	eth_ring_reset();
+
 	const uae_u8 *m = z3660.eth_mac;
-	if (eth_on())
+	if (z3660.eth_mode == Z3660_ETH_TAP) {
+		write_log(_T("Z3660: ethernet tap '%s' bound, %02x:%02x:%02x:%02x:%02x:%02x\n"),
+			z3660.eth_tapname, m[0], m[1], m[2], m[3], m[4], m[5]);
+		write_log(_T("Z3660: ethernet link up\n"));
+	} else if (z3660.eth_mode == Z3660_ETH_IDENTITY) {
 		write_log(_T("Z3660: ethernet identity %02x:%02x:%02x:%02x:%02x:%02x, idle, no link\n"),
 			m[0], m[1], m[2], m[3], m[4], m[5]);
-	else
+	} else {
 		write_log(_T("Z3660: ethernet not modelled (eth_none)\n"));
+	}
 }
 
 /* --- Address-bank handlers ----------------------------------------------- */
@@ -668,6 +928,7 @@ static void z3660_free(void)
 	z3660_dbg_counts(_T("exit"));
 #endif
 	z3660_free_units();
+	eth_close();
 	xfree(z3660.rom);
 	xfree(z3660.bounce);
 	xfree(z3660.tmpbuf);
@@ -688,6 +949,7 @@ static void z3660_reset(int hardreset)
 	z3660.used_dma = 0;
 	memset(z3660.read_addr, 0, sizeof z3660.read_addr);
 	memset(z3660.write_addr, 0, sizeof z3660.write_addr);
+	eth_ring_reset();
 }
 
 /* --- AutoConfig ---------------------------------------------------------- */
@@ -769,6 +1031,7 @@ bool z3660_scsi_init(struct autoconfig_info *aci)
 
 	device_add_exit(z3660_free, NULL);
 	device_add_reset(z3660_reset);
+	device_add_hsync(eth_hsync);
 	return true;
 }
 
