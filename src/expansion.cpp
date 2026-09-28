@@ -5119,6 +5119,8 @@ uae_u32 ethernet_getselection(const TCHAR *name)
 		if (ndd[i] && !_tcsicmp(ndd[i]->name, name))
 			return i << 16;
 	}
+	if (name && name[0])
+		write_log(_T("a2065: network device '%s' not found; falling back to slirp\n"), name);
 	return 0;
 }
 
