@@ -10321,7 +10321,6 @@ int built_in_chipset_prefs (struct uae_prefs *p)
 	p->cs_ciaoverlay = true;
 	p->cs_ciaatod = 0;
 	p->cs_rtc = 0;
-	p->cs_rtc_adjust_mode = p->cs_rtc_adjust = 0;
 	p->cs_df0idhw = true;
 	p->cs_resetwarning = true;
 	p->cs_ciatodbug = false;
