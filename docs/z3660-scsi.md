@@ -192,6 +192,8 @@ metal. The backlog, TX staging and GEM RX frames (`0x07ED0000`-`0x07EFFFFF`)
 read as zeros and drop writes, so slot 0's serial reads 0 and a driver that
 starts from serial 0 sees an empty ring.
 
+`z3660_rom_options=` only takes effect when it appears AFTER `z3660_rom_file=` in the .uae file, since the board's ROM slot is created on that line and options parsed earlier are dropped (measured: an options line before the rom_file line left the NIC in identity mode).
+
 Two board options, on the `z3660_rom_options` line:
 
 ```ini
