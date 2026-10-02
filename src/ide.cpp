@@ -25,6 +25,8 @@
 #include "ide.h"
 #include "ini.h"
 
+#include <atomic>
+
 /* STATUS bits */
 #define IDE_STATUS_ERR 0x01		// 0
 #define IDE_STATUS_IDX 0x02		// 1
@@ -355,18 +357,27 @@ bool ide_isdrive (struct ide_hdf *ide)
 	return ide && (ide->hdhfd.size != 0 || ide->atapi);
 }
 
+// The IDE thread sets status/intdrq and then irq_delay; ide_interrupt_hsync()
+// on the emulation thread consumes irq_delay and clears BSY. Order the stores
+// so it can never clear BSY before the status update lands (else BSY sticks).
+static void ide_publish_irq_delay (struct ide_hdf *ide, int delay)
+{
+	std::atomic_thread_fence(std::memory_order_release);
+	ide->irq_delay = delay;
+}
+
 static void ide_interrupt (struct ide_hdf *ide)
 {
 	ide->regs.ide_status |= IDE_STATUS_BSY;
 	ide->regs.ide_status &= ~IDE_STATUS_DRQ;
-	ide->irq_delay = 2;
+	ide_publish_irq_delay(ide, 2);
 }
 
 static void ide_fast_interrupt (struct ide_hdf *ide)
 {
 	ide->regs.ide_status |= IDE_STATUS_BSY;
 	ide->regs.ide_status &= ~IDE_STATUS_DRQ;
-	ide->irq_delay = 1;
+	ide_publish_irq_delay(ide, 1);
 }
 
 static bool ide_interrupt_do (struct ide_hdf *ide)
@@ -424,6 +435,7 @@ bool ide_interrupt_hsync(struct ide_hdf *idep)
 		struct ide_hdf *ide = i == 0 ? idep : idep->pair;
 		if (ide) {
 			if (ide->irq_delay > 0) {
+				std::atomic_thread_fence(std::memory_order_acquire);
 				ide->irq_delay--;
 				if (ide->irq_delay == 0) {
 					ide_interrupt_do (ide);
@@ -850,7 +862,9 @@ static void process_packet_command (struct ide_hdf *ide)
 static void atapi_data_done (struct ide_hdf *ide)
 {
 	ide->regs.ide_nsector = ATAPI_IO | ATAPI_CD;
-	ide->regs.ide_status = IDE_STATUS_DRDY;
+	// Keep BSY if set: when called from the IDE thread the command is
+	// still in progress until ide_interrupt_do() clears BSY.
+	ide->regs.ide_status = IDE_STATUS_DRDY | (ide->regs.ide_status & IDE_STATUS_BSY);
 	ide->data_size = 0;
 	ide->packet_data_offset = 0;
 	ide->data_offset = 0;
@@ -915,7 +929,10 @@ static void do_packet_command (struct ide_hdf *ide)
 		// data in
 		scsi_emulate_cmd (ide->scsi);
 		ide->data_size = ide->scsi->data_len;
-		ide->regs.ide_status = 0;
+		// BSY must stay set until ide_interrupt_do() raises DRQ for the
+		// data phase or ends the command, otherwise a polling host can
+		// see BSY=0 DRQ=0 with IREASON still in the packet phase.
+		ide->regs.ide_status = IDE_STATUS_BSY;
 		if (ide->scsi->status) {
 			// error
 			ide->regs.ide_error = (ide->scsi->sense[2] << 4) | 4; // ABRT
@@ -962,6 +979,8 @@ static void do_process_packet_command (struct ide_hdf *ide)
 				memcpy (ide->scsi->buffer, ide->secbuf, ide->packet_data_size);
 				ide->scsi->data_len = ide->packet_data_size;
 				scsi_emulate_cmd (ide->scsi);
+				// command completion phase: IREASON CoD=1 IO=1
+				ide->regs.ide_nsector = ATAPI_IO | ATAPI_CD;
 			}
 		}
 	}
