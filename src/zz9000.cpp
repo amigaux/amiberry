@@ -116,7 +116,9 @@ enum zz9000_register {
 /* Z3660 register file: 32-bit words from 0x100 (firmware rtg/zzregs.h).
  * Nothing answers below 0x100 - a model that replied to the ZZ9000's
  * HW_VERSION at 0x00 or FW_VERSION at 0xc0 there would make a ZZ9000 driver
- * row attach to this board, which must not happen. */
+ * row attach to this board, which must not happen. The rtg.c/gfx.c line
+ * numbers cited for FILLTEMPLATE, RGB2, DRAWLINE and USER1 are against
+ * shanshe/Z3660 main at 25587f5. */
 enum z3660_rtg_register {
 	Z3660_REG_MODE = 0x100,
 	Z3660_REG_CONFIG = 0x104,
@@ -131,10 +133,14 @@ enum z3660_rtg_register {
 	Z3660_REG_RGB = 0x130,
 	Z3660_REG_FILLRECT = 0x134,
 	Z3660_REG_COPYRECT = 0x138,
+	Z3660_REG_FILLTEMPLATE = 0x13c,
 	Z3660_REG_BLIT_SRC = 0x140,
 	Z3660_REG_BLIT_DST = 0x144,
 	Z3660_REG_COLORMODE = 0x148,
 	Z3660_REG_SRC_PITCH = 0x14c,
+	Z3660_REG_RGB2 = 0x150,
+	Z3660_REG_DRAWLINE = 0x158,
+	Z3660_REG_USER1 = 0x160,
 	Z3660_REG_VBLANK_STATUS = 0x17c,
 	Z3660_REG_SET_SPLIT_POS = 0x188,
 	Z3660_REG_FW_VERSION = 0x1a0,
@@ -2144,6 +2150,17 @@ static void z3660_rtg_write_register(zz9000_state *data, uae_u32 offset, uae_u32
 			data->foreground = (value >> 24) | ((value >> 8) & 0xff00) |
 				((value << 8) & 0xff0000) | (value << 24);
 			break;
+		case Z3660_REG_RGB2:
+			// rtg.c:1208-1209, rect_rgb2 = swap32(zdata): the background pen
+			// of JAM2 templates, patterns and lines, swapped like RGB.
+			data->background = (value >> 24) | ((value >> 8) & 0xff00) |
+				((value << 8) & 0xff0000) | (value << 24);
+			break;
+		case Z3660_REG_USER1:
+			// rtg.c:1191-1192, blitter_user1 (16 bits): the line length for
+			// DRAWLINE and the plane mask of a pattern FILLTEMPLATE.
+			data->user[0] = static_cast<uae_u16>(value);
+			break;
 		case Z3660_REG_BLIT_SRC: data->source_offset = value; break;
 		case Z3660_REG_BLIT_DST: data->destination_offset = value; break;
 		case Z3660_REG_COLORMODE:
@@ -2172,6 +2189,57 @@ static void z3660_rtg_write_register(zz9000_state *data, uae_u32 offset, uae_u32
 					data->y[1], data->blit_color_mode, 0xff, data->blit_high);
 			}
 			break;
+		case Z3660_REG_FILLTEMPLATE: {
+			// rtg.c:1277-1308. A 1-bit template (or, with bit 15, a 16-pixel
+			// wide pattern of (value & 0xff) rows) at BLIT_SRC expanded into
+			// X1,Y1 / X2 x Y2 at BLIT_DST; X3 is the template's first bit, Y3
+			// the pattern's first row; COLORMODE's high byte the draw mode.
+			// The plane mask is the low byte of the value, or USER1's for a
+			// pattern. SRC_PITCH is the template pitch in bytes.
+			const bool pattern = (value & 0x8000) != 0;
+			const uae_u8 draw_mode = data->blit_high;
+			if (pattern) {
+				// rtg.c:1295: the firmware loads blitter_src_pitch = 16 and
+				// leaves it there for the next blit that reads SRC_PITCH.
+				data->source_pitch = 16;
+			} else if ((draw_mode & 2) && data->x[1] < 8) {
+				// gfx.c:1101, template_fill_rect's COMPLEMENT loop runs
+				// only `while (w >= 8 && ...)`: a narrower complement template
+				// draws nothing on the firmware.
+				break;
+			}
+			// The destination pitch is ROW_PITCH in bytes here, not words:
+			// template_fill_rect and pattern_fill_rect step a uint32_t
+			// pointer by fb_pitch / 4 (gfx.c), which also drops the low two
+			// bits of a pitch that is not a multiple of 4.
+			zz_template_rect(data, data->source_offset, pattern ? 2 : data->source_pitch,
+				data->destination_offset, data->destination_pitch & ~3U,
+				data->x[0], data->y[0], data->x[1], data->y[1], data->x[2], data->y[2],
+				pattern ? value & 0xff : 0, data->blit_color_mode, draw_mode,
+				data->foreground, data->background,
+				pattern ? data->user[0] & 0xff : value & 0xff, pattern);
+			break;
+		}
+		case Z3660_REG_DRAWLINE: {
+			// rtg.c:1504-1522, gfx.c:426 draw_line() and :510
+			// draw_line_solid(): from X1,Y1 by the deltas X2,Y2, USER1 steps
+			// after the first pixel (0 = the longer delta), the error term
+			// seeded with half the longer delta, pattern X3 from its top bit
+			// (the firmware ignores the pattern offset in Y3), ROW_PITCH in
+			// words.
+			const int delta_x = static_cast<int16_t>(data->x[1]);
+			const int delta_y = static_cast<int16_t>(data->y[1]);
+			const int major = std::max(std::abs(delta_x), std::abs(delta_y));
+			// Pattern 0xffff with mask 0xff takes draw_line_solid, which
+			// draws the foreground on every pixel whatever the draw mode.
+			const bool solid = data->x[2] == 0xffff && value == 0xff;
+			zz_draw_line(data, data->destination_offset, data->destination_pitch * 4,
+				static_cast<int16_t>(data->x[0]), static_cast<int16_t>(data->y[0]),
+				delta_x, delta_y, data->user[0] ? data->user[0] : major, major >> 1,
+				data->x[2], 0, data->blit_color_mode, solid ? 0 : data->blit_high,
+				data->foreground, data->background, value & 0xff);
+			break;
+		}
 		case Z3660_REG_MONITOR_SWITCH:
 			// rtg.c:2093-2099: the firmware stores it in the running preset.
 			data->z3660_monitor_switch = value;
