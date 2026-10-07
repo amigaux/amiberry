@@ -115,6 +115,7 @@ void gfxboard_intreq(void *p, int act, bool safe);
 #define GFXBOARD_ID_ZZ9000_Z2 43
 #define GFXBOARD_ID_ZZ9000_Z3 44
 #define GFXBOARD_ID_Z3660_RTG 45
+#define GFXBOARD_ID_Z3660_RTG_AC 46
 
 #define GFXBOARD_BUSTYPE_Z 0
 #define GFXBOARD_BUSTYPE_PCI 1

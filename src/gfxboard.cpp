@@ -467,6 +467,17 @@ static const struct gfxboard boards[] =
 		0x00000000, 0x08000000, 0x08000000, 0x08000000, 0, BOARD_NONAUTOCONFIG_BEFORE, -1, false, false,
 		0, 0, &z3660_rtg_func
 	},
+	// The same board as the firmware presents it with autoconfig_rtg YES: a
+	// 128 MB Zorro III board, manufacturer 0x144B (5195) product 1, er_Type
+	// 0x83 without a boot ROM (er_Flags are set from z3660_rtg_init()), wherever
+	// the AutoConfig walk puts it. This is what Z3660.card's FindCard looks for.
+	{
+		GFXBOARD_ID_Z3660_RTG_AC,
+		_T("Z3660 RTG [autoconfig]"), _T("Z3660"), _T("Z3660_RTG_AC"),
+		0x144b, 1, 0, 0,
+		0x00000000, 0x08000000, 0x08000000, 0x08000000, 0, 3, -1, false, false,
+		0, 0x83, &z3660_rtg_func
+	},
 #endif
 #if 0
 	{

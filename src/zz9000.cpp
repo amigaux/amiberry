@@ -25,6 +25,7 @@
 #include "amiberry_cursor.h"
 #endif
 #include "xwin.h"
+#include "custom.h"
 
 #include <algorithm>
 #include <cmath>
@@ -41,10 +42,11 @@ static constexpr uae_u32 ZZ9000_SURFACE_HEAP_END =
 static constexpr int ZZ9000_MAX_SURFACES = 1024;
 
 /* --- Z3660 RTG stand-in (fork only) ------------------------------------- *
- * Placement and window layout are firmware facts: the board is hard-mapped
- * at 0x10000000 by reset_autoconfig() and never enters the guest's
- * AutoConfig walk (Z3660 firmware cpu_emulator.cpp:221-226,
- * uae_emulator.cpp:1019-1023); the framebuffer starts at +0x200000
+ * Placement and window layout are firmware facts: with autoconfig_rtg NO the
+ * board is hard-mapped at 0x10000000 by reset_autoconfig() and never enters
+ * the guest's AutoConfig walk (Z3660 firmware cpu_emulator.cpp:221-226,
+ * uae_emulator.cpp:1019-1023); with autoconfig_rtg YES it is an AutoConfig
+ * board (cpu_emulator.cpp:310-360). The framebuffer starts at +0x200000
  * (memorymap.h:18) and the register file occupies the first 4 KB, with the
  * firmware's UART-logged "test area" right behind it at +0x1000
  * (rtg.c:573-577,646-673).                                                 */
@@ -53,6 +55,10 @@ static constexpr uae_u32 Z3660_RTG_SIZE = 0x08000000;
 static constexpr uae_u32 Z3660_RTG_REGISTERS_SIZE = 0x00001000;
 static constexpr uae_u32 Z3660_RTG_TEST_AREA_END = 0x00002000;
 static constexpr uae_u32 Z3660_RTG_MEMORY_BASE = 0x00200000;
+// The GFXData mailbox the AmigaOS driver fills before a BLITTER_DMA_OP
+// write: Z3_SCRATCH_ADDR = RTG_BASE + 0x03200000 on the ARM side
+// (memorymap.h:21), Z3_GFXDATA_ADDR + MemoryBase on the 68k side (gfx.c:125).
+static constexpr uae_u32 Z3660_RTG_GFXDATA = 0x03200000;
 // (REVISION_MAJOR << 8) | REVISION_MINOR, REVISION_BETA (rtg.c:805-812)
 static constexpr uae_u32 Z3660_RTG_FW_VERSION = 0x00000103;
 static constexpr uae_u32 Z3660_RTG_FW_BETA = 21;
@@ -122,6 +128,8 @@ enum zz9000_register {
 enum z3660_rtg_register {
 	Z3660_REG_MODE = 0x100,
 	Z3660_REG_CONFIG = 0x104,
+	Z3660_REG_SPRITE_X = 0x108,
+	Z3660_REG_SPRITE_Y = 0x10c,
 	Z3660_REG_X1 = 0x110,
 	Z3660_REG_Y1 = 0x114,
 	Z3660_REG_X2 = 0x118,
@@ -141,9 +149,15 @@ enum z3660_rtg_register {
 	Z3660_REG_RGB2 = 0x150,
 	Z3660_REG_DRAWLINE = 0x158,
 	Z3660_REG_USER1 = 0x160,
+	Z3660_REG_SPRITE_BITMAP = 0x174,
 	Z3660_REG_VBLANK_STATUS = 0x17c,
+	Z3660_REG_BLITTER_DMA_OP = 0x180,
 	Z3660_REG_SET_SPLIT_POS = 0x188,
+	Z3660_REG_ORIG_RES = 0x18c,
 	Z3660_REG_FW_VERSION = 0x1a0,
+	Z3660_REG_SET_FEATURE = 0x1e0,
+	Z3660_REG_CUSTOM_VIDMODE = 0x200,
+	Z3660_REG_CUSTOM_VIDMODE_DATA = 0x204,
 	Z3660_REG_FW_BETA = 0x280,
 	Z3660_REG_FW_ALFA = 0x284,
 	Z3660_REG_OP_CAPTUREMODE = 0x30c,
@@ -241,7 +255,19 @@ struct zz9000_state {
 	uae_u32 memory_base;
 	uae_u32 config_register;
 	uae_u32 z3660_monitor_switch;
+	bool z3660_autoconfig;
+	bool z3660_log_registers;
 	uae_u8 z3660_shadow[Z3660_RTG_REGISTERS_SIZE + 4];
+	// Output timing of the current mode, for the FPGA's vblank bit.
+	int z3660_vres;
+	int z3660_vmax;
+	int z3660_vhz;
+	double z3660_frame_phase;
+	// The custom video mode (ZZ_CUSTOM_VIDMODE / _DATA, rtg.c:1352-1470).
+	uae_u32 z3660_custom_param;
+	uae_u32 z3660_custom_temp[16];
+	uae_u32 z3660_custom_mode[16];
+	bool z3660_mode_dirty;
 	uae_u32 z3660_log_last_offset;
 	uae_u32 z3660_log_last_value;
 	bool z3660_log_last_valid;
@@ -482,38 +508,73 @@ static bool zz_mode_dimensions(int mode, int *width, int *height)
 	return true;
 }
 
-/* Z3660 mode ids (firmware rtg/zz_video_modes.h:3-27). Ids 0-11 are the
- * ZZ9000's, except that 7 (1920x1080p50) does exist here; 12-15 are the
- * 720x576/720x480 non-standard PAL/NTSC variants, 16-21 differ from the
- * ZZ9000's table outright - 17 is 1280x800, not 1920x800 - and 22 (CUSTOM)
- * is refused. All 60 Hz as far as the emulated output is concerned. */
-static bool z3660_mode_dimensions(int mode, int *width, int *height)
+/* Z3660 mode ids (firmware rtg/zz_video_modes.h:3-27) and their timing
+ * (video.c:101-127: HRES, VRES, VMAX, refresh). Ids 0-11 are the ZZ9000's,
+ * except that 7 (1920x1080p50) does exist here; 12-15 are the 720x576/720x480
+ * non-standard PAL/NTSC variants, 16-21 differ from the ZZ9000's table
+ * outright - 17 is 1280x800, not 1920x800 - and 22 is CUSTOM, whose timing
+ * the driver sends through ZZ_CUSTOM_VIDMODE (rtg.c:1352-1470). */
+enum {
+	Z3660_VMODE_CUSTOM = 22,
+	Z3660_VMODE_NUM = 23
+};
+
+enum z3660_vmode_param {
+	Z3660_VMODE_PARAM_HRES,
+	Z3660_VMODE_PARAM_VRES,
+	Z3660_VMODE_PARAM_HSTART,
+	Z3660_VMODE_PARAM_HEND,
+	Z3660_VMODE_PARAM_HMAX,
+	Z3660_VMODE_PARAM_VSTART,
+	Z3660_VMODE_PARAM_VEND,
+	Z3660_VMODE_PARAM_VMAX,
+	Z3660_VMODE_PARAM_POLARITY,
+	Z3660_VMODE_PARAM_MHZ,
+	Z3660_VMODE_PARAM_PHZ,
+	Z3660_VMODE_PARAM_NUM = 16
+};
+
+struct z3660_vmode {
+	int hres, vres, vmax, vhz;
+};
+
+static constexpr z3660_vmode z3660_vmodes[Z3660_VMODE_NUM] = {
+	{ 1280, 720, 750, 60 }, { 800, 600, 628, 60 }, { 640, 480, 525, 60 },
+	{ 1024, 768, 806, 60 }, { 1280, 1024, 1066, 60 }, { 1920, 1080, 1125, 60 },
+	{ 720, 576, 625, 50 }, { 1920, 1080, 1125, 50 }, { 720, 480, 525, 60 },
+	{ 640, 512, 628, 60 }, { 1600, 1200, 1242, 60 }, { 2560, 1440, 1465, 30 },
+	{ 720, 576, 625, 50 }, { 720, 480, 525, 60 }, { 720, 576, 625, 50 },
+	{ 720, 480, 525, 60 }, { 640, 400, 525, 60 }, { 1280, 800, 823, 60 },
+	{ 1920, 1200, 1235, 60 }, { 1600, 900, 926, 60 }, { 1680, 1050, 1080, 60 },
+	{ 1366, 768, 800, 60 },
+	// CUSTOM until the driver sends its own: the table's last entry
+	{ 1280, 720, 750, 60 }
+};
+
+static bool z3660_mode_timing(const zz9000_state *data, int mode, z3660_vmode *timing)
 {
-	switch (mode) {
-		case 0: *width = 1280; *height = 720; break;
-		case 1: *width = 800; *height = 600; break;
-		case 2: *width = 640; *height = 480; break;
-		case 3: *width = 1024; *height = 768; break;
-		case 4: *width = 1280; *height = 1024; break;
-		case 5: *width = 1920; *height = 1080; break;
-		case 6: *width = 720; *height = 576; break;
-		case 7: *width = 1920; *height = 1080; break;
-		case 8: *width = 720; *height = 480; break;
-		case 9: *width = 640; *height = 512; break;
-		case 10: *width = 1600; *height = 1200; break;
-		case 11: *width = 2560; *height = 1440; break;
-		case 12: *width = 720; *height = 576; break;
-		case 13: *width = 720; *height = 480; break;
-		case 14: *width = 720; *height = 576; break;
-		case 15: *width = 720; *height = 480; break;
-		case 16: *width = 640; *height = 400; break;
-		case 17: *width = 1280; *height = 800; break;
-		case 18: *width = 1920; *height = 1200; break;
-		case 19: *width = 1600; *height = 900; break;
-		case 20: *width = 1680; *height = 1050; break;
-		case 21: *width = 1366; *height = 768; break;
-		default: return false;
+	if (mode < 0 || mode >= Z3660_VMODE_NUM)
+		return false;
+	*timing = z3660_vmodes[mode];
+	if (mode == Z3660_VMODE_CUSTOM && data->z3660_custom_mode[Z3660_VMODE_PARAM_PHZ]) {
+		const uae_u32 *custom = data->z3660_custom_mode;
+		timing->hres = static_cast<int>(custom[Z3660_VMODE_PARAM_HRES]);
+		timing->vres = static_cast<int>(custom[Z3660_VMODE_PARAM_VRES]);
+		timing->vmax = static_cast<int>(custom[Z3660_VMODE_PARAM_VMAX]);
+		const uae_u64 frame = static_cast<uae_u64>(custom[Z3660_VMODE_PARAM_HMAX]) *
+			custom[Z3660_VMODE_PARAM_VMAX];
+		timing->vhz = frame ? static_cast<int>((custom[Z3660_VMODE_PARAM_PHZ] + frame / 2) / frame) : 60;
 	}
+	return timing->hres > 0 && timing->vres > 0;
+}
+
+static bool z3660_mode_dimensions(const zz9000_state *data, int mode, int *width, int *height)
+{
+	z3660_vmode timing;
+	if (!z3660_mode_timing(data, mode, &timing))
+		return false;
+	*width = timing.hres;
+	*height = timing.vres;
 	return true;
 }
 
@@ -1393,16 +1454,26 @@ static void zz_set_mode(zz9000_state *data, uae_u16 value)
 	const int mode = value & 0xff;
 	const int color_mode = (value >> 8) & 0x0f;
 	const int scale_mode = (value >> 12) & 0x0f;
-	const bool known = data->z3660 ? z3660_mode_dimensions(mode, &width, &height) :
+	const bool known = data->z3660 ? z3660_mode_dimensions(data, mode, &width, &height) :
 		zz_mode_dimensions(mode, &width, &height);
 	if (!known || !zz_bytes_per_pixel(color_mode))
 		return;
 	// The Z3660 firmware reprograms its output only when the (mode, colour,
 	// scale) triple actually changes; an unchanged triple is a no-op and it
-	// prints "video mode cached" (rtg.c:1111-1132).
+	// prints "video mode cached" (rtg.c:1135-1156). A changed custom timing
+	// clears that cache (rtg.c:1444-1461).
 	if (data->z3660 && data->mode_valid && data->mode_id == mode &&
-		data->color_mode == color_mode && data->scale_mode == scale_mode)
+		data->color_mode == color_mode && data->scale_mode == scale_mode &&
+		!data->z3660_mode_dirty)
 		return;
+	if (data->z3660) {
+		z3660_vmode timing;
+		z3660_mode_timing(data, mode, &timing);
+		data->z3660_vres = timing.vres;
+		data->z3660_vmax = timing.vmax;
+		data->z3660_vhz = timing.vhz;
+		data->z3660_mode_dirty = false;
+	}
 	data->mode_valid = true;
 	data->mode_id = mode;
 	data->color_mode = color_mode;
@@ -2014,9 +2085,11 @@ gfxboard_func zz9000_func = {
  *  Z3660 RTG stand-in (fork only; see docs/z3660-rtg.md)
  *
  *  A bench model of the RTG the Z3660 accelerator's firmware presents to the
- *  guest in its shipped `autoconfig_rtg NO` configuration: a 128 MB window
- *  hard-mapped at 0x10000000 with no AutoConfig entry, a 32-bit register file
- *  from 0x100, and the framebuffer at +0x200000.  The register ABI is a
+ *  guest: a 128 MB window, hard-mapped at 0x10000000 with no AutoConfig entry
+ *  (`autoconfig_rtg NO`, Z3660_RTG) or offered to the AutoConfig walk as
+ *  5195/1 (`autoconfig_rtg YES`, Z3660_RTG_AC), a 32-bit register file from
+ *  0x100, the framebuffer at +0x200000 and the GFXData mailbox at
+ *  +0x3200000.  The register ABI is a
  *  re-spin of the ZZ9000's, so everything above this line that does not
  *  depend on the ZZ9000's register numbering - the mode/colour state, the
  *  blitter, the panning arithmetic, the scanout and the toggle/vsync hooks -
@@ -2082,15 +2155,314 @@ static void z3660_rtg_note_window_access(zz9000_state *data, uae_u32 offset, boo
 		*counter == Z3660_RTG_LOG_LIMIT ? _T(" (further accesses not logged)") : _T(""));
 }
 
+/* The output's vertical blank. The FPGA reports its video timing's vblank
+ * bit; the model runs a frame of the current mode's timing (VRES visible
+ * lines of VMAX at its refresh rate) on the emulated clock, advanced from
+ * the native hsync. */
+static bool z3660_rtg_in_vblank(const zz9000_state *data)
+{
+	int vres = data->z3660_vres, vmax = data->z3660_vmax;
+	if (vres <= 0 || vmax <= vres) {
+		// no mode yet, or a custom timing without a blanking interval
+		vres = z3660_vmodes[0].vres;
+		vmax = z3660_vmodes[0].vmax;
+	}
+	return data->z3660_frame_phase * vmax >= vres;
+}
+
+static void z3660_rtg_hsync(void *userdata)
+{
+	auto *data = static_cast<zz9000_state *>(userdata);
+	const double line_rate = hblank_hz > 1000.0f ? hblank_hz : 15625.0;
+	const int vhz = data->z3660_vhz > 0 ? data->z3660_vhz : z3660_vmodes[0].vhz;
+	data->z3660_frame_phase += vhz / line_rate;
+	if (data->z3660_frame_phase >= 1.0)
+		data->z3660_frame_phase -= std::floor(data->z3660_frame_phase);
+}
+
+/* --- The GFXData mailbox (dma_rtg.c handle_blitter_dma_op) ---------------
+ * The driver fills struct GFXData at +0x3200000 and writes the op number to
+ * BLITTER_DMA_OP. The ARM reads the struct in place and byte-swaps the
+ * 16- and 32-bit fields each op uses in place (SWAP16/SWAP32), so a field
+ * the driver does not rewrite before the next op is seen swapped again;
+ * the model does the same. The pens (rgb[]) are not swapped: the ARM reads
+ * them little-endian, the same byte reversal RGB/RGB2 get on the register
+ * path. Field offsets follow struct GFXData (gfx.h:573-586). */
+enum z3660_gfxdata_offset {
+	Z3660_GD_OFFSET0 = 0, Z3660_GD_OFFSET1 = 4,
+	Z3660_GD_RGB0 = 8, Z3660_GD_RGB1 = 12,
+	Z3660_GD_X0 = 16, Z3660_GD_X1 = 18, Z3660_GD_X2 = 20,
+	Z3660_GD_Y0 = 24, Z3660_GD_Y1 = 26, Z3660_GD_Y2 = 28,
+	Z3660_GD_USER0 = 32, Z3660_GD_USER1 = 34,
+	Z3660_GD_PITCH0 = 40, Z3660_GD_PITCH1 = 42,
+	Z3660_GD_COLORMODE = 48, Z3660_GD_DRAWMODE = 49,
+	Z3660_GD_MASK = 57, Z3660_GD_MINTERM = 58, Z3660_GD_U8OFFSET = 59,
+	Z3660_GD_CLUT1 = 92
+};
+
+enum z3660_dma_op {
+	Z3660_OP_DRAWLINE = 1,
+	Z3660_OP_FILLRECT,
+	Z3660_OP_COPYRECT,
+	Z3660_OP_COPYRECT_NOMASK,
+	Z3660_OP_RECT_TEMPLATE,
+	Z3660_OP_RECT_PATTERN,
+	Z3660_OP_P2C,
+	Z3660_OP_P2D,
+	Z3660_OP_INVERTRECT,
+	Z3660_OP_PAN,
+	Z3660_OP_SPRITE_XY,
+	Z3660_OP_SPRITE_COLOR,
+	Z3660_OP_SPRITE_BITMAP,
+	Z3660_OP_SPRITE_CLUT_BITMAP,
+	Z3660_OP_ETH_USB_OFFSETS,
+	Z3660_OP_SET_SPLIT_POS,
+	Z3660_OP_SET_PALETTE
+};
+
+static uae_u8 *z3660_gd_ptr(zz9000_state *data, uae_u32 offset)
+{
+	return data->memory + Z3660_RTG_GFXDATA + offset;
+}
+
+// SWAP16 in place; returns the field as the 68k wrote it
+static uae_u16 z3660_gd_take16(zz9000_state *data, uae_u32 offset)
+{
+	uae_u8 *p = z3660_gd_ptr(data, offset);
+	const uae_u16 value = zz_read_be16(p);
+	std::swap(p[0], p[1]);
+	return value;
+}
+
+// SWAP32 in place; returns the field as the 68k wrote it
+static uae_u32 z3660_gd_take32(zz9000_state *data, uae_u32 offset)
+{
+	uae_u8 *p = z3660_gd_ptr(data, offset);
+	const uae_u32 value = zz_read_be32(p);
+	std::swap(p[0], p[3]);
+	std::swap(p[1], p[2]);
+	return value;
+}
+
+static uae_u32 z3660_gd_pen(zz9000_state *data, uae_u32 offset)
+{
+	return zz_read_le32(z3660_gd_ptr(data, offset));
+}
+
+static uae_u8 z3660_gd_u8(zz9000_state *data, uae_u32 offset)
+{
+	return *z3660_gd_ptr(data, offset);
+}
+
+/* template_fill_rect / pattern_fill_rect (gfx.c), shared by FILLTEMPLATE and
+ * the mailbox's RECT_TEMPLATE / RECT_PATTERN. The destination pitch is in
+ * bytes here, not the 32-bit words FILLRECT, COPYRECT and DRAWLINE take:
+ * both step a uint32_t pointer by fb_pitch / 4, which also drops the low two
+ * bits of a pitch that is not a multiple of 4. */
+static void z3660_template_fill(zz9000_state *data, bool pattern,
+	uae_u32 source, uae_u32 source_pitch, uae_u32 destination, uae_u32 destination_pitch,
+	int x, int y, int width, int height, int source_x, int source_y, int rows,
+	int color_mode, uae_u8 draw_mode, uae_u32 foreground, uae_u32 background, uae_u8 mask)
+{
+	// gfx.c:1101, template_fill_rect's COMPLEMENT loop runs only
+	// `while (w >= 8 && ...)`: a narrower complement template draws nothing.
+	if (!pattern && (draw_mode & 2) && width < 8)
+		return;
+	zz_template_rect(data, source, pattern ? 2 : source_pitch,
+		destination, destination_pitch & ~3U, x, y, width, height, source_x, source_y,
+		pattern ? rows : 0, color_mode, draw_mode, foreground, background, mask, pattern);
+}
+
+/* draw_line / draw_line_solid (gfx.c:426, :510), shared by DRAWLINE and the
+ * mailbox's DRAWLINE: from x,y by the signed deltas, `length` steps after
+ * the first pixel (0 = the longer delta), the error term seeded with half
+ * the longer delta, the 16-bit pattern from its top bit (the pattern offset
+ * is ignored), the pitch in 32-bit words. `solid` is the caller's test for
+ * draw_line_solid (pattern 0xffff and mask 0xff), which draws the foreground
+ * on every pixel whatever the draw mode. */
+static void z3660_draw_line(zz9000_state *data, uae_u32 destination, uae_u32 pitch_words,
+	int x, int y, int delta_x, int delta_y, uae_u16 length, uae_u16 pattern, bool solid,
+	int color_mode, uae_u8 draw_mode, uae_u32 foreground, uae_u32 background, uae_u8 mask)
+{
+	const int major = std::max(std::abs(delta_x), std::abs(delta_y));
+	zz_draw_line(data, destination, pitch_words * 4, x, y, delta_x, delta_y,
+		length ? length : major, major >> 1, pattern, 0, color_mode,
+		solid ? 0 : draw_mode, foreground, background, mask);
+}
+
+static void z3660_rtg_dma_op(zz9000_state *data, uae_u32 operation)
+{
+	if (data->z3660_log_registers)
+		write_log(_T("Z3660 RTG: GFXData op %u\n"), operation);
+	const int color_mode = z3660_gd_u8(data, Z3660_GD_COLORMODE);
+	const uae_u8 draw_mode = z3660_gd_u8(data, Z3660_GD_DRAWMODE);
+	const uae_u8 mask = z3660_gd_u8(data, Z3660_GD_MASK);
+	const uae_u8 minterm = z3660_gd_u8(data, Z3660_GD_MINTERM);
+	const uae_u32 foreground = z3660_gd_pen(data, Z3660_GD_RGB0);
+	const uae_u32 background = z3660_gd_pen(data, Z3660_GD_RGB1);
+
+	switch (operation) {
+		case Z3660_OP_DRAWLINE: {
+			const uae_u16 x0 = z3660_gd_take16(data, Z3660_GD_X0);
+			const uae_u16 x1 = z3660_gd_take16(data, Z3660_GD_X1);
+			const uae_u16 y0 = z3660_gd_take16(data, Z3660_GD_Y0);
+			const uae_u16 y1 = z3660_gd_take16(data, Z3660_GD_Y1);
+			const uae_u16 length = z3660_gd_take16(data, Z3660_GD_USER0);
+			const uae_u16 pattern = z3660_gd_take16(data, Z3660_GD_USER1);
+			const uae_u16 pitch = z3660_gd_take16(data, Z3660_GD_PITCH0);
+			const uae_u32 destination = z3660_gd_take32(data, Z3660_GD_OFFSET0);
+			z3660_draw_line(data, destination, pitch, static_cast<int16_t>(x0),
+				static_cast<int16_t>(y0), static_cast<int16_t>(x1), static_cast<int16_t>(y1),
+				length, pattern, pattern == 0xffff && mask == 0xff, color_mode, draw_mode,
+				foreground, background, mask);
+			break;
+		}
+		case Z3660_OP_FILLRECT:
+		case Z3660_OP_INVERTRECT: {
+			const uae_u16 x0 = z3660_gd_take16(data, Z3660_GD_X0);
+			const uae_u16 x1 = z3660_gd_take16(data, Z3660_GD_X1);
+			const uae_u16 y0 = z3660_gd_take16(data, Z3660_GD_Y0);
+			const uae_u16 y1 = z3660_gd_take16(data, Z3660_GD_Y1);
+			const uae_u16 pitch = z3660_gd_take16(data, Z3660_GD_PITCH0);
+			const uae_u32 destination = z3660_gd_take32(data, Z3660_GD_OFFSET0);
+			if (operation == Z3660_OP_FILLRECT)
+				zz_fill_rect(data, destination, pitch * 4, x0, y0, x1, y1, color_mode,
+					foreground, mask);
+			else
+				zz_invert_rect(data, destination, pitch * 4, x0, y0, x1, y1, color_mode, mask);
+			break;
+		}
+		case Z3660_OP_COPYRECT:
+		case Z3660_OP_COPYRECT_NOMASK:
+		case Z3660_OP_RECT_TEMPLATE:
+		case Z3660_OP_RECT_PATTERN: {
+			const uae_u16 x0 = z3660_gd_take16(data, Z3660_GD_X0);
+			const uae_u16 x1 = z3660_gd_take16(data, Z3660_GD_X1);
+			const uae_u16 x2 = z3660_gd_take16(data, Z3660_GD_X2);
+			const uae_u16 y0 = z3660_gd_take16(data, Z3660_GD_Y0);
+			const uae_u16 y1 = z3660_gd_take16(data, Z3660_GD_Y1);
+			const uae_u16 y2 = z3660_gd_take16(data, Z3660_GD_Y2);
+			const uae_u16 pitch0 = z3660_gd_take16(data, Z3660_GD_PITCH0);
+			const uae_u16 pitch1 = z3660_gd_take16(data, Z3660_GD_PITCH1);
+			const uae_u32 destination = z3660_gd_take32(data, Z3660_GD_OFFSET0);
+			const uae_u32 source = z3660_gd_take32(data, Z3660_GD_OFFSET1);
+			if (operation == Z3660_OP_COPYRECT) {
+				// BlitRect: one bitmap; the mask matters in 8-bit only
+				zz_copy_rect(data, destination, pitch0 * 4, x2, y2, destination, pitch0 * 4,
+					x0, y0, x1, y1, color_mode, mask, ZZ_MINTERM_SRC);
+			} else if (operation == Z3660_OP_COPYRECT_NOMASK) {
+				zz_copy_rect(data, source, pitch1 * 4, x2, y2, destination, pitch0 * 4,
+					x0, y0, x1, y1, color_mode, 0xff, minterm);
+			} else {
+				const bool pattern = operation == Z3660_OP_RECT_PATTERN;
+				const uae_u16 rows = pattern ? z3660_gd_take16(data, Z3660_GD_USER0) : 0;
+				z3660_template_fill(data, pattern, source, pitch1, destination, pitch0,
+					x0, y0, x1, y1, x2, y2, rows, color_mode, draw_mode,
+					foreground, background, mask);
+			}
+			break;
+		}
+		case Z3660_OP_P2C:
+		case Z3660_OP_P2D: {
+			const uae_u16 x0 = z3660_gd_take16(data, Z3660_GD_X0);
+			const uae_u16 x1 = z3660_gd_take16(data, Z3660_GD_X1);
+			const uae_u16 x2 = z3660_gd_take16(data, Z3660_GD_X2);
+			const uae_u16 y1 = z3660_gd_take16(data, Z3660_GD_Y1);
+			const uae_u16 y2 = z3660_gd_take16(data, Z3660_GD_Y2);
+			const uae_u16 pitch0 = z3660_gd_take16(data, Z3660_GD_PITCH0);
+			const uae_u16 pitch1 = z3660_gd_take16(data, Z3660_GD_PITCH1);
+			const uae_u32 destination = z3660_gd_take32(data, Z3660_GD_OFFSET0);
+			const uae_u32 source = z3660_gd_take32(data, Z3660_GD_OFFSET1);
+			const uae_u16 layer_mask = z3660_gd_take16(data, Z3660_GD_USER0);
+			const uae_u16 planes = z3660_gd_take16(data, Z3660_GD_USER1);
+			// p2c_rect/p2d_rect(x0, 0, x1, y1, x2, y2, minterm, planes, mask,
+			// layer mask, pitch1, source): source bit x0, destination x1,y1,
+			// x2 by y2; P2D's 256-entry palette heads the source and its
+			// ColorMask is ignored (gfx.c:592-768).
+			zz_planar_rect(data, operation == Z3660_OP_P2D, source, pitch1, destination,
+				pitch0 * 4, static_cast<int16_t>(x0), static_cast<int16_t>(x1),
+				static_cast<int16_t>(y1), static_cast<int16_t>(x2), static_cast<int16_t>(y2),
+				planes, static_cast<uae_u8>(layer_mask), mask, minterm, color_mode, 0xffffffff);
+			break;
+		}
+		case Z3660_OP_PAN: {
+			const uae_u32 offset = z3660_gd_take32(data, Z3660_GD_OFFSET0);
+			const int x = static_cast<int16_t>(z3660_gd_take16(data, Z3660_GD_X0));
+			const int y = static_cast<int16_t>(z3660_gd_take16(data, Z3660_GD_Y0));
+			const uae_u16 width = z3660_gd_take16(data, Z3660_GD_X1);
+			zz_set_pan(data, offset, x, y, width, color_mode);
+			data->sprite_x_offset = x;
+			data->sprite_y_offset = y;
+			break;
+		}
+		case Z3660_OP_SPRITE_XY:
+			if (!data->sprite_visible)
+				break;
+			data->sprite_x = static_cast<int16_t>(z3660_gd_take16(data, Z3660_GD_X0));
+			data->sprite_y = static_cast<int16_t>(z3660_gd_take16(data, Z3660_GD_Y0));
+			data->modified = true;
+			break;
+		case Z3660_OP_SPRITE_COLOR: {
+			const int index = z3660_gd_u8(data, Z3660_GD_U8OFFSET);
+			if (index < 4) {
+				data->sprite_colors[index] = foreground & 0x00ffffff;
+				if (index && data->sprite_colors[index] == 0x00ff00ff)
+					data->sprite_colors[index] = 0x00fe00fe;
+			}
+			data->modified = true;
+			break;
+		}
+		case Z3660_OP_SPRITE_BITMAP: {
+			const uae_u16 doubled = z3660_gd_take16(data, Z3660_GD_X2);
+			const uae_u16 hires = z3660_gd_take16(data, Z3660_GD_Y2);
+			const uae_u16 x0 = z3660_gd_take16(data, Z3660_GD_X0);
+			const uae_u16 x1 = z3660_gd_take16(data, Z3660_GD_X1);
+			const uae_u16 y0 = z3660_gd_take16(data, Z3660_GD_Y0);
+			const uae_u16 y1 = z3660_gd_take16(data, Z3660_GD_Y1);
+			const uae_u32 source = z3660_gd_take32(data, Z3660_GD_OFFSET1);
+			data->sprite_x_offset = static_cast<int16_t>(x0);
+			data->sprite_y_offset = static_cast<int16_t>(y0);
+			zz_decode_sprite(data, source, (x1 & 0xff) | (doubled ? 0x100 : 0),
+				(y1 & 0xff) | (hires ? 0x100 : 0));
+			break;
+		}
+		case Z3660_OP_SET_SPLIT_POS:
+			data->split_position = static_cast<int16_t>(z3660_gd_take16(data, Z3660_GD_Y0));
+			data->split_offset = z3660_gd_take32(data, Z3660_GD_OFFSET0);
+			data->modified = true;
+			break;
+		case Z3660_OP_SET_PALETTE: {
+			const int start = z3660_gd_take16(data, Z3660_GD_USER0);
+			const int count = std::min<int>(z3660_gd_take16(data, Z3660_GD_USER1), 256);
+			const bool secondary = z3660_gd_u8(data, Z3660_GD_COLORMODE) != 0;
+			const uae_u8 *palette = z3660_gd_ptr(data, Z3660_GD_CLUT1);
+			for (int i = 0; i < count; ++i)
+				zz_update_palette(data, start + i, palette[i * 3], palette[i * 3 + 1],
+					palette[i * 3 + 2], secondary);
+			break;
+		}
+		default:
+			// SPRITE_CLUT_BITMAP and the rest: not modelled (the Z3660.card
+			// does not send them); the firmware ignores unknown ops.
+			break;
+	}
+}
+
 static uae_u32 z3660_rtg_read_register(zz9000_state *data, uae_u32 offset)
 {
 	/* Of the registers modelled here, only the three version registers and
 	 * MONITOR_SWITCH have a read case in the firmware's
-	 * read_rtg_register() (rtg.c:772-1027). CONFIG, MODE, X1/Y1/X2/Y2, PAN,
-	 * ROW_PITCH, COLORMODE and VBLANK_STATUS do not, so they read back as an
-	 * unmapped register does: all ones (rtg.c:1023-1026). There is
+	 * read_rtg_register() (rtg.c:796-1053). CONFIG, MODE, X1/Y1/X2/Y2, PAN,
+	 * ROW_PITCH, COLORMODE and the rest do not, so they read back as an
+	 * unmapped register does: all ones. VBLANK_STATUS never reaches the ARM:
+	 * the FPGA answers it with the video timing's vblank bit. There is
 	 * deliberately nothing below 0x100 either. */
 	switch (offset) {
+		case Z3660_REG_VBLANK_STATUS:
+			// z3660.v:738-743, {31'h0, control_vblank[0]}; the emulator
+			// path reads the video formatter the same way
+			// (cpu_emulator.cpp:704-712).
+			return z3660_rtg_in_vblank(data) ? 1 : 0;
 		case Z3660_REG_FW_VERSION:
 			return Z3660_RTG_FW_VERSION;
 		case Z3660_REG_FW_BETA:
@@ -2190,54 +2562,99 @@ static void z3660_rtg_write_register(zz9000_state *data, uae_u32 offset, uae_u32
 			}
 			break;
 		case Z3660_REG_FILLTEMPLATE: {
-			// rtg.c:1277-1308. A 1-bit template (or, with bit 15, a 16-pixel
+			// rtg.c:1310-1342. A 1-bit template (or, with bit 15, a 16-pixel
 			// wide pattern of (value & 0xff) rows) at BLIT_SRC expanded into
 			// X1,Y1 / X2 x Y2 at BLIT_DST; X3 is the template's first bit, Y3
 			// the pattern's first row; COLORMODE's high byte the draw mode.
 			// The plane mask is the low byte of the value, or USER1's for a
-			// pattern. SRC_PITCH is the template pitch in bytes.
+			// pattern. SRC_PITCH is the template pitch in bytes, ROW_PITCH
+			// the destination's, in bytes too.
 			const bool pattern = (value & 0x8000) != 0;
-			const uae_u8 draw_mode = data->blit_high;
 			if (pattern) {
-				// rtg.c:1295: the firmware loads blitter_src_pitch = 16 and
+				// rtg.c:1328: the firmware loads blitter_src_pitch = 16 and
 				// leaves it there for the next blit that reads SRC_PITCH.
 				data->source_pitch = 16;
-			} else if ((draw_mode & 2) && data->x[1] < 8) {
-				// gfx.c:1101, template_fill_rect's COMPLEMENT loop runs
-				// only `while (w >= 8 && ...)`: a narrower complement template
-				// draws nothing on the firmware.
-				break;
 			}
-			// The destination pitch is ROW_PITCH in bytes here, not words:
-			// template_fill_rect and pattern_fill_rect step a uint32_t
-			// pointer by fb_pitch / 4 (gfx.c), which also drops the low two
-			// bits of a pitch that is not a multiple of 4.
-			zz_template_rect(data, data->source_offset, pattern ? 2 : data->source_pitch,
-				data->destination_offset, data->destination_pitch & ~3U,
+			z3660_template_fill(data, pattern, data->source_offset, data->source_pitch,
+				data->destination_offset, data->destination_pitch,
 				data->x[0], data->y[0], data->x[1], data->y[1], data->x[2], data->y[2],
-				pattern ? value & 0xff : 0, data->blit_color_mode, draw_mode,
+				value & 0xff, data->blit_color_mode, data->blit_high,
 				data->foreground, data->background,
-				pattern ? data->user[0] & 0xff : value & 0xff, pattern);
+				pattern ? data->user[0] & 0xff : value & 0xff);
 			break;
 		}
-		case Z3660_REG_DRAWLINE: {
-			// rtg.c:1504-1522, gfx.c:426 draw_line() and :510
-			// draw_line_solid(): from X1,Y1 by the deltas X2,Y2, USER1 steps
-			// after the first pixel (0 = the longer delta), the error term
-			// seeded with half the longer delta, pattern X3 from its top bit
-			// (the firmware ignores the pattern offset in Y3), ROW_PITCH in
-			// words.
-			const int delta_x = static_cast<int16_t>(data->x[1]);
-			const int delta_y = static_cast<int16_t>(data->y[1]);
-			const int major = std::max(std::abs(delta_x), std::abs(delta_y));
-			// Pattern 0xffff with mask 0xff takes draw_line_solid, which
-			// draws the foreground on every pixel whatever the draw mode.
-			const bool solid = data->x[2] == 0xffff && value == 0xff;
-			zz_draw_line(data, data->destination_offset, data->destination_pitch * 4,
+		case Z3660_REG_DRAWLINE:
+			// rtg.c:1537-1555: X1,Y1, deltas X2,Y2, USER1 the length, X3 the
+			// pattern (Y3, the pattern offset, is ignored), ROW_PITCH in words.
+			z3660_draw_line(data, data->destination_offset, data->destination_pitch,
 				static_cast<int16_t>(data->x[0]), static_cast<int16_t>(data->y[0]),
-				delta_x, delta_y, data->user[0] ? data->user[0] : major, major >> 1,
-				data->x[2], 0, data->blit_color_mode, solid ? 0 : data->blit_high,
+				static_cast<int16_t>(data->x[1]), static_cast<int16_t>(data->y[1]),
+				data->user[0], data->x[2], data->x[2] == 0xffff && value == 0xff,
+				data->blit_color_mode, data->blit_high,
 				data->foreground, data->background, value & 0xff);
+			break;
+		case Z3660_REG_BLITTER_DMA_OP:
+			// rtg.c:1252-1255: the GFXData mailbox path the AmigaOS driver
+			// takes on a Zorro III board.
+			z3660_rtg_dma_op(data, value);
+			break;
+		case Z3660_REG_SPRITE_X:
+		case Z3660_REG_SPRITE_Y:
+			// rtg.c:1158-1167: the hardware sprite moves to X1,Y1 while it
+			// is shown.
+			if (data->sprite_visible) {
+				data->sprite_x = static_cast<int16_t>(data->x[0]);
+				data->sprite_y = static_cast<int16_t>(data->y[0]);
+				data->modified = true;
+			}
+			break;
+		case Z3660_REG_SPRITE_BITMAP:
+			// rtg.c:1168-1190: 1 shows the hardware sprite, 2 hides it,
+			// anything else loads its image from BLIT_SRC: X1,Y1 the hot
+			// spot, X2 x Y2 the size, X3 doubled, Y3 hires.
+			if (value == 1) {
+				data->sprite_visible = true;
+			} else if (value == 2) {
+				data->sprite_visible = false;
+			} else {
+				data->sprite_x_offset = static_cast<int16_t>(data->x[0]);
+				data->sprite_y_offset = static_cast<int16_t>(data->y[0]);
+				zz_decode_sprite(data, data->source_offset,
+					(data->x[1] & 0xff) | (data->x[2] ? 0x100 : 0),
+					(data->y[1] & 0xff) | (data->y[2] ? 0x100 : 0));
+			}
+			data->modified = true;
+			break;
+		case Z3660_REG_SET_FEATURE:
+			// rtg.c:1481-1503: only the secondary palette (USER1 = 1) is
+			// acted on; the non-standard vsync feature is commented out.
+			if (data->user[0] == 1) {
+				data->secondary_palette_feature = value != 0;
+				data->modified = true;
+			}
+			break;
+		case Z3660_REG_ORIG_RES:
+			// rtg.c:1091-1095: the unscaled size, which the output ignores.
+			break;
+		case Z3660_REG_CUSTOM_VIDMODE:
+			data->z3660_custom_param = value;
+			break;
+		case Z3660_REG_CUSTOM_VIDMODE_DATA: {
+			// rtg.c:1356-1470: HRES..POLARITY are staged, PHZ (at least
+			// 1 MHz) commits them as mode 22's timing and, if they changed,
+			// forces the next MODE write to reprogram the output.
+			const uae_u32 param = data->z3660_custom_param;
+			if (param <= Z3660_VMODE_PARAM_POLARITY) {
+				data->z3660_custom_temp[param] = value;
+			} else if (param == Z3660_VMODE_PARAM_PHZ && value >= 1000000) {
+				data->z3660_custom_temp[Z3660_VMODE_PARAM_PHZ] = value;
+				if (memcmp(data->z3660_custom_mode, data->z3660_custom_temp,
+					sizeof data->z3660_custom_mode)) {
+					memcpy(data->z3660_custom_mode, data->z3660_custom_temp,
+						sizeof data->z3660_custom_mode);
+					data->z3660_mode_dirty = true;
+				}
+			}
 			break;
 		}
 		case Z3660_REG_MONITOR_SWITCH:
@@ -2268,6 +2685,10 @@ static void z3660_rtg_log_register_write(zz9000_state *data, uae_u32 offset, int
 			_T(" (further such writes not logged)") : _T(""));
 		return;
 	}
+	// The per-write trace is off unless gfxcard_options carries z3660_log:
+	// a Picasso96 desktop writes the registers thousands of times a second.
+	if (!data->z3660_log_registers)
+		return;
 	if (data->z3660_log_last_valid && data->z3660_log_last_offset == offset &&
 		data->z3660_log_last_value == dispatched)
 		return;
@@ -2445,18 +2866,34 @@ static void z3660_rtg_configured(void *userdata, uae_u32 address)
 {
 	auto *data = static_cast<zz9000_state *>(userdata);
 	data->configured = address;
+	if (data->z3660_autoconfig)
+		write_log(_T("Z3660 RTG autoconfigured at %08x (%u MB), 5195/1; registers %08x, ")
+			_T("framebuffer %08x, GFXData %08x\n"), address, data->card_size >> 20, address,
+			address + Z3660_RTG_MEMORY_BASE, address + Z3660_RTG_GFXDATA);
 }
 
 static bool z3660_rtg_init(autoconfig_info *aci)
 {
-	aci->label = _T("Z3660 RTG");
-	aci->start = Z3660_RTG_BASE;
-	aci->size = Z3660_RTG_SIZE;
-	// Never presented to the guest's AutoConfig walk: the firmware maps the
-	// board itself and sets configured_z3 so the walk skips it
-	// (cpu_emulator.cpp:221-236). The Amix driver's Z3660 row depends on
-	// there being no autoconfig entry to find.
-	aci->zorro = -1;
+	const struct rtgboardconfig *rbc = &aci->prefs->rtgboards[aci->devnum];
+	const bool autoconfig = rbc->rtgmem_type == GFXBOARD_ID_Z3660_RTG_AC;
+	if (autoconfig) {
+		// autoconfig_rtg YES: the firmware offers the window to the
+		// AutoConfig walk as 5195/1, er_Type 0x83 (no boot ROM), er_Flags
+		// 0x70 (I/O space, no shutup, extended size, Zorro III), 128 MB
+		// (cpu_emulator.cpp:310-360, z3660.v:960-1004).
+		aci->label = _T("Z3660 RTG (autoconfig)");
+		aci->autoconfig_bytes[2] = 0x70;
+	} else {
+		aci->label = _T("Z3660 RTG");
+		aci->start = Z3660_RTG_BASE;
+		aci->size = Z3660_RTG_SIZE;
+		// autoconfig_rtg NO: never presented to the guest's AutoConfig
+		// walk: the firmware maps the board itself and sets configured_z3
+		// so the walk skips it (cpu_emulator.cpp:221-236). The Amix
+		// driver's Z3660 row depends on there being no autoconfig entry to
+		// find.
+		aci->zorro = -1;
+	}
 	if (!aci->doinit)
 		return true;
 
@@ -2464,10 +2901,15 @@ static bool z3660_rtg_init(autoconfig_info *aci)
 	if (!data)
 		return false;
 	data->devnum = aci->devnum;
-	data->monitor_id = aci->prefs->rtgboards[aci->devnum].monitor_id;
+	data->monitor_id = rbc->monitor_id;
 	data->z3 = true;
 	data->z3660 = true;
-	data->z3660_monitor_switch = aci->prefs->rtgboards[aci->devnum].z3660_monitor_switch;
+	data->z3660_autoconfig = autoconfig;
+	data->z3660_log_registers = rbc->z3660_log;
+	data->z3660_monitor_switch = rbc->z3660_monitor_switch;
+	data->z3660_vres = z3660_vmodes[0].vres;
+	data->z3660_vmax = z3660_vmodes[0].vmax;
+	data->z3660_vhz = z3660_vmodes[0].vhz;
 	data->memory_base = Z3660_RTG_MEMORY_BASE;
 	data->card_size = Z3660_RTG_SIZE;
 	data->memory = xcalloc(uae_u8, data->card_size);
@@ -2478,18 +2920,27 @@ static bool z3660_rtg_init(autoconfig_info *aci)
 	data->sprite_colors[0] = 0x00ff00ff;
 	data->sprite_visible = false;
 	data->modified = true;
-	data->configured = Z3660_RTG_BASE;
 	z3660_rtg_board = data;
 	aci->addrbank = &z3660_rtg_bank;
 	aci->userdata = data;
 
+	if (autoconfig) {
+		// mapped where the AutoConfig walk puts it (z3660_rtg_configured)
+		write_log(_T("Z3660 RTG offered to AutoConfig as 5195/1, 128 MB; fw %x.%02x beta %u\n"),
+			Z3660_RTG_FW_VERSION >> 8, Z3660_RTG_FW_VERSION & 0xff, Z3660_RTG_FW_BETA);
+		write_log(_T("Z3660 RTG: monitor_switch reads %u, register log %s\n"),
+			data->z3660_monitor_switch, data->z3660_log_registers ? _T("on") : _T("off"));
+		return true;
+	}
+	data->configured = Z3660_RTG_BASE;
 	map_banks(&z3660_rtg_bank, Z3660_RTG_BASE >> 16, Z3660_RTG_SIZE >> 16, 0);
 	write_log(_T("Z3660 RTG hard-mapped at %08x (%u MB), no autoconfig entry; ")
 		_T("registers %08x, framebuffer %08x, fw %x.%02x beta %u\n"),
 		Z3660_RTG_BASE, Z3660_RTG_SIZE >> 20, Z3660_RTG_BASE,
 		Z3660_RTG_BASE + Z3660_RTG_MEMORY_BASE,
 		Z3660_RTG_FW_VERSION >> 8, Z3660_RTG_FW_VERSION & 0xff, Z3660_RTG_FW_BETA);
-	write_log(_T("Z3660 RTG: monitor_switch reads %u\n"), data->z3660_monitor_switch);
+	write_log(_T("Z3660 RTG: monitor_switch reads %u, register log %s\n"),
+		data->z3660_monitor_switch, data->z3660_log_registers ? _T("on") : _T("off"));
 	return true;
 }
 
@@ -2497,7 +2948,7 @@ gfxboard_func z3660_rtg_func = {
 	z3660_rtg_init,
 	z3660_rtg_free,
 	zz9000_reset,
-	zz9000_hsync,
+	z3660_rtg_hsync,
 	zz9000_vsync,
 	zz9000_refresh,
 	zz9000_toggle,

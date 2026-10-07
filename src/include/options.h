@@ -455,6 +455,8 @@ struct rtgboardconfig
 	bool initial_active;
 	// Z3660_RTG only: what the firmware's monitor_switch register reads
 	uae_u32 z3660_monitor_switch;
+	// Z3660_RTG only: write every register write and mailbox op to the log
+	bool z3660_log;
 };
 struct boardloadfile
 {
