@@ -14,19 +14,47 @@ for how much of that has already happened.
 
 ## Branch of record
 
-**`amix-v830`.** It started as upstream `v8.3.0` (`110ab1b`, 2026-08-05) plus the
-fork's own commits, rebased onto that tag on 2026-08-13, and has been kept
-current by merging upstream in since. The latest merge is `1140aaa`
-(2026-09-14), which brought the branch up to BlitterStudio `master` `808881e` —
-v8.3.0 plus 36 commits. Only `.gitignore` conflicted textually (upstream dropped
-its block of editor/tooling ignores, and the fork's `build.log` / `testdata/`
-lines sat immediately after it); everything else auto-merged and the fork's own
-sources came through byte-identical. All fork work lands here.
+**`amix-v842`.** It is `amix-v830` with upstream tag `v8.4.2` (`46ffefa`,
+2026-10-19) merged in as `bbb676c`, the same merge-not-rebase practice as
+before. `amix-v830` started as upstream `v8.3.0` (`110ab1b`, 2026-08-05) plus
+the fork's own commits, rebased onto that tag on 2026-08-13, and took one
+upstream merge (`1140aaa`, 2026-09-14, BlitterStudio `master` `808881e` =
+v8.3.0 + 36); it stays as it was, as the previous base. All fork work lands on
+`amix-v842`.
+
+The v8.4.2 merge (169 upstream commits past `808881e`) conflicted in five files:
+
+* `src/ide.cpp` — upstream `e4c4ab0` orders the IDE thread's interrupt handoff
+  with release/acquire, the same fix the fork's ATAPI commit (`5da6def`) carried
+  as fences. Upstream's version is taken; the fork's ATAPI BSY/IREASON changes
+  stay on top of it.
+* `src/newcpu.cpp` — upstream dropped the x86/ARM split around the flag copy in
+  `m68k_run_mmu030()`; the D245 counter hooks sit above it unchanged.
+* `src/zz9000.cpp` — upstream `d14abcc` maps ZZ9000 VRAM straight into natmem,
+  so `data->memory` now points at the framebuffer (card offset `0x10000`), not
+  at the card's start. The Z3660 RTG stand-in keeps its own 128 MB window
+  allocation and its `ABFLAG_IO` bank; its `data->memory` points
+  `Z3660_RTG_MEMORY_BASE` (`0x200000`) into that window, so the shared blitter
+  and scanout code works on both boards unchanged. The board state is now
+  allocated with `new`, as upstream's is.
+* `src/include/gfxboard.h`, `src/osdep/amiberry_uaenet.cpp` — both sides kept.
+
+Two upstream changes matter to the bench:
+
+* **IPC connections persist** (upstream `2685d3e`). The socket no longer closes a
+  connection 100 ms after its last request; it closes it when the client
+  half-closes. `printf 'CMD\n' | nc -U amiberry.sock` (OpenBSD nc) now waits
+  forever for the close. Use `nc -N -U`, or a client that reads its reply and
+  closes the socket.
+* **The Z3660 RTG bank still forces `jit_n_addr_unsafe`** (its `S_N_ADDR` JIT
+  flags), as the ZZ9000 bank did before `d14abcc`. A JIT config that maps the
+  Z3660 RTG board runs the JIT's slower indirect addressing; MMU configs, which
+  run the interpreter, are not affected.
 
 `master` is a stale copy of upstream's branch and is not used; take upstream from
 `origin/master`.
 
-## What it carries over v8.3.0
+## What it carries over upstream
 
 | addition | what it is | where |
 |---|---|---|
@@ -142,3 +170,6 @@ carrying a patch:
 * **2026-09-15** — `zz_set_pan` stops reading a zero panning width as a literal
   pitch of 0, and the Z3660 RTG stand-in lands beside the ZZ9000 model
   ([`z3660-rtg.md`](z3660-rtg.md)) for the `amix-z3660rtg` driver's bench step 2.
+* **2026-10-19** — upstream `v8.4.2` is merged into the new branch `amix-v842` as
+  `bbb676c`. Five files conflicted (see *Branch of record*); the Z3660 RTG
+  stand-in is adapted to upstream's natmem VRAM model.
