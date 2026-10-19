@@ -20,7 +20,7 @@ data class EmulatorSettings(
 	// Chipset
 	val chipset: String = "ocs",  // ocs, ecs_agnus, ecs_denise, ecs, aga
 	val immediateBlits: Boolean = false,
-	val collisionLevel: String = "playfields",  // none, sprites, playfields, full
+	val collisionLevel: String = "full",  // none, sprites, playfields, full
 	val cycleExact: Boolean = false,
 	val ntsc: Boolean = false,
 
@@ -52,7 +52,8 @@ data class EmulatorSettings(
 
 	// Sound
 	val soundOutput: String = "exact",  // none, interrupts, normal, exact
-	val soundFreq: Int = 44100,
+	val soundFreq: Int = EmulatorSettingsConstraints.DEFAULT_SOUND_FREQUENCY,
+	val soundBuffer: Int = EmulatorSettingsConstraints.DEFAULT_SOUND_BUFFER,
 	val soundChannels: String = "stereo",
 
 	// Display
@@ -68,15 +69,26 @@ data class EmulatorSettings(
 	val joyport0: String = "mouse",
 	val joyport1: String = "onscreen_joy",
 	val onScreenJoystick: Boolean = true,
-	val onScreenKeyboard: Boolean = true,
+	/** KB touch button on the on-screen joystick overlay (vkbd_touch_button).
+	 * Independent of the gamepad toggle: a gamepad-only device can hide it and still type. */
+	val onScreenKeyboardButton: Boolean = true,
 	val onScreenKeyboardNumpad: Boolean = false,
 	/** SDL gamepad button name that toggles the on-screen keyboard (vkbd_toggle).
 	 * null = key absent, emulator default applies; "" = explicitly disabled; else a button name. */
 	val onScreenKeyboardToggle: String? = null,
 	val joyport0MouseMap: Boolean = false,  // left analog stick + shoulders act as the Amiga mouse
-	val joyport1MouseMap: Boolean = false
+	val joyport1MouseMap: Boolean = false,
+	/** Pointer speed when the left stick drives the mouse (input.joymouse_speed_analog). */
+	val analogMouseSpeed: Int = EmulatorSettingsConstraints.DEFAULT_ANALOG_MOUSE_SPEED
 ) {
+	/** The on-screen keyboard is reachable by touch or by a gamepad toggle (vkbd_enabled). */
+	val onScreenKeyboardAvailable: Boolean
+		get() = onScreenKeyboardAvailable(onScreenKeyboardButton, onScreenKeyboardToggle)
+
 	companion object {
+		fun onScreenKeyboardAvailable(button: Boolean, toggle: String?): Boolean =
+			button || toggle != ""
+
 		/** Create settings from an AmigaModel with sensible defaults. */
 		fun fromModel(model: AmigaModel): EmulatorSettings {
 			return when (model) {

@@ -409,6 +409,7 @@ struct gfx_filterdata
 	int gfx_filter_integerscalelimit;
 	int gfx_filter_keep_autoscale_aspect;
 	int gfx_filter_rotation;
+	int gfx_filter_blanking;
 	bool changed;
 };
 
@@ -658,6 +659,9 @@ struct uae_prefs {
 
 	bool start_debugger;
 	int debugging_features;
+#ifdef GDBSERVER
+	int gdb_port;
+#endif
 	TCHAR debugging_options[MAX_DPATH];
 	bool start_gui;
 
@@ -738,6 +742,7 @@ struct uae_prefs {
 	int gfx_monitorblankdelay;
 	int gfx_rotation;
 	bool gfx_ntscpixels;
+	bool gfx_ntscpixelspal;
 	uae_u32 gfx_bordercolor;
 
 	struct gfx_filterdata gf[3];
@@ -890,6 +895,10 @@ struct uae_prefs {
 	TCHAR prtname[MAX_DPATH];
 	TCHAR sername[MAX_DPATH];
 	TCHAR a2065name[MAX_DPATH];
+#ifdef AMIBERRY
+	TCHAR zz9000net_name[MAX_DPATH];
+	bool zz9000_int2;
+#endif
 	TCHAR ne2000pciname[MAX_DPATH];
 	TCHAR ne2000pcmcianame[MAX_DPATH];
 	TCHAR picassoivromfile[MAX_DPATH];
@@ -971,6 +980,7 @@ struct uae_prefs {
 	int uae_hide;
 	bool clipboard_sharing;
 	bool native_code;
+	bool minigl_zerocopy;
 	bool uae_hide_autoconfig;
 	int z3_mapping_mode;
 	bool autoconfig_custom_sort;
@@ -1077,6 +1087,7 @@ struct uae_prefs {
 
 	struct jport jports[MAX_JPORTS];
 	struct jport_custom jports_custom[MAX_JPORTS_CUSTOM];
+	int jports_default[MAX_JPORTS];
 	int input_selected_setting;
 	int input_joymouse_multiplier;
 	int input_joymouse_deadzone;
@@ -1108,6 +1119,7 @@ struct uae_prefs {
 
 #ifdef AMIBERRY
 	bool vkbd_enabled;
+	bool vkbd_touch_button; // KB button on the on-screen joystick overlay
 	bool vkbd_numpad;
 	bool vkbd_hires;
 	bool vkbd_exit;
@@ -1133,6 +1145,7 @@ struct uae_prefs {
 	bool use_retroarch_statebuttons;
 	bool use_retroarch_vkbd;
 
+	bool ipc_disable_logging;
 #endif
 };
 
@@ -1241,6 +1254,7 @@ extern struct uae_prefs* cfgfile_open(const TCHAR* filename, int* type);
 extern void cfgfile_close(struct uae_prefs* p);
 extern int cfgfile_load(struct uae_prefs* p, const TCHAR* filename, int* type, int ignorelink, int userconfig);
 extern int cfgfile_save(struct uae_prefs* p, const TCHAR* filename, int);
+extern int cfgfile_dump_config(struct uae_prefs* p, int type);
 extern void cfgfile_parse_line(struct uae_prefs* p, TCHAR*, int);
 extern void cfgfile_parse_lines(struct uae_prefs* p, const TCHAR*, int);
 extern int cfgfile_parse_option(struct uae_prefs* p, const TCHAR* option, TCHAR* value, int);
@@ -1269,6 +1283,7 @@ extern void cfgfile_get_shader_config(struct uae_prefs* p, int rtg);
 
 #ifdef AMIBERRY
 extern void whdload_auto_prefs(struct uae_prefs* prefs, const char* filepath, bool preserve_quickstart_hardware = false);
+extern void whdload_set_host_writes_enabled(bool enabled);
 extern void cd_auto_prefs(struct uae_prefs* prefs, char* filepath);
 extern void symlink_roms(struct uae_prefs* prefs);
 extern void drawbridge_update_profiles(struct uae_prefs* prefs);
@@ -1416,7 +1431,6 @@ struct amiberry_options
 	bool default_vertical_centering = false;
 	int default_scaling_method = -1;
 	int default_gfx_autoresolution = 0;
-	bool default_frameskip = false;
 	bool perf_log = false;
 	bool slow_host_warning = true;
 	bool use_adpf = true;
@@ -1428,8 +1442,15 @@ struct amiberry_options
 	int default_height = 568;
 	int default_fullscreen_mode = 0;
 	int default_stereo_separation = 7;
+#ifdef __ANDROID__
+	// Android mixes at 48 kHz (44.1 kHz loses AAudio's low-latency path to
+	// resampling) and needs more queued audio to ride out scheduling stalls.
+	int default_sound_buffer = 8192;
+	int default_sound_frequency = 48000;
+#else
 	int default_sound_buffer = 3072;
 	int default_sound_frequency = 44100;
+#endif
 	int default_joystick_deadzone = 33;
 	bool default_retroarch_quit = true;
 	bool default_retroarch_menu = true;
@@ -1459,10 +1480,10 @@ struct amiberry_options
 #endif
 char default_vkbd_language[128] = "US";
 int default_vkbd_transparency;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LIBRETRO)
 // Guide is intercepted as the menu trigger on Android (see
-// handle_controller_button_event), so the on-screen keyboard toggle
-// needs a different default button there.
+// handle_controller_button_event), and the libretro joypad action space
+// has no guide button at all, so both frontends need a different default.
 char default_vkbd_toggle[128] = "leftstick";
 #else
 char default_vkbd_toggle[128] = "guide";

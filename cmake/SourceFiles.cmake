@@ -58,9 +58,18 @@ set(SOURCE_FILES
         src/softfloat/softfloat_fpsp.cpp
         src/framebufferboards.cpp
         src/zz9000.cpp
+        src/zz9000_sdk.cpp
+        src/zz9000_sdk_audio_codec.cpp
+        src/zz9000_sdk_webp.cpp
+        src/zz9000_sdk_media_av.cpp
+        src/zz9000_sdk_console.cpp
         src/fsdb.cpp
         src/fsusage.cpp
         src/gayle.cpp
+        src/gdb_monitor.cpp
+        src/gdb_protocol.cpp
+        src/gdb_server.cpp
+        src/gdb_target.cpp
         src/gfxboard.cpp
         src/gfxlib.cpp
         src/gfxutil.cpp
@@ -226,6 +235,9 @@ set(SOURCE_FILES
         src/osdep/perf_monitor.cpp
         src/osdep/amiberry_adpf.cpp
         src/osdep/mhi_host.cpp
+        src/osdep/service_transport.cpp
+        src/osdep/minigl_display.cpp
+        src/osdep/dmabuf_surface.cpp
         src/osdep/mp3decoder.cpp
         src/osdep/picasso96.cpp
         src/osdep/writelog.cpp
@@ -251,11 +263,14 @@ set(SOURCE_FILES
         src/osdep/external_shader.cpp
         src/osdep/shader_preset.cpp
         src/osdep/gl_capability_classify.cpp
+        src/osdep/gl_context_ladder.cpp
         src/osdep/crt_gpu_allowlist.cpp
         src/osdep/amiberry_gui.cpp
         src/osdep/amiberry_mem.cpp
         src/osdep/amiberry_serial.cpp
         src/osdep/amiberry_update.cpp
+        src/osdep/amiberry_curl.cpp
+        src/osdep/amiberry_update_asset_policy.cpp
         src/osdep/amiberry_uaenet.cpp
         src/osdep/amiberry_whdbooter.cpp
         src/osdep/amiberry_rp9.cpp
@@ -267,8 +282,6 @@ set(SOURCE_FILES
         src/osdep/registry.cpp
         src/osdep/retroarch.cpp
         src/osdep/vpar.cpp
-        src/ppc/ppc.cpp
-        src/ppc/ppcd.cpp
         src/qemuvga/cirrus_vga.cpp
         src/qemuvga/es1370.cpp
         src/qemuvga/esp.cpp
@@ -344,6 +357,17 @@ endif()
  
 list(APPEND SOURCE_FILES ${SLIRP_SOURCES})
 
+if(USE_VIDEOGRAB)
+	list(APPEND SOURCE_FILES src/osdep/videograb.cpp)
+endif()
+
+if(USE_PPC)
+	list(APPEND SOURCE_FILES
+		src/ppc/ppc.cpp
+		src/ppc/ppcd.cpp
+	)
+endif()
+
 set(IMGUI_GUI_FILES
 		src/osdep/imgui/about.cpp
 		src/osdep/imgui/chipset.cpp
@@ -363,6 +387,7 @@ set(IMGUI_GUI_FILES
 		src/osdep/imgui/input.cpp
 		src/osdep/imgui/io.cpp
 		src/osdep/imgui/misc.cpp
+		src/osdep/imgui/onscreen.cpp
 		src/osdep/imgui/paths.cpp
 		src/osdep/imgui/play.cpp
 		src/osdep/imgui/play_content_detection.cpp
@@ -376,7 +401,6 @@ set(IMGUI_GUI_FILES
 		src/osdep/imgui/shader_catalog.cpp
 		src/osdep/imgui/sound.cpp
 		src/osdep/imgui/themes.cpp
-		src/osdep/imgui/virtualkeyboard.cpp
 		src/osdep/imgui/whdload.cpp
 )
 
@@ -591,6 +615,21 @@ elseif(NOT IOS)
     )
 endif()
 
+foreach(AMIBERRY_INSTALL_DIR IN ITEMS BINDIR DATADIR LIBDIR)
+    set(AMIBERRY_INSTALL_${AMIBERRY_INSTALL_DIR}_RELATIVE "${CMAKE_INSTALL_${AMIBERRY_INSTALL_DIR}}")
+    if(IS_ABSOLUTE "${AMIBERRY_INSTALL_${AMIBERRY_INSTALL_DIR}_RELATIVE}")
+        file(RELATIVE_PATH AMIBERRY_INSTALL_${AMIBERRY_INSTALL_DIR}_RELATIVE
+                "${CMAKE_INSTALL_PREFIX}"
+                "${AMIBERRY_INSTALL_${AMIBERRY_INSTALL_DIR}_RELATIVE}")
+    endif()
+    file(TO_CMAKE_PATH "${AMIBERRY_INSTALL_${AMIBERRY_INSTALL_DIR}_RELATIVE}"
+            AMIBERRY_INSTALL_${AMIBERRY_INSTALL_DIR}_RELATIVE)
+    if(AMIBERRY_INSTALL_${AMIBERRY_INSTALL_DIR}_RELATIVE MATCHES "(^|/)\\.\\.(/|$)")
+        message(FATAL_ERROR
+                "CMAKE_INSTALL_${AMIBERRY_INSTALL_DIR} must stay inside CMAKE_INSTALL_PREFIX")
+    endif()
+endforeach()
+
 target_compile_definitions(${PROJECT_NAME} PRIVATE
         _FILE_OFFSET_BITS=64
         AMIBERRY_VERSION="${AMIBERRY_PRODUCT_VERSION}"
@@ -605,6 +644,9 @@ target_compile_definitions(${PROJECT_NAME} PRIVATE
         AMIBERRY_BUILD_DATE="${AMIBERRY_BUILD_YEAR}-${AMIBERRY_BUILD_MONTH}-${AMIBERRY_BUILD_DAY}"
         AMIBERRY_DATADIR="${CMAKE_INSTALL_FULL_DATADIR}/${PROJECT_NAME}"
         AMIBERRY_LIBDIR="${CMAKE_INSTALL_FULL_LIBDIR}/${PROJECT_NAME}"
+        AMIBERRY_INSTALL_BINDIR="${AMIBERRY_INSTALL_BINDIR_RELATIVE}"
+        AMIBERRY_INSTALL_DATADIR="${AMIBERRY_INSTALL_DATADIR_RELATIVE}"
+        AMIBERRY_INSTALL_LIBDIR="${AMIBERRY_INSTALL_LIBDIR_RELATIVE}"
         OSDEP_GFX_PLATFORM_HEADER="gfx_platform_internal_host.h"
         OSDEP_AMIBERRY_PLATFORM_HEADER="amiberry_platform_internal_host.h"
         OSDEP_INPUT_PLATFORM_HEADER="input_platform_internal_host.h"
@@ -659,7 +701,18 @@ if(NOT ANDROID AND NOT WIN32
     # Linux/macOS x86-64 use RIP-relative + anchor-based allocation,
     # which is PIE-compatible.
     target_compile_options(${PROJECT_NAME} PRIVATE -fno-pie)
-    target_link_options(${PROJECT_NAME} PRIVATE -no-pie)
+    # Only toolchains that link PIE by default use -no-pie; clang before 24
+    # doesn't on FreeBSD and warns that it is unused. Checked on every
+    # configure, as CMake doesn't notice a compiler upgraded in place.
+    include(CheckCXXSourceCompiles)
+    unset(LINKER_USES_NO_PIE CACHE)
+    set(CMAKE_REQUIRED_LINK_OPTIONS -no-pie)
+    check_cxx_source_compiles("int main() { return 0; }" LINKER_USES_NO_PIE
+        FAIL_REGEX "unused.*-no-pie")
+    unset(CMAKE_REQUIRED_LINK_OPTIONS)
+    if(LINKER_USES_NO_PIE)
+        target_link_options(${PROJECT_NAME} PRIVATE -no-pie)
+    endif()
 elseif(NOT IOS
         AND CMAKE_SYSTEM_NAME STREQUAL "Darwin"
         AND USE_JIT

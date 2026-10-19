@@ -34,6 +34,7 @@
 #include "autoconf.h"
 #include "traps.h"
 #include "debug.h"
+#include "gdb_server.h"
 #include "debugmem.h"
 #include "gui.h"
 #include "savestate.h"
@@ -84,6 +85,11 @@ static uaecptr last_fault_for_exception_3;
 static bool last_writeaccess_for_exception_3;
 /* size */
 static bool last_size_for_exception_3;
+#if defined(DEBUGGER) && defined(GDBSERVER)
+// Keep the original frame-building size flag unchanged.
+static int debug_fault_size = -1;
+static int debug_fault_fc = -1;
+#endif
 /* FC */
 static int last_fc_for_exception_3;
 /* Data (1) or instruction fetch (0) */
@@ -112,6 +118,12 @@ static bool need_opcode_swap;
 static volatile uae_atomic uae_interrupt;
 static volatile uae_atomic uae_interrupts2[IRQ_SOURCE_MAX];
 static volatile uae_atomic uae_interrupts6[IRQ_SOURCE_MAX];
+
+#ifdef WITH_THREADED_CPU
+// Keyboard reset left for the CPU thread: bit 0 = pending, bit 1 = hard reset.
+static volatile uae_atomic cpu_thread_kbreset;
+static bool is_cpu_thread();
+#endif
 
 static int cacheisets04060, cacheisets04060mask, cacheitag04060mask;
 static int cachedsets04060, cachedsets04060mask, cachedtag04060mask;
@@ -2070,7 +2082,7 @@ static void build_cpufunctbl ()
 		currprefs.cpu_model,
 		currprefs.fpu_model, currprefs.fpu_model ? (currprefs.fpu_mode > 0 ? _T(" (softfloat)") : (currprefs.fpu_mode < 0 ? _T(" (host 80b)") : _T(" (host 64b)"))) : _T(""),
 		currprefs.mmu_model,
-		currprefs.cachesize ? (currprefs.compfpu ? _T("=CPU/FPU") : _T("=CPU")) : _T(""),
+		currprefs.cachesize ? (currprefs.compfpu && currprefs.fpu_model ? _T("=CPU/FPU") : _T("=CPU")) : _T(""),
 		currprefs.cachesize);
 
 	regs.address_space_mask = 0xffffffff;
@@ -3026,6 +3038,11 @@ static void Exception_mmu030 (int nr, uaecptr oldpc)
 		regs.intmask = nr - 24;
 	m68k_setpci (newpc);
 	fill_prefetch ();
+	// The exception has moved the PC and fill_prefetch() has reloaded the pipe
+	// for it. A stage B opcode captured before the exception belongs to the old
+	// instruction stream, but insretry prefers mmu030_opcode_stageb over
+	// regs.irc, so it would be dispatched at the vector's PC. Drop it.
+	mmu030_opcode_stageb = -1;
 	exception_check_trace (nr);
 }
 
@@ -3642,7 +3659,21 @@ static void m68k_reset2(bool hardreset)
 
 	cpu_halt_clear();
 
+#ifdef WITH_THREADED_CPU
+	if (is_cpu_thread()) {
+		// RESET instruction on a board that forces a hard reset (cpureset()). A
+		// keyboard reset the CPU thread has not taken yet must still hold the CPU.
+		// Clear first: the main thread sets cpu_thread_kbreset before the flag.
+		atomic_set(&regs.spcflags, 0);
+		if (atomic_read(&cpu_thread_kbreset))
+			set_special(SPCFLAG_CPUINRESET);
+	} else {
+		regs.spcflags = 0;
+		atomic_set(&cpu_thread_kbreset, 0);
+	}
+#else
 	regs.spcflags = 0;
+#endif
 	m68k_reset_delay = false;
 	regs.ipl[0] = regs.ipl[1] = regs.ipl_pin = 0;
 	for (int i = 0; i < IRQ_SOURCE_MAX; i++) {
@@ -4332,7 +4363,8 @@ static void check_uae_int_request(void)
 {
 	bool irq2 = false;
 	bool irq6 = false;
-	if (atomic_and(&uae_interrupt, 0)) {
+	// Idle polls must not take exclusive ownership of the shared interrupt flag.
+	if (atomic_read(&uae_interrupt) && atomic_and(&uae_interrupt, 0)) {
 		for (int i = 0; i < IRQ_SOURCE_MAX; i++) {
 			if (!irq2 && uae_interrupts2[i]) {
 				uae_atomic v = atomic_and(&uae_interrupts2[i], 0);
@@ -4692,6 +4724,11 @@ static void doint_delayed(uae_u32 v)
 	update_ipl(v);
 }
 
+#ifdef WITH_THREADED_CPU
+// Main-thread-published interrupt level consumed by the threaded CPU.
+static volatile uae_atomic cpu_thread_ilvl;
+#endif
+
 void doint()
 {
 #ifdef WITH_PPC
@@ -4701,6 +4738,12 @@ void doint()
 	}
 #endif
 	int ipl = intlev();
+#ifdef WITH_THREADED_CPU
+	// Publish chipset changes before raising flags, not at the next CCK poll.
+	// CPU-side calls may hold a stale sample and must not overwrite this latch.
+	if (currprefs.cpu_thread && is_mainthread())
+		atomic_set(&cpu_thread_ilvl, ipl);
+#endif
 
 	if (regs.ipl_pin != ipl) {
 
@@ -4734,10 +4777,17 @@ void doint()
 	}
 }
 
+// Clear flags and report whether any of them was set. With the threaded CPU the
+// main and CPU threads both poll SPCFLAG_BRK, and only one of them may act on it.
+static bool take_special(uae_u32 x)
+{
+	return (__atomic_fetch_and(&regs.spcflags, ~x, __ATOMIC_SEQ_CST) & x) != 0;
+}
+
 static void check_debugger()
 {
-	if (regs.spcflags & SPCFLAG_BRK) {
-		unset_special(SPCFLAG_BRK);
+	// Plain load first: this runs on every JIT dispatch of the CPU thread.
+	if ((regs.spcflags & SPCFLAG_BRK) && take_special(SPCFLAG_BRK)) {
 #ifdef DEBUGGER
 		if (debugging) {
 			debug();
@@ -4754,6 +4804,49 @@ static void debug_cpu_stop()
 		record_dma_event(DMA_EVENT_CPUSTOPIPL);
 	}
 #endif
+}
+
+static int do_specialties_check()
+{
+	// Clear before reading the state it reports: with the threaded CPU, cpu_halt()
+	// can run on the main thread, and its request must not be cleared unseen.
+	unset_special(SPCFLAG_CHECK);
+	if (regs.halted) {
+		if (regs.halted == CPU_HALT_ACCELERATOR_CPU_FALLBACK) {
+			if (currprefs.cpu_thread)
+				set_special(SPCFLAG_MODE_CHANGE);
+			return 1;
+		}
+		if (currprefs.cpu_thread) {
+			while (regs.halted) {
+				check_debugger();
+				if (regs.spcflags & SPCFLAG_MODE_CHANGE)
+					return 1;
+				sleep_millis(1);
+			}
+		} else if (haltloop()) {
+			return 1;
+		}
+	}
+	if (m68k_reset_delay) {
+		int vsynccnt = 60;
+		int vsyncstate = -1;
+		while (vsynccnt > 0 && !quit_program) {
+			if (currprefs.cpu_thread) {
+				if (regs.spcflags & SPCFLAG_MODE_CHANGE)
+					return 1;
+				sleep_millis(1);
+			} else {
+				x_do_cycles(8 * CYCLE_UNIT);
+			}
+			if (vsync_counter != vsyncstate) {
+				vsyncstate = vsync_counter;
+				vsynccnt--;
+			}
+		}
+	}
+	m68k_reset_delay = false;
+	return 0;
 }
 
 static int do_specialties (int cycles)
@@ -4779,28 +4872,9 @@ static int do_specialties (int cycles)
 	}
 
 	if (spcflags & SPCFLAG_CHECK) {
-		if (regs.halted) {
-			if (regs.halted == CPU_HALT_ACCELERATOR_CPU_FALLBACK) {
-				return 1;
-			}
-			unset_special(SPCFLAG_CHECK);
-			if (haltloop())
-				return 1;
-		}
-		if (m68k_reset_delay) {
-			int vsynccnt = 60;
-			int vsyncstate = -1;
-			while (vsynccnt > 0 && !quit_program) {
-				x_do_cycles(8 * CYCLE_UNIT);
-				spcflags = regs.spcflags;
-				if (vsync_counter != vsyncstate) {
-					vsyncstate = vsync_counter;
-					vsynccnt--;
-				}
-			}
-		}
-		m68k_reset_delay = false;
-		unset_special(SPCFLAG_CHECK);
+		if (do_specialties_check())
+			return 1;
+		spcflags = regs.spcflags;
 	}
 
 #ifdef ACTION_REPLAY
@@ -5266,9 +5340,8 @@ static uae_u16 get_word_020_prefetchf (uae_u32 pc)
 
 #ifdef WITH_THREADED_CPU
 static volatile int cpu_thread_active;
-uae_sem_t cpu_in_sema, cpu_out_sema, cpu_wakeup_sema;
+static uae_sem_t cpu_in_sema, cpu_wakeup_sema;
 
-static volatile int cpu_thread_ilvl;
 static volatile uae_atomic cpu_thread_indirect_mode;
 static volatile uae_u32 cpu_thread_indirect_addr;
 static volatile uae_u32 cpu_thread_indirect_val;
@@ -5277,7 +5350,7 @@ static volatile uae_atomic cpu_thread_reset;
 static SDL_Thread* cpu_thread;
 static SDL_ThreadID cpu_thread_tid;
 
-static bool m68k_cs_initialized;
+static void custom_reset_cpu(bool hardreset, bool keyboardreset);
 
 static int do_specialties_thread()
 {
@@ -5286,13 +5359,39 @@ static int do_specialties_thread()
 	if (spcflags & SPCFLAG_MODE_CHANGE)
 		return 1;
 
+	// Held in reset by the keyboard. The main thread ends the hold with a mode change.
+	if (spcflags & SPCFLAG_CPUINRESET) {
+		while (regs.spcflags & SPCFLAG_CPUINRESET) {
+			check_debugger();
+			if (regs.spcflags & SPCFLAG_MODE_CHANGE)
+				return 1;
+			// The chipset reset of a keyboard reset runs on the main thread while this
+			// thread waits. custom_reset() clears SPCFLAG_CPUINRESET, so set it again.
+			uae_u32 kbreset = __atomic_exchange_n(&cpu_thread_kbreset, 0, __ATOMIC_ACQ_REL);
+			if (kbreset) {
+				custom_reset_cpu((kbreset & 2) != 0, true);
+				cpu_inreset();
+				continue;
+			}
+			sleep_millis(1);
+		}
+		spcflags = regs.spcflags;
+	}
+
+	if (spcflags & SPCFLAG_CHECK) {
+		if (do_specialties_check())
+			return 1;
+		spcflags = regs.spcflags;
+	}
+
+	// run_cpu_thread() polls uae_interrupt and raises INTREQ itself; this thread
+	// must not write chipset state.
 	if (spcflags & SPCFLAG_UAEINT) {
-		check_uae_int_request();
 		unset_special(SPCFLAG_UAEINT);
 	}
 
 #ifdef JIT
-	if (currprefs.cachesize) {
+	if (currprefs.cachesize && (spcflags & SPCFLAG_END_COMPILE)) {
 		unset_special(SPCFLAG_END_COMPILE);
 	}
 #endif
@@ -5315,46 +5414,28 @@ static int do_specialties_thread()
 			do_trace();
 
 		if (spcflags & (SPCFLAG_INT | SPCFLAG_DOINT)) {
-			int intr = cpu_thread_ilvl;
+			// Clear before reading the level. The main thread stores a new level
+			// before raising a flag, so a level not visible yet leaves it set.
+			unset_special(SPCFLAG_INT | SPCFLAG_DOINT);
+			int intr = atomic_read(&cpu_thread_ilvl);
 			if (intr > regs.intmask || (intr == 7 && intr > regs.lastipl)) {
 				do_interrupt(intr);
 			}
 			regs.lastipl = intr;
-			unset_special(SPCFLAG_INT | SPCFLAG_DOINT);
 		}
 	}
-	if (spcflags & SPCFLAG_BRK) {
-		unset_special(SPCFLAG_BRK);
-#ifdef DEBUGGER
-		if (debugging) {
-			debug();
-		}
-#endif
-	}
-	if (spcflags & (SPCFLAG_BRK | SPCFLAG_MODE_CHANGE)) {
-		return 1;
-	}
-
-	return 0;
-}
-
-static void init_cpu_thread()
-{
-	if (!currprefs.cpu_thread)
-		return;
-	if (m68k_cs_initialized)
-		return;
-	uae_sem_init(&cpu_in_sema, 0, 0);
-	uae_sem_init(&cpu_out_sema, 0, 0);
-	uae_sem_init(&cpu_wakeup_sema, 0, 0);
-	m68k_cs_initialized = true;
+	check_debugger();
+	// SPCFLAG_BRK alone must not end this thread: run_cpu_thread() keeps running
+	// until SPCFLAG_MODE_CHANGE, so the emulation would stop with no CPU.
+	return (regs.spcflags & SPCFLAG_MODE_CHANGE) ? 1 : 0;
 }
 
 extern addrbank *thread_mem_banks[MEMORY_BANKS];
 
 static bool is_cpu_thread()
 {
-	return cpu_thread_tid == uae_thread_get_id(nullptr);
+	static thread_local const SDL_ThreadID tid = uae_thread_get_id(nullptr);
+	return cpu_thread_tid == tid;
 }
 
 uae_u32 process_cpu_indirect_memory_read(uae_u32 addr, int size)
@@ -5497,12 +5578,19 @@ static void run_cpu_thread(int (*f)(void *))
 	cpu_thread_indirect_mode = 0xff;
 	atomic_set(&cpu_thread_reset, 0);
 
+	// uae_sem_init() only signals an existing semaphore. Counts left by the previous
+	// run would let custom_reset_cpu() return before custom_reset() has run.
+	uae_sem_destroy(&cpu_in_sema);
+	uae_sem_destroy(&cpu_wakeup_sema);
 	uae_sem_init(&cpu_in_sema, 0, 0);
-	uae_sem_init(&cpu_out_sema, 0, 0);
 	uae_sem_init(&cpu_wakeup_sema, 0, 0);
 
-	if (!uae_start_thread(_T("cpu"), f, nullptr, &cpu_thread))
+	if (!uae_start_thread(_T("cpu"), f, nullptr, &cpu_thread)) {
+		// m68k_go() would retry forever; run on this thread instead.
+		write_log(_T("Could not start the CPU thread, running the CPU on the main thread.\n"));
+		currprefs.cpu_thread = false;
 		return;
+	}
 	cpu_thread_tid = uae_thread_get_id(cpu_thread);
 	while (!cpu_thread_active) {
 		sleep_millis(1);
@@ -5517,15 +5605,22 @@ static void run_cpu_thread(int (*f)(void *))
 		// Service any pending indirect memory request (lockless fast path)
 		service_cpu_indirect_request();
 
-		// Flush any batched register operations from the CPU thread
-		cpu_thread_flush_register_batch();
-
 		// Check for CPU reset request
 		uae_u32 reset_val = __atomic_load_n(&cpu_thread_reset, __ATOMIC_ACQUIRE);
 		if (reset_val & 1) {
 			bool hardreset = reset_val & 2;
 			bool keyboardreset = reset_val & 4;
-			custom_reset(hardreset, keyboardreset);
+			if (keyboardreset) {
+				inputdevice_kb_custom_reset(hardreset, true);
+			} else if (atomic_read(&cpu_thread_kbreset)) {
+				// The reset keys were pressed while the CPU thread waited here (RESET
+				// instruction). custom_reset() would end that hold: it clears
+				// SPCFLAG_CPUINRESET and the keyboard reset sequence.
+				inputdevice_kb_custom_reset(hardreset, false);
+				set_special(SPCFLAG_CPUINRESET);
+			} else {
+				custom_reset(hardreset, false);
+			}
 			__atomic_store_n(&cpu_thread_reset, 0, __ATOMIC_RELEASE);
 			uae_sem_post(&cpu_in_sema);
 		}
@@ -5542,9 +5637,8 @@ static void run_cpu_thread(int (*f)(void *))
 
 		for (int i = 0; i < cycles_to_do; i++) {
 			// Check for incoming IO request EVERY cycle for minimal latency
-			if (i > 0 && service_cpu_indirect_request()) {
-				// Serviced a request - flush register batch too while we're at it
-				cpu_thread_flush_register_batch();
+			if (i > 0) {
+				service_cpu_indirect_request();
 			}
 
 			do_cycles(CYCLE_UNIT);
@@ -5557,9 +5651,11 @@ static void run_cpu_thread(int (*f)(void *))
 				check_uae_int_request();
 				int intr = intlev();
 				if (intr != intlev_prev) {
-					cpu_thread_ilvl = intr;
+					atomic_set(&cpu_thread_ilvl, intr);
 					if (intr > 0) {
-						cycles_do_special();
+						// Level changes made without doint() (forced or delayed IRQs)
+						// are only noticed here; raise the flag after storing the level.
+						set_special(SPCFLAG_INT);
 						uae_sem_post(&cpu_wakeup_sema);
 					}
 					intlev_prev = intr;
@@ -5567,14 +5663,7 @@ static void run_cpu_thread(int (*f)(void *))
 			}
 		}
 
-		if (regs.spcflags & SPCFLAG_BRK) {
-			unset_special(SPCFLAG_BRK);
-#ifdef DEBUGGER
-			if (debugging) {
-				debug();
-			}
-#endif
-		}
+		check_debugger();
 
 		if (regs.spcflags & SPCFLAG_UAEINT) {
 			check_uae_int_request();
@@ -5589,9 +5678,7 @@ static void run_cpu_thread(int (*f)(void *))
 				frame_time_t c = read_processor_time();
 				while (next > c && next - c < vsyncmaxtime * 2) {
 					// Even during frame limiter sleep, service IO requests
-					if (service_cpu_indirect_request()) {
-						cpu_thread_flush_register_batch();
-					}
+					service_cpu_indirect_request();
 					if (regs.spcflags & SPCFLAG_CALLBACK) {
 						unset_special(SPCFLAG_CALLBACK);
 						device_call_main_thread_callbacks();
@@ -5628,6 +5715,28 @@ static void custom_reset_cpu(bool hardreset, bool keyboardreset)
 #endif
 }
 
+// Chipset reset for a keyboard reset. hold keeps the CPU in reset afterwards;
+// without hold a uae_reset() follows.
+void cpu_keyboard_reset(bool hardreset, bool hold)
+{
+#ifdef WITH_THREADED_CPU
+	// The CPU thread may be running, so it does the reset itself from the hold in
+	// do_specialties_thread(). Without hold, m68k_go() resets everything after the
+	// CPU thread has stopped.
+	if (cpu_thread_active && !is_cpu_thread()) {
+		if (hold) {
+			atomic_set(&cpu_thread_kbreset, 1 | (hardreset ? 2 : 0));
+			set_special(SPCFLAG_CPUINRESET);
+			uae_sem_post(&cpu_wakeup_sema);
+		}
+		return;
+	}
+#endif
+	custom_reset_cpu(hardreset, true);
+	if (hold)
+		cpu_inreset();
+}
+
 #ifdef JIT  /* Completely different run_2 replacement */
 
 #ifdef CPU_AARCH64 // Used by the AARCH64 JIT implementation
@@ -5660,6 +5769,9 @@ void do_nothing (void)
 		/* What did you expect this to do? */
 		do_cycles (0);
 		/* I bet you didn't expect *that* ;-) */
+	} else {
+		// The chipset thread cannot replenish the CPU's JIT dispatch budget.
+		countdown = pissoff_value;
 	}
 }
 
@@ -5806,6 +5918,7 @@ static int cpu_thread_run_jit(void *v)
 #endif
 	__atomic_store_n(&cpu_thread_indirect_mode, 0xff, __ATOMIC_RELEASE);
 	__atomic_store_n(&cpu_thread_reset, 0, __ATOMIC_RELEASE);
+	countdown = pissoff_value;
 	cpu_thread_active = 1;
 #ifdef USE_STRUCTURED_EXCEPTION_HANDLING
 	__try
@@ -5841,8 +5954,8 @@ static int cpu_thread_run_jit(void *v)
 #endif
 			}
 #endif
-			/* Whenever we return from that, we should check spcflags */
-			if (regs.spcflags || cpu_thread_ilvl > 0) {
+			/* A nonzero IPL alone needs no work: interrupt handling is flag-driven. */
+			if (regs.spcflags) {
 #if defined(JIT_HAS_BUS_ERROR_RECOVERY)
 				jit_in_compiled_code = false;
 #endif
@@ -6117,11 +6230,7 @@ static void m68k_run_mmu060 ()
 		check_debugger();
 		TRY (prb) {
 			for (;;) {
-#if defined(CPU_i386) || defined(CPU_x86_64)
 				f.cznv = regflags.cznv;
-#else // we assume CPU_arm or CPU_AARCH64 here
-				f.nzcv = regflags.nzcv;
-#endif
 				f.x = regflags.x;
 				regs.instruction_pc = m68k_getpc ();
 
@@ -6147,11 +6256,7 @@ static void m68k_run_mmu060 ()
 			}
 		} CATCH (prb) {
 			m68k_setpci (regs.instruction_pc);
-#if defined(CPU_i386) || defined(CPU_x86_64)
-				regflags.cznv = f.cznv;
-#else // we assume CPU_arm or CPU_AARCH64 here
-				regflags.nzcv = f.nzcv;
-#endif
+			regflags.cznv = f.cznv;
 			regflags.x = f.x;
 			cpu_restore_fixup();
 			TRY (prb2) {
@@ -6179,11 +6284,7 @@ static void m68k_run_mmu040 ()
 		check_debugger();
 		TRY (prb) {
 			for (;;) {
-#if defined(CPU_i386) || defined(CPU_x86_64)
 				f.cznv = regflags.cznv;
-#else // we assume CPU_arm or CPU_AARCH64 here
-				f.nzcv = regflags.nzcv;
-#endif
 				f.x = regflags.x;
 				mmu_restart = true;
 				regs.instruction_pc = m68k_getpc ();
@@ -6208,11 +6309,7 @@ static void m68k_run_mmu040 ()
 
 			if (mmu_restart) {
 				/* restore state if instruction restart */
-#if defined(CPU_i386) || defined(CPU_x86_64)
 				regflags.cznv = f.cznv;
-#else // we assume CPU_arm or CPU_AARCH64 here
-				regflags.nzcv = f.nzcv;
-#endif
 				regflags.x = f.x;
 				m68k_setpci (regs.instruction_pc);
 			}
@@ -6255,11 +6352,7 @@ insretry:
 				 * its value into an address register the entry no longer
 				 * describes. */
 				D245_MMU_ENTRY_CHECK(0);
-#if defined(CPU_i386) || defined(CPU_x86_64)
 				f.cznv = regflags.cznv;
-#else // we assume CPU_arm or CPU_AARCH64 here
-				f.nzcv = regflags.nzcv;
-#endif
 				f.x = regflags.x;
 
 				mmu030_state[0] = mmu030_state[1] = mmu030_state[2] = 0;
@@ -6366,18 +6459,23 @@ insretry:
 			d245_mmu_note_catch();
 
 			if (mmu030_opcode == -1) {
-				// full prefetch fill access fault
-				mmufixup[0].reg = -1;
-				mmufixup[1].reg = -1;
+				// Prefetch access fault. Usually raised while filling
+				// the pipe before the instruction starts, but also from
+				// inside an instruction (do_access_or_bus_error() when
+				// the next opcode's fetch lands in an unmapped page) after
+				// it has already adjusted an address register - the
+				// -(sp) of a MOVE that prefetches before its write. The
+				// instruction is restarted from scratch after the RTE,
+				// so undo those adjustments; a completed instruction has
+				// cleared its fixups and this is a no-op for it. The
+				// flags are left alone: a completed RTE/RTR whose target
+				// prefetch faults must keep the CCR it just loaded.
+				cpu_restore_fixup();
 			} else if (mmu030_state[1] & MMU030_STATEFLAG1_LASTWRITE) {
 				mmufixup[0].reg = -1;
 				mmufixup[1].reg = -1;
 			} else {
-#if defined(CPU_i386) || defined(CPU_x86_64)
 				regflags.cznv = f.cznv;
-#else // we assume CPU_arm or CPU_AARCH64 here
-				regflags.nzcv = f.nzcv;
-#endif
 				regflags.x = f.x;
 				cpu_restore_fixup();
 			}
@@ -6813,7 +6911,7 @@ static int cpu_thread_run_2(void *v)
 #endif
 				(*cpufunctbl[r->opcode])(r->opcode);
 
-				if (regs.spcflags || cpu_thread_ilvl > 0) {
+				if (regs.spcflags) {
 					if (do_specialties_thread())
 						exit = true;
 				}
@@ -6980,6 +7078,15 @@ void m68k_run(void)
 {
 	void (*run_func)(void);
 
+#if defined(WITH_THREADED_CPU) && defined(ACTION_REPLAY)
+	// Freezer cartridges are entered and left in do_specialties(), which only the
+	// CPU loops on the main thread run.
+	if (currprefs.cpu_thread && action_replay_freezer_active()) {
+		write_log(_T("Freezer cartridge active, running the CPU on the main thread.\n"));
+		currprefs.cpu_thread = false;
+	}
+#endif
+
 	run_func = currprefs.cpu_cycle_exact && currprefs.cpu_model <= 68010 ? m68k_run_1_ce :
 		currprefs.cpu_compatible && currprefs.cpu_model <= 68010 ? m68k_run_1 :
 #ifdef JIT
@@ -6998,6 +7105,20 @@ void m68k_run(void)
 
 		currprefs.cpu_model < 68020 ? m68k_run_2_000 : m68k_run_2_020;
 
+#ifdef WITH_THREADED_CPU
+	// Only these two loops start a CPU thread. Code that tests cpu_thread, such as
+	// the waits in do_specialties_check(), assumes another thread runs the chipset;
+	// a CPU fallback can switch to a loop without one.
+	if (currprefs.cpu_thread && run_func != m68k_run_2_020
+#ifdef JIT
+		&& run_func != m68k_run_jit
+#endif
+		) {
+		write_log(_T("Selected CPU emulation has no CPU thread, running the CPU on the main thread.\n"));
+		currprefs.cpu_thread = false;
+	}
+#endif
+
 	run_func();
 
 #ifdef WITH_THREADED_CPU
@@ -7005,13 +7126,14 @@ void m68k_run(void)
 #endif
 }
 
+#ifdef LIBRETRO
+bool m68k_cpu_loop_active;
+#endif
+
 void m68k_go (int may_quit)
 {
 	int hardboot = 1;
 
-#ifdef WITH_THREADED_CPU
-	init_cpu_thread();
-#endif
 	if (in_m68k_go || !may_quit) {
 		write_log (_T("Bug! m68k_go is not reentrant.\n"));
 		abort ();
@@ -7108,6 +7230,7 @@ void m68k_go (int may_quit)
 				eventtab[ev_audio].active = false;
 			m68k_setpc_normal (regs.pc);
 			check_prefs_changed_audio ();
+			gdb_server_restore_complete(restored != 0);
 
 			if (!restored || hsync_counter == 0)
 				savestate_check ();
@@ -7170,7 +7293,11 @@ void m68k_go (int may_quit)
 		cpu_hardreset = false;
 		cpu_keyboardreset = false;
 		event_wait = true;
-		unset_special(SPCFLAG_MODE_CHANGE);
+		// A reset requested from the debugger stop above can already have
+		// raised MODE_CHANGE; keep it so that m68k_run() returns for it.
+		if (quit_program <= 0) {
+			unset_special(SPCFLAG_MODE_CHANGE);
+		}
 
 		if (!restored && hardboot) {
 			uaerandomizeseed();
@@ -7206,12 +7333,24 @@ void m68k_go (int may_quit)
 		if (regs.halted) {
 			cpu_halt (regs.halted);
 			if (regs.halted < 0) {
+#ifdef LIBRETRO
+				m68k_cpu_loop_active = true;
+#endif
 				haltloop();
+#ifdef LIBRETRO
+				m68k_cpu_loop_active = false;
+#endif
 				continue;
 			}
 		}
 
+#ifdef LIBRETRO
+		m68k_cpu_loop_active = true;
+#endif
 		m68k_run();
+#ifdef LIBRETRO
+		m68k_cpu_loop_active = false;
+#endif
 
 		custom_end_drawing();
 
@@ -8114,6 +8253,44 @@ uae_u8 *restore_mmu(uae_u8 *src)
 
 #endif /* SAVESTATE */
 
+#if defined(DEBUGGER) && defined(GDBSERVER)
+cpu_debug_fault cpu_get_debug_fault(int vector)
+{
+	cpu_debug_fault fault;
+	if (vector != 2 && vector != 3) {
+		return fault;
+	}
+	fault.memory = true;
+#ifndef CPUEMU_68000_ONLY
+	if (vector == 2 && currprefs.mmu_model) {
+		fault.address = regs.mmu_fault_addr;
+		if (currprefs.mmu_model == 68060) {
+			fault.status = regs.mmu_fslw;
+			fault.access = (fault.status & MMU_FSLW_LK) ? 3 :
+				((fault.status & MMU_FSLW_R) ? 1 : 0) | ((fault.status & MMU_FSLW_W) ? 2 : 0);
+			const int sizes[] = {4, 1, 2, 8};
+			fault.size = sizes[(fault.status >> 21) & 3];
+			fault.function_code = (fault.status >> 16) & 7;
+		} else {
+			fault.status = regs.mmu_ssw;
+			bool m030 = currprefs.mmu_model == 68030;
+			fault.access = (fault.status & (m030 ? MMU030_SSW_RM : MMU_SSW_LK)) ? 3 :
+				((fault.status & (m030 ? MMU030_SSW_RW : MMU_SSW_RW)) ? 1 : 2);
+			const int sizes[] = {4, 1, 2, 0};
+			fault.size = sizes[(fault.status >> (m030 ? 4 : 5)) & 3];
+			fault.function_code = fault.status & 7;
+		}
+		return fault;
+	}
+#endif
+	fault.address = last_fault_for_exception_3;
+	fault.access = last_writeaccess_for_exception_3 ? 2 : 1;
+	fault.size = debug_fault_size >= 0 && debug_fault_size <= 2 ? 1 << debug_fault_size : 0;
+	fault.function_code = debug_fault_fc;
+	return fault;
+}
+#endif
+
 static void exception3f(uae_u32 opcode, uaecptr addr, bool writeaccess, bool instructionaccess, bool notinstruction, uaecptr pc, int size, int fc, uae_u16 secondarysr)
 {
 	if (currprefs.cpu_model >= 68040)
@@ -8134,6 +8311,10 @@ static void exception3f(uae_u32 opcode, uaecptr addr, bool writeaccess, bool ins
 	last_fc_for_exception_3 = fc >= 0 ? fc : (instructionaccess ? 2 : 1);
 	last_notinstruction_for_exception_3 = notinstruction;
 	last_size_for_exception_3 = size;
+#if defined(DEBUGGER) && defined(GDBSERVER)
+	debug_fault_size = size;
+	debug_fault_fc = fc >= 0 ? (fc | (currprefs.cpu_model <= 68010 && regs.s ? 4 : 0)) : ((regs.s ? 4 : 0) | (instructionaccess ? 2 : 1));
+#endif
 	last_sr_for_exception3 = secondarysr;
 	Exception (3);
 #if EXCEPTION3_DEBUGGER
@@ -8250,6 +8431,10 @@ void exception2_setup(uae_u32 opcode, uaecptr addr, bool read, int size, uae_u32
 	last_fc_for_exception_3 = fc;
 	last_notinstruction_for_exception_3 = exception_in_exception != 0;
 	last_size_for_exception_3 = size & 15;
+#if defined(DEBUGGER) && defined(GDBSERVER)
+	debug_fault_size = size & 15;
+	debug_fault_fc = fc | (currprefs.cpu_model <= 68010 && regs.s ? 4 : 0);
+#endif
 	last_di_for_exception_3 = 1;
 	hardware_bus_error = 0;
 
@@ -8330,6 +8515,10 @@ static void exception2_fetch_common(uae_u32 opcode, int offset)
 	last_fc_for_exception_3 = 2;
 	last_notinstruction_for_exception_3 = exception_in_exception != 0;
 	last_size_for_exception_3 = sz_word;
+#if defined(DEBUGGER) && defined(GDBSERVER)
+	debug_fault_size = sz_word;
+	debug_fault_fc = (regs.s ? 4 : 0) | 2;
+#endif
 	last_di_for_exception_3 = 0;
 	hardware_bus_error = 0;
 
@@ -9343,17 +9532,24 @@ void write_dcache030_retry(uaecptr addr, uae_u32 v, uae_u32 fc, int size, int fl
 {
 	regs.fc030 = fc;
 	mmu030_put_generic(addr, v, fc, size, flags);
-	write_dcache030x(addr, v, size, fc);
+	// Without data cache emulation nothing else keeps the cache lines in
+	// step with memory, so they must not be touched here either.
+	if (currprefs.cpu_data_cache)
+		write_dcache030x(addr, v, size, fc);
 }
 
-static void dcache030_maybe_burst(uaecptr addr, struct cache030 *c, int lws)
+static void dcache030_maybe_burst(uaecptr addr, struct cache030 *c, int lws, uae_u32 fc)
 {
 	// Do burst fetch if enabled, cache not frozen, all line slots invalid, and 32-bit CPU local bus (no chip ram).
 	// (See notes about burst fetches in icache routines)
 	if (c->valid[0] + c->valid[1] + c->valid[2] + c->valid[3] == 1) {
 		uaecptr physaddr = addr;
 		if (currprefs.mmu_model) {
-			physaddr = mmu030_translate(addr, regs.s != 0, true, false);
+			// Translate with the function code of the access that missed, not the
+			// CPU's privilege level: MOVES with SFC=user runs in supervisor mode, and
+			// a supervisor translation can match a transparent translation register
+			// and fill the (user-tagged) line from the wrong physical address.
+			physaddr = mmu030_translate(addr, (fc & 4) != 0, (fc & 1) != 0, false);
 		}
 
 		if (ce_banktype[physaddr >> 16] == CE_MEMBANK_FAST32) {
@@ -9482,7 +9678,7 @@ static bool read_dcache030_2(uaecptr addr, uae_u32 size, uae_u32 *valp)
 		v1 = dcache_lget(addr);
 		update_dcache030(c1, v1, tag1, fc, lws1);
 		if ((cs & CACHE_ENABLE_DATA_BURST) && (regs.cacr & 0x1100) == 0x1100)
-			dcache030_maybe_burst(addr, c1, lws1);
+			dcache030_maybe_burst(addr, c1, lws1, fc);
 #if VALIDATE_68030_DATACACHE
 		validate_dcache030();
 #endif
@@ -9512,7 +9708,7 @@ static bool read_dcache030_2(uaecptr addr, uae_u32 size, uae_u32 *valp)
 		v2 = dcache_lget(addr);
 		update_dcache030(c2, v2, tag2, fc, lws2);
 		if ((cs & CACHE_ENABLE_DATA_BURST) && (regs.cacr & 0x1100) == 0x1100)
-			dcache030_maybe_burst(addr, c2, lws2);
+			dcache030_maybe_burst(addr, c2, lws2, fc);
 #if VALIDATE_68030_DATACACHE
 		validate_dcache030();
 #endif
@@ -9554,7 +9750,10 @@ uae_u32 read_dcache030_retry(uaecptr addr, uae_u32 fc, int size, int flags)
 	uae_u32 val;
 	regs.fc030 = fc;
 
-	if (!read_dcache030_2(addr, size, &val)) {
+	// Without data cache emulation the cache lines are not kept in step
+	// with memory (only this retry path would fill them), so read memory,
+	// as the other 68030 MMU paths do.
+	if (!currprefs.cpu_data_cache || !read_dcache030_2(addr, size, &val)) {
 		return mmu030_get_generic(addr, fc, size, flags);
 	}
 	return val;
@@ -9700,13 +9899,22 @@ uae_u32 get_word_030_prefetch (int o)
 {
 	uae_u32 pc = m68k_getpc () + o;
 	uae_u32 v;
+	bool v_valid;
 
 	v = regs.prefetch020[0];
+	v_valid = regs.prefetch020_valid[0];
 	regs.prefetch020[0] = regs.prefetch020[1];
 	regs.prefetch020[1] = regs.prefetch020[2];
 	regs.prefetch020_valid[0] = regs.prefetch020_valid[1];
 	regs.prefetch020_valid[1] = regs.prefetch020_valid[2];
 	regs.prefetch020_valid[2] = false;
+	if (!v_valid) {
+		// The word being consumed never arrived (its prefetch faulted and
+		// was deferred because a branch was in the pipeline). The
+		// instruction needs it after all - a Bcc.L/BSR.L displacement,
+		// for example - so the deferred fault is taken now.
+		do_access_or_bus_error(0xffffffff, pc);
+	}
 	if (!regs.prefetch020_valid[1]) {
 		if (regs.pipeline_stop) {
 			regs.db = regs.prefetch020[0];

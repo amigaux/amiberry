@@ -81,6 +81,8 @@ bool AmigaRadioButton(const char* label, int* v, int v_button);
 
 // Delayed tooltip on the previous widget (shown after hover delay)
 void ShowHelpMarker(const char* desc);
+void RenderFloppyDriveResetNotice();
+
 
 void render_panel_play();
 bool play_has_content_selection();
@@ -89,6 +91,7 @@ bool play_is_adjusting_selected_content_model();
 bool play_prepare_selected_content_for_start();
 void render_panel_about();
 void render_panel_paths();
+void render_plugin_paths_settings(const char* id);
 void render_panel_quickstart();
 void Quickstart_ApplyDefaults(); // Helper to apply quickstart model defaults
 void render_panel_configurations();
@@ -98,6 +101,9 @@ void render_panel_adv_chipset();
 void render_panel_rom();
 void render_panel_ram();
 void render_panel_floppy();
+void FloppyRecoveryDialog_Open(int drive, const char* initial_path);
+void FloppyRecoveryDialog_Render();
+bool FloppyRecoveryDialog_ConsumeResult(std::string& out_path);
 void render_panel_hd();
 void render_panel_expansions();
 void copycpuboardmem(bool tomem);
@@ -120,7 +126,7 @@ void HotkeyCapture_RenderPopup();
 bool HotkeyCapture_IsActive();
 void render_panel_prio();
 void render_panel_savestates();
-void render_panel_virtual_keyboard();
+void render_panel_onscreen();
 void render_panel_whdload();
 void render_panel_themes();
 void render_panel_filter();

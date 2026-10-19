@@ -1,6 +1,6 @@
 //
-// Unix domain socket IPC implementation for Amiberry
-// Cross-platform: Linux, macOS, FreeBSD
+// IPC control transport for Amiberry
+// Unix domain socket (Linux, macOS, FreeBSD) or named pipe (Windows)
 //
 
 #ifdef USE_IPC_SOCKET
@@ -20,38 +20,53 @@
 #include "filesys.h"
 #include "gui.h"
 #include "custom.h"
+#include "amiga_constants.h"
 #include "gui/gui_handling.h"
 #include "newcpu.h"
 #include "blitter.h"
 #ifdef DEBUGGER
 #include "debug.h"
+#include "gdb_server.h"
 #endif
 #include <dirent.h>
 
+#include <array>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <cstring>
 #include <map>
 #include <algorithm>
+#include <chrono>
 #include <mutex>
+#include <vector>
 
-#include <sys/socket.h>
-#include <sys/un.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <fcntl.h>
 #include <cerrno>
+
+#ifdef _WIN32
+#include <sddl.h>
+#else
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <fcntl.h>
 #include <poll.h>
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
 #endif
+#endif
 
 using namespace Amiberry::IPC;
 
-// Socket state
+// Listener state. socket_path is the Unix socket path, or the pipe name on
+// Windows.
+#ifndef _WIN32
 static int server_socket = -1;
+#endif
 static std::string socket_path;
+static int socket_instance = 0;
 static bool ipc_active = false;
 static bool ipc_quit_requested = false;
 static std::mutex ipc_handle_mutex;
@@ -211,14 +226,18 @@ static std::string guarded_input_response(
 // Command handlers - reusing logic from DBus implementation
 static std::string HandleQuit(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received QUIT" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received QUIT" << std::endl;
+	}
 	ipc_quit_requested = true;
 	return make_response(true);
 }
 
 static std::string HandlePause(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received PAUSE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received PAUSE" << std::endl;
+	}
 	setpaused(3);
 	activationtoggle(0, true);
 	return make_response(true);
@@ -226,7 +245,9 @@ static std::string HandlePause(const std::vector<std::string>& args)
 
 static std::string HandleResume(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received RESUME" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received RESUME" << std::endl;
+	}
 	resumepaused(3);
 	activationtoggle(0, false);
 	return make_response(true);
@@ -234,7 +255,9 @@ static std::string HandleResume(const std::vector<std::string>& args)
 
 static std::string HandleReset(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received RESET" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received RESET" << std::endl;
+	}
 	bool hard = false;
 	bool keyboard = true;
 
@@ -256,9 +279,14 @@ static std::string HandleReset(const std::vector<std::string>& args)
 
 static std::string HandleScreenshot(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SCREENSHOT" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SCREENSHOT" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Missing filename"});
+	}
+	if (args[0].size() >= MAX_DPATH) {
+		return make_response(false, {"Path exceeds maximum length"});
 	}
 	if (args.size() > 1) {
 		if (args.size() != 2 || args[1] != "ACTIONABLE") {
@@ -297,9 +325,19 @@ static std::string HandleScreenshot(const std::vector<std::string>& args)
 
 static std::string HandleSavestate(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SAVESTATE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SAVESTATE" << std::endl;
+	}
+#ifdef DEBUGGER
+	if (debugger_is_stopped() || gdb_server_halted()) {
+		return make_response(false, {"Cannot save state while the debugger has the CPU stopped; resume or PAUSE first"});
+	}
+#endif
 	if (args.size() < 2) {
 		return make_response(false, {"Usage: SAVESTATE <statefile> <configfile>"});
+	}
+	if (args[0].size() >= MAX_DPATH || args[1].size() >= MAX_DPATH) {
+		return make_response(false, {"Path exceeds maximum length"});
 	}
 
 	savestate_initsave(args[0].c_str(), 1, true, true);
@@ -313,9 +351,14 @@ static std::string HandleSavestate(const std::vector<std::string>& args)
 
 static std::string HandleLoadState(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received LOADSTATE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received LOADSTATE" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Missing state file path"});
+	}
+	if (args[0].size() >= MAX_DPATH) {
+		return make_response(false, {"Path exceeds maximum length"});
 	}
 
 	savestate_state = STATE_DORESTORE;
@@ -325,7 +368,9 @@ static std::string HandleLoadState(const std::vector<std::string>& args)
 
 static std::string HandleDiskSwap(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received DISKSWAP" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received DISKSWAP" << std::endl;
+	}
 	if (args.size() < 2) {
 		return make_response(false, {"Usage: DISKSWAP <disknum> <drivenum>"});
 	}
@@ -354,7 +399,9 @@ static std::string HandleDiskSwap(const std::vector<std::string>& args)
 
 static std::string HandleQueryDiskSwap(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received QUERYDISKSWAP" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received QUERYDISKSWAP" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Usage: QUERYDISKSWAP <drivenum>"});
 	}
@@ -383,9 +430,14 @@ static std::string HandleQueryDiskSwap(const std::vector<std::string>& args)
 
 static std::string HandleInsertFloppy(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received INSERTFLOPPY" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received INSERTFLOPPY" << std::endl;
+	}
 	if (args.size() < 2) {
 		return make_response(false, {"Usage: INSERTFLOPPY <path> <drivenum>"});
+	}
+	if (args[0].size() >= MAX_DPATH) {
+		return make_response(false, {"Path exceeds maximum length"});
 	}
 
 	int drivenum;
@@ -409,9 +461,14 @@ static std::string HandleInsertFloppy(const std::vector<std::string>& args)
 
 static std::string HandleInsertCD(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received INSERTCD" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received INSERTCD" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Missing CD image path"});
+	}
+	if (args[0].size() >= MAX_DPATH) {
+		return make_response(false, {"Path exceeds maximum length"});
 	}
 
 	_tcsncpy(changed_prefs.cdslots[0].name, args[0].c_str(), MAX_DPATH);
@@ -425,7 +482,9 @@ static std::string HandleInsertCD(const std::vector<std::string>& args)
 
 static std::string HandleGetStatus(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_STATUS" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_STATUS" << std::endl;
+	}
 	std::vector<std::string> responses;
 
 	responses.push_back(std::string("Paused=") + (pause_emulation ? "true" : "false"));
@@ -441,7 +500,9 @@ static std::string HandleGetStatus(const std::vector<std::string>& args)
 
 static std::string HandleGetConfig(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_CONFIG" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_CONFIG" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Missing option name"});
 	}
@@ -488,6 +549,20 @@ static std::string HandleGetConfig(const std::vector<std::string>& args)
 		value = std::to_string(changed_prefs.gfx_monitor[0].gfx_size_win.height);
 	} else if (optname == "gfx_fullscreen") {
 		value = changed_prefs.gfx_apmode[0].gfx_fullscreen ? "true" : "false";
+	} else if (optname == "gfx_auto_crop") {
+		value = changed_prefs.gfx_auto_crop ? "true" : "false";
+	} else if (optname == "gfx_manual_crop") {
+		value = changed_prefs.gfx_manual_crop ? "true" : "false";
+	} else if (optname == "gfx_manual_crop_width") {
+		value = std::to_string(changed_prefs.gfx_manual_crop_width);
+	} else if (optname == "gfx_manual_crop_height") {
+		value = std::to_string(changed_prefs.gfx_manual_crop_height);
+	} else if (optname == "gfx_horizontal_offset") {
+		value = std::to_string(changed_prefs.gfx_horizontal_offset);
+	} else if (optname == "gfx_vertical_offset") {
+		value = std::to_string(changed_prefs.gfx_vertical_offset);
+	} else if (optname == "gfx_overscanmode") {
+		value = std::to_string(changed_prefs.gfx_overscanmode);
 	}
 	// Sound options
 	else if (optname == "sound_output") {
@@ -548,7 +623,9 @@ static std::string HandleGetConfig(const std::vector<std::string>& args)
 
 static std::string HandleSetConfig(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SET_CONFIG" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SET_CONFIG" << std::endl;
+	}
 	if (args.size() < 2) {
 		return make_response(false, {"Usage: SET_CONFIG <option> <value>"});
 	}
@@ -576,8 +653,61 @@ static std::string HandleSetConfig(const std::vector<std::string>& args)
 			changed_prefs.gfx_apmode[0].gfx_fullscreen = fullscreen ? GFX_FULLWINDOW : GFX_WINDOW;
 			set_config_changed();
 		}
-		// Sound options
-		else if (optname == "sound_output") {
+		// Crop options — enabling one mode disables the other
+		else if (optname == "gfx_auto_crop") {
+			const bool enable = (optval == "true" || optval == "1");
+			changed_prefs.gfx_auto_crop = enable;
+			if (enable) {
+				changed_prefs.gfx_manual_crop = false;
+			}
+			set_config_changed();
+		}
+		else if (optname == "gfx_manual_crop") {
+			const bool enable = (optval == "true" || optval == "1");
+			changed_prefs.gfx_manual_crop = enable;
+			if (enable) {
+				changed_prefs.gfx_auto_crop = false;
+			}
+			set_config_changed();
+		}
+		else if (optname == "gfx_manual_crop_width") {
+			// Clamp on the parsed long before narrowing and to the same
+			// native bounds the Filter panel uses, so a headless client
+			// cannot set a crop larger than the surface.
+			const long max_w = AMIGA_WIDTH_MAX << changed_prefs.gfx_resolution;
+			changed_prefs.gfx_manual_crop_width = static_cast<int>(
+				std::clamp(std::stol(optval), 0L, max_w));
+			set_config_changed();
+		}
+		else if (optname == "gfx_manual_crop_height") {
+			const long max_h = AMIGA_HEIGHT_MAX << changed_prefs.gfx_vresolution;
+			changed_prefs.gfx_manual_crop_height = static_cast<int>(
+				std::clamp(std::stol(optval), 0L, max_h));
+			set_config_changed();
+		}
+		else if (optname == "gfx_horizontal_offset") {
+			const long max_w = AMIGA_WIDTH_MAX << changed_prefs.gfx_resolution;
+			changed_prefs.gfx_horizontal_offset = static_cast<int>(
+				std::clamp(std::stol(optval), -max_w, max_w));
+			set_config_changed();
+		}
+		else if (optname == "gfx_vertical_offset") {
+			const long max_h = AMIGA_HEIGHT_MAX << changed_prefs.gfx_vresolution;
+			changed_prefs.gfx_vertical_offset = static_cast<int>(
+				std::clamp(std::stol(optval), -max_h, max_h));
+			set_config_changed();
+		}
+		else if (optname == "gfx_overscanmode") {
+			// Validate on the parsed long before narrowing; on LP64 an
+			// out-of-range value would otherwise wrap into a valid mode.
+			const long mode = std::stol(optval);
+			// Keep in sync with the overscan_items table in the Display panel.
+			if (mode < 0 || mode > 8) {
+				return make_response(false, {"Invalid gfx_overscanmode (use 0-8)"});
+			}
+			changed_prefs.gfx_overscanmode = static_cast<int>(mode);
+			set_config_changed();
+		} else if (optname == "sound_output") {
 			changed_prefs.produce_sound = std::stol(optval);
 			set_config_changed();
 		} else if (optname == "sound_stereo") {
@@ -637,9 +767,14 @@ static std::string HandleSetConfig(const std::vector<std::string>& args)
 
 static std::string HandleLoadConfig(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received LOAD_CONFIG" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received LOAD_CONFIG" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Missing config file path"});
+	}
+	if (args[0].size() >= MAX_DPATH) {
+		return make_response(false, {"Path exceeds maximum length"});
 	}
 
 	int result = target_cfgfile_load(&changed_prefs, args[0].c_str(), CONFIG_TYPE_DEFAULT, 0);
@@ -653,7 +788,9 @@ static std::string HandleLoadConfig(const std::vector<std::string>& args)
 
 static std::string HandleSendKey(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SEND_KEY" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SEND_KEY" << std::endl;
+	}
 	if (args.size() < 2) {
 		return make_response(false, {"Usage: SEND_KEY <keycode> <state>"});
 	}
@@ -673,7 +810,9 @@ static std::string HandleSendKey(const std::vector<std::string>& args)
 
 static std::string HandleReadMem(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received READ_MEM" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received READ_MEM " << std::endl;
+	}
 	if (args.size() < 2) {
 		return make_response(false, {"Usage: READ_MEM <address> <width(1,2,4)>"});
 	}
@@ -703,7 +842,9 @@ static std::string HandleReadMem(const std::vector<std::string>& args)
 
 static std::string HandleWriteMem(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received WRITE_MEM" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received WRITE_MEM " << std::endl;
+	}
 	if (args.size() < 3) {
 		return make_response(false, {"Usage: WRITE_MEM <address> <width(1,2,4)> <value>"});
 	}
@@ -736,7 +877,9 @@ static std::string HandleWriteMem(const std::vector<std::string>& args)
 
 static std::string HandleEjectFloppy(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received EJECT_FLOPPY" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received EJECT_FLOPPY" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Usage: EJECT_FLOPPY <drivenum>"});
 	}
@@ -758,7 +901,9 @@ static std::string HandleEjectFloppy(const std::vector<std::string>& args)
 
 static std::string HandleEjectCD(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received EJECT_CD" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received EJECT_CD" << std::endl;
+	}
 
 	changed_prefs.cdslots[0].name[0] = 0;
 	changed_prefs.cdslots[0].inuse = false;
@@ -769,7 +914,9 @@ static std::string HandleEjectCD(const std::vector<std::string>& args)
 
 static std::string HandleSetVolume(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SET_VOLUME" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SET_VOLUME" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Usage: SET_VOLUME <0-100>"});
 	}
@@ -793,34 +940,44 @@ static std::string HandleSetVolume(const std::vector<std::string>& args)
 
 static std::string HandleGetVolume(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_VOLUME" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_VOLUME" << std::endl;
+	}
 	return make_response(true, {std::to_string(currprefs.sound_volume_master)});
 }
 
 static std::string HandleMute(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received MUTE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received MUTE" << std::endl;
+	}
 	set_volume(0, 1);
 	return make_response(true);
 }
 
 static std::string HandleUnmute(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received UNMUTE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received UNMUTE" << std::endl;
+	}
 	set_volume(currprefs.sound_volume_master, 0);
 	return make_response(true);
 }
 
 static std::string HandleToggleFullscreen(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received TOGGLE_FULLSCREEN" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received TOGGLE_FULLSCREEN" << std::endl;
+	}
 	toggle_fullscreen(0, -1);
 	return make_response(true);
 }
 
 static std::string HandleSetWarp(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SET_WARP" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SET_WARP" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Usage: SET_WARP <0|1>"});
 	}
@@ -838,13 +995,17 @@ static std::string HandleSetWarp(const std::vector<std::string>& args)
 
 static std::string HandleGetWarp(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_WARP" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_WARP" << std::endl;
+	}
 	return make_response(true, {std::to_string(currprefs.turbo_emulation ? 1 : 0)});
 }
 
 static std::string HandleGetVersion(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_VERSION" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_VERSION" << std::endl;
+	}
 	std::vector<std::string> info;
 	info.push_back("version=" + get_version_string());
 	info.push_back("sdl=" + get_sdl_version_string());
@@ -853,7 +1014,9 @@ static std::string HandleGetVersion(const std::vector<std::string>& args)
 
 static std::string HandleListFloppies(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received LIST_FLOPPIES" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received LIST_FLOPPIES" << std::endl;
+	}
 	std::vector<std::string> responses;
 
 	for (int i = 0; i < 4; ++i) {
@@ -871,7 +1034,9 @@ static std::string HandleListFloppies(const std::vector<std::string>& args)
 
 static std::string HandleListConfigs(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received LIST_CONFIGS" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received LIST_CONFIGS" << std::endl;
+	}
 	std::vector<std::string> configs;
 
 	std::string config_path = get_configuration_path();
@@ -897,7 +1062,9 @@ static std::string HandleListConfigs(const std::vector<std::string>& args)
 
 static std::string HandleFrameAdvance(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received FRAME_ADVANCE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received FRAME_ADVANCE" << std::endl;
+	}
 	if (!pause_emulation) {
 		return make_response(false, {"Emulation must be paused first"});
 	}
@@ -925,7 +1092,9 @@ static std::string HandleFrameAdvance(const std::vector<std::string>& args)
 
 static std::string HandleSetMouseSpeed(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SET_MOUSE_SPEED" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SET_MOUSE_SPEED" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Usage: SET_MOUSE_SPEED <10-200>"});
 	}
@@ -949,7 +1118,9 @@ static std::string HandleSetMouseSpeed(const std::vector<std::string>& args)
 
 static std::string HandleSendMouse(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SEND_MOUSE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SEND_MOUSE" << std::endl;
+	}
 	if (args.size() < 3) {
 		return make_response(false, {"Usage: SEND_MOUSE <dx> <dy> <buttons>"});
 	}
@@ -977,7 +1148,9 @@ static std::string HandleSendMouse(const std::vector<std::string>& args)
 
 static std::string HandleSendMouseAbs(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SEND_MOUSE_ABS" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SEND_MOUSE_ABS" << std::endl;
+	}
 	if (args.size() < 3) {
 		return make_response(false, {"Usage: SEND_MOUSE_ABS <x> <y> <buttons>"});
 	}
@@ -1009,7 +1182,9 @@ static std::string HandleSendMouseAbs(const std::vector<std::string>& args)
 static std::string HandleGetGuiAutomationState(
 	const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_GUI_AUTOMATION_STATE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_GUI_AUTOMATION_STATE" << std::endl;
+	}
 	if (!args.empty())
 		return make_response(false, {"Usage: GET_GUI_AUTOMATION_STATE"});
 
@@ -1039,7 +1214,9 @@ static std::string HandleGetGuiAutomationState(
 static std::string HandleSetGuiAutomationConfig(
 	const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SET_GUI_AUTOMATION_CONFIG" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SET_GUI_AUTOMATION_CONFIG" << std::endl;
+	}
 	if (args.size() != 5) {
 		return make_response(false, {
 			"schema_version=1", "reason=malformed_request",
@@ -1094,7 +1271,9 @@ static std::string HandleSetGuiAutomationConfig(
 static std::string HandleSendMouseAbsGuarded(
 	const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SEND_MOUSE_ABS_GUARDED" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SEND_MOUSE_ABS_GUARDED" << std::endl;
+	}
 	const int active_monitor = amiberry_get_active_input_monitor();
 	const auto geometry = amiberry_gui_geometry_snapshot();
 	const auto input = gui_input_config_snapshot();
@@ -1145,7 +1324,9 @@ static std::string HandleSendMouseAbsGuarded(
 static std::string HandleReleaseMouseButtons(
 	const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received RELEASE_MOUSE_BUTTONS" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received RELEASE_MOUSE_BUTTONS" << std::endl;
+	}
 	if (!args.empty())
 		return make_response(false, {"Usage: RELEASE_MOUSE_BUTTONS"});
 	amiberry_gui_release_mouse_buttons(
@@ -1160,13 +1341,22 @@ static std::string HandleReleaseMouseButtons(
 
 static std::string HandlePing(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received PING" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received PING" << std::endl;
+	}
 	return make_response(true, {"PONG"});
 }
 
 static std::string HandleQuickSave(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received QUICKSAVE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received QUICKSAVE" << std::endl;
+	}
+#ifdef DEBUGGER
+	if (debugger_is_stopped() || gdb_server_halted()) {
+		return make_response(false, {"Cannot save state while the debugger has the CPU stopped; resume or PAUSE first"});
+	}
+#endif
 	int slot = 0;
 	if (!args.empty()) {
 		try {
@@ -1185,7 +1375,9 @@ static std::string HandleQuickSave(const std::vector<std::string>& args)
 
 static std::string HandleQuickLoad(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received QUICKLOAD" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received QUICKLOAD" << std::endl;
+	}
 	int slot = 0;
 	if (!args.empty()) {
 		try {
@@ -1204,7 +1396,9 @@ static std::string HandleQuickLoad(const std::vector<std::string>& args)
 
 static std::string HandleGetJoyportMode(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_JOYPORT_MODE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_JOYPORT_MODE" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Usage: GET_JOYPORT_MODE <port>"});
 	}
@@ -1234,7 +1428,9 @@ static std::string HandleGetJoyportMode(const std::vector<std::string>& args)
 
 static std::string HandleSetJoyportMode(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SET_JOYPORT_MODE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SET_JOYPORT_MODE" << std::endl;
+	}
 	if (args.size() < 2) {
 		return make_response(false, {"Usage: SET_JOYPORT_MODE <port> <mode>"});
 	}
@@ -1263,7 +1459,9 @@ static std::string HandleSetJoyportMode(const std::vector<std::string>& args)
 
 static std::string HandleGetAutofire(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_AUTOFIRE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_AUTOFIRE" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Usage: GET_AUTOFIRE <port>"});
 	}
@@ -1285,7 +1483,9 @@ static std::string HandleGetAutofire(const std::vector<std::string>& args)
 
 static std::string HandleSetAutofire(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SET_AUTOFIRE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SET_AUTOFIRE" << std::endl;
+	}
 	if (args.size() < 2) {
 		return make_response(false, {"Usage: SET_AUTOFIRE <port> <mode>"});
 	}
@@ -1314,7 +1514,9 @@ static std::string HandleSetAutofire(const std::vector<std::string>& args)
 
 static std::string HandleGetLEDStatus(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_LED_STATUS" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_LED_STATUS" << std::endl;
+	}
 	std::vector<std::string> responses;
 
 	// Power LED
@@ -1342,7 +1544,9 @@ static std::string HandleGetLEDStatus(const std::vector<std::string>& args)
 
 static std::string HandleListHarddrives(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received LIST_HARDDRIVES" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received LIST_HARDDRIVES" << std::endl;
+	}
 	std::vector<std::string> responses;
 
 	// List mounted hardfiles from prefs
@@ -1376,7 +1580,9 @@ static std::string HandleListHarddrives(const std::vector<std::string>& args)
 
 static std::string HandleSetDisplayMode(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SET_DISPLAY_MODE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SET_DISPLAY_MODE" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Usage: SET_DISPLAY_MODE <mode> (0=window, 1=legacy fullscreen alias, 2=fullwindow)"});
 	}
@@ -1400,7 +1606,9 @@ static std::string HandleSetDisplayMode(const std::vector<std::string>& args)
 
 static std::string HandleGetDisplayMode(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_DISPLAY_MODE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_DISPLAY_MODE" << std::endl;
+	}
 	const int mode = amiberry_normalize_gfx_fullscreen_mode(
 		currprefs.gfx_apmode[0].gfx_fullscreen);
 	const char* mode_names[] = {"window", "fullscreen", "fullwindow"};
@@ -1411,7 +1619,9 @@ static std::string HandleGetDisplayMode(const std::vector<std::string>& args)
 
 static std::string HandleSetNTSC(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SET_NTSC" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SET_NTSC" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Usage: SET_NTSC <0|1> (0=PAL, 1=NTSC)"});
 	}
@@ -1431,13 +1641,17 @@ static std::string HandleSetNTSC(const std::vector<std::string>& args)
 
 static std::string HandleGetNTSC(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_NTSC" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_NTSC" << std::endl;
+	}
 	return make_response(true, {std::to_string(currprefs.ntscmode ? 1 : 0), currprefs.ntscmode ? "NTSC" : "PAL"});
 }
 
 static std::string HandleSetSoundMode(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SET_SOUND_MODE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SET_SOUND_MODE" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Usage: SET_SOUND_MODE <mode> (0=off, 1=normal, 2=stereo, 3=best)"});
 	}
@@ -1461,7 +1675,9 @@ static std::string HandleSetSoundMode(const std::vector<std::string>& args)
 
 static std::string HandleGetSoundMode(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_SOUND_MODE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_SOUND_MODE" << std::endl;
+	}
 	const int mode = currprefs.produce_sound;
 	const char* mode_names[] = {"off", "normal", "stereo", "best"};
 	std::string mode_name = (mode >= 0 && mode <= 3) ? mode_names[mode] : "unknown";
@@ -1471,20 +1687,26 @@ static std::string HandleGetSoundMode(const std::vector<std::string>& args)
 
 static std::string HandleToggleMouseGrab(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received TOGGLE_MOUSE_GRAB" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received TOGGLE_MOUSE_GRAB" << std::endl;
+	}
 	toggle_mousegrab();
 	return make_response(true);
 }
 
 static std::string HandleGetMouseSpeed(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_MOUSE_SPEED" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_MOUSE_SPEED" << std::endl;
+	}
 	return make_response(true, {std::to_string(currprefs.input_mouse_speed)});
 }
 
 static std::string HandleSetCPUSpeed(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SET_CPU_SPEED" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SET_CPU_SPEED" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Usage: SET_CPU_SPEED <speed> (-1=max, 0=cycle-exact, >0=percentage)"});
 	}
@@ -1504,7 +1726,9 @@ static std::string HandleSetCPUSpeed(const std::vector<std::string>& args)
 
 static std::string HandleGetCPUSpeed(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_CPU_SPEED" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_CPU_SPEED" << std::endl;
+	}
 	const int speed = currprefs.m68k_speed;
 	std::string desc;
 	if (speed == -1) {
@@ -1519,7 +1743,9 @@ static std::string HandleGetCPUSpeed(const std::vector<std::string>& args)
 
 static std::string HandleToggleRTG(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received TOGGLE_RTG" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received TOGGLE_RTG" << std::endl;
+	}
 	int monid = 0;
 	if (!args.empty()) {
 		try {
@@ -1535,7 +1761,9 @@ static std::string HandleToggleRTG(const std::vector<std::string>& args)
 
 static std::string HandleSetFloppySpeed(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SET_FLOPPY_SPEED" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SET_FLOPPY_SPEED" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Usage: SET_FLOPPY_SPEED <speed> (0=turbo, 100=1x, 200=2x, 400=4x, 800=8x)"});
 	}
@@ -1560,7 +1788,9 @@ static std::string HandleSetFloppySpeed(const std::vector<std::string>& args)
 
 static std::string HandleGetFloppySpeed(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_FLOPPY_SPEED" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_FLOPPY_SPEED" << std::endl;
+	}
 	const int speed = currprefs.floppy_speed;
 	std::string desc;
 	switch (speed) {
@@ -1576,7 +1806,9 @@ static std::string HandleGetFloppySpeed(const std::vector<std::string>& args)
 
 static std::string HandleDiskWriteProtect(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received DISK_WRITE_PROTECT" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received DISK_WRITE_PROTECT" << std::endl;
+	}
 	if (args.size() < 2) {
 		return make_response(false, {"Usage: DISK_WRITE_PROTECT <drive> <0|1>"});
 	}
@@ -1605,7 +1837,9 @@ static std::string HandleDiskWriteProtect(const std::vector<std::string>& args)
 
 static std::string HandleGetDiskWriteProtect(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_DISK_WRITE_PROTECT" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_DISK_WRITE_PROTECT" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Usage: GET_DISK_WRITE_PROTECT <drive>"});
 	}
@@ -1631,7 +1865,9 @@ static std::string HandleGetDiskWriteProtect(const std::vector<std::string>& arg
 
 static std::string HandleToggleStatusLine(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received TOGGLE_STATUS_LINE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received TOGGLE_STATUS_LINE" << std::endl;
+	}
 	// Cycle through: off -> chipset -> RTG -> both -> off
 	int current = changed_prefs.leds_on_screen;
 	int next;
@@ -1651,7 +1887,9 @@ static std::string HandleToggleStatusLine(const std::vector<std::string>& args)
 
 static std::string HandleSetChipset(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SET_CHIPSET" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SET_CHIPSET" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Usage: SET_CHIPSET <chipset> (OCS, ECS_AGNUS, ECS_DENISE, ECS, AGA)"});
 	}
@@ -1683,7 +1921,9 @@ static std::string HandleSetChipset(const std::vector<std::string>& args)
 
 static std::string HandleGetChipset(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_CHIPSET" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_CHIPSET" << std::endl;
+	}
 	unsigned int mask = currprefs.chipset_mask;
 	std::string name;
 
@@ -1704,7 +1944,9 @@ static std::string HandleGetChipset(const std::vector<std::string>& args)
 
 static std::string HandleGetMemoryConfig(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_MEMORY_CONFIG" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_MEMORY_CONFIG" << std::endl;
+	}
 	std::vector<std::string> responses;
 
 	// All memory sizes in KB
@@ -1719,7 +1961,9 @@ static std::string HandleGetMemoryConfig(const std::vector<std::string>& args)
 
 static std::string HandleGetFPS(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_FPS" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_FPS" << std::endl;
+	}
 	std::vector<std::string> responses;
 
 	// FPS is stored in tenths (e.g., 500 = 50.0 fps)
@@ -1736,7 +1980,9 @@ static std::string HandleGetFPS(const std::vector<std::string>& args)
 
 static std::string HandleSetChipMem(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SET_CHIP_MEM" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SET_CHIP_MEM" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Usage: SET_CHIP_MEM <size_kb> (0, 256, 512, 1024, 2048, 4096, 8192)"});
 	}
@@ -1782,7 +2028,9 @@ static std::string HandleSetChipMem(const std::vector<std::string>& args)
 
 static std::string HandleSetFastMem(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SET_FAST_MEM" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SET_FAST_MEM" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Usage: SET_FAST_MEM <size_kb> (0, 64, 128, 256, 512, 1024, 2048, 4096, 8192)"});
 	}
@@ -1823,7 +2071,9 @@ static std::string HandleSetFastMem(const std::vector<std::string>& args)
 
 static std::string HandleSetSlowMem(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SET_SLOW_MEM" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SET_SLOW_MEM" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Usage: SET_SLOW_MEM <size_kb> (0, 256, 512, 1024, 1536, 1792)"});
 	}
@@ -1858,7 +2108,9 @@ static std::string HandleSetSlowMem(const std::vector<std::string>& args)
 
 static std::string HandleSetZ3Mem(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SET_Z3_MEM" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SET_Z3_MEM" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Usage: SET_Z3_MEM <size_mb> (0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024)"});
 	}
@@ -1893,7 +2145,9 @@ static std::string HandleSetZ3Mem(const std::vector<std::string>& args)
 
 static std::string HandleGetCPUModel(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_CPU_MODEL" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_CPU_MODEL" << std::endl;
+	}
 	std::vector<std::string> responses;
 
 	int model = currprefs.cpu_model;
@@ -1911,7 +2165,9 @@ static std::string HandleGetCPUModel(const std::vector<std::string>& args)
 
 static std::string HandleSetCPUModel(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SET_CPU_MODEL" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SET_CPU_MODEL" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Usage: SET_CPU_MODEL <model> (68000, 68010, 68020, 68030, 68040, 68060)"});
 	}
@@ -1959,7 +2215,9 @@ static std::string HandleSetCPUModel(const std::vector<std::string>& args)
 
 static std::string HandleSetWindowSize(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SET_WINDOW_SIZE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SET_WINDOW_SIZE" << std::endl;
+	}
 	if (args.size() < 2) {
 		return make_response(false, {"Usage: SET_WINDOW_SIZE <width> <height>"});
 	}
@@ -1985,7 +2243,9 @@ static std::string HandleSetWindowSize(const std::vector<std::string>& args)
 
 static std::string HandleGetWindowSize(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_WINDOW_SIZE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_WINDOW_SIZE" << std::endl;
+	}
 	std::vector<std::string> responses;
 
 	int width = currprefs.gfx_monitor[0].gfx_size_win.width;
@@ -1999,7 +2259,9 @@ static std::string HandleGetWindowSize(const std::vector<std::string>& args)
 
 static std::string HandleSetScaling(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SET_SCALING" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SET_SCALING" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Usage: SET_SCALING <method> (-1=auto, 0=nearest, 1=linear, 2=integer, 3=stretch)"});
 	}
@@ -2037,7 +2299,9 @@ static std::string HandleSetScaling(const std::vector<std::string>& args)
 
 static std::string HandleGetScaling(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_SCALING" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_SCALING" << std::endl;
+	}
 	std::vector<std::string> responses;
 
 	int method = currprefs.scaling_method;
@@ -2053,7 +2317,9 @@ static std::string HandleGetScaling(const std::vector<std::string>& args)
 
 static std::string HandleSetLineMode(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SET_LINE_MODE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SET_LINE_MODE" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Usage: SET_LINE_MODE <mode> (0=none, 1=double, 2=scanlines)"});
 	}
@@ -2099,7 +2365,9 @@ static std::string HandleSetLineMode(const std::vector<std::string>& args)
 
 static std::string HandleGetLineMode(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_LINE_MODE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_LINE_MODE" << std::endl;
+	}
 	std::vector<std::string> responses;
 
 	int vres = currprefs.gfx_vresolution;
@@ -2130,7 +2398,9 @@ static std::string HandleGetLineMode(const std::vector<std::string>& args)
 
 static std::string HandleSetResolution(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SET_RESOLUTION" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SET_RESOLUTION" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Usage: SET_RESOLUTION <mode> (0=lores, 1=hires, 2=superhires)"});
 	}
@@ -2163,7 +2433,9 @@ static std::string HandleSetResolution(const std::vector<std::string>& args)
 
 static std::string HandleGetResolution(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_RESOLUTION" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_RESOLUTION" << std::endl;
+	}
 
 	int res = currprefs.gfx_resolution;
 	const char* res_names[] = {"lores", "hires", "superhires"};
@@ -2176,7 +2448,9 @@ static std::string HandleGetResolution(const std::vector<std::string>& args)
 
 static std::string HandleSetAutocrop(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SET_AUTOCROP" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SET_AUTOCROP" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Usage: SET_AUTOCROP <0|1>"});
 	}
@@ -2203,7 +2477,9 @@ static std::string HandleSetAutocrop(const std::vector<std::string>& args)
 
 static std::string HandleGetAutocrop(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_AUTOCROP" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_AUTOCROP" << std::endl;
+	}
 
 	bool enabled = currprefs.gfx_auto_crop;
 	return make_response(true, {std::to_string(enabled ? 1 : 0), enabled ? "enabled" : "disabled"});
@@ -2211,9 +2487,14 @@ static std::string HandleGetAutocrop(const std::vector<std::string>& args)
 
 static std::string HandleInsertWHDLoad(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received INSERT_WHDLOAD" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received INSERT_WHDLOAD" << std::endl;
+	}
 	if (args.empty()) {
 		return make_response(false, {"Usage: INSERT_WHDLOAD <path_to_lha_or_directory>"});
+	}
+	if (args[0].size() >= MAX_DPATH) {
+		return make_response(false, {"Path exceeds maximum length"});
 	}
 
 	std::string path = args[0];
@@ -2250,7 +2531,9 @@ static std::string HandleInsertWHDLoad(const std::vector<std::string>& args)
 
 static std::string HandleEjectWHDLoad(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received EJECT_WHDLOAD" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received EJECT_WHDLOAD" << std::endl;
+	}
 
 	if (whdload_prefs.whdload_filename.empty()) {
 		return make_response(false, {"No WHDLoad game is currently loaded"});
@@ -2265,7 +2548,9 @@ static std::string HandleEjectWHDLoad(const std::vector<std::string>& args)
 
 static std::string HandleGetWHDLoad(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_WHDLOAD" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_WHDLOAD" << std::endl;
+	}
 
 	std::vector<std::string> responses;
 
@@ -2294,7 +2579,9 @@ static std::string HandleGetWHDLoad(const std::vector<std::string>& args)
 #ifdef DEBUGGER
 static std::string HandleDebugActivate(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received DEBUG_ACTIVATE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received DEBUG_ACTIVATE" << std::endl;
+	}
 
 	if (debugger_active) {
 		return make_response(true, {"Debugger already active"});
@@ -2306,7 +2593,9 @@ static std::string HandleDebugActivate(const std::vector<std::string>& args)
 
 static std::string HandleDebugDeactivate(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received DEBUG_DEACTIVATE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received DEBUG_DEACTIVATE" << std::endl;
+	}
 
 	if (!debugger_active) {
 		return make_response(true, {"Debugger not active"});
@@ -2318,20 +2607,28 @@ static std::string HandleDebugDeactivate(const std::vector<std::string>& args)
 
 static std::string HandleDebugStatus(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received DEBUG_STATUS" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received DEBUG_STATUS" << std::endl;
+	}
 
 	std::vector<std::string> responses;
 	responses.push_back("active=" + std::to_string(debugger_active ? 1 : 0));
-	responses.push_back("stopped=" + std::to_string(debugger_is_stopped() ? 1 : 0));
+	const bool stopped = debugger_is_stopped();
+	responses.push_back("stopped=" + std::to_string(stopped ? 1 : 0));
 	responses.push_back("debugging=" + std::to_string(debugging ? 1 : 0));
 	responses.push_back("exception_debugging=" + std::to_string(exception_debugging ? 1 : 0));
+	// The saved text belongs to the last stop; any exit from the debugger
+	// (continue, step, DEBUG_DEACTIVATE, the console) makes it historical.
+	responses.push_back(std::string("reason=") + (stopped ? debugger_last_stop_reason() : ""));
 
 	return make_response(true, responses);
 }
 
 static std::string HandleDebugStep(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received DEBUG_STEP" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received DEBUG_STEP" << std::endl;
+	}
 
 	int count = 1;
 	if (!args.empty()) {
@@ -2353,7 +2650,9 @@ static std::string HandleDebugStep(const std::vector<std::string>& args)
 
 static std::string HandleDebugStepOver(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received DEBUG_STEP_OVER" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received DEBUG_STEP_OVER" << std::endl;
+	}
 
 	if (!debugger_request_step_over()) {
 		return make_response(false, {"Debugger is not stopped"});
@@ -2364,7 +2663,9 @@ static std::string HandleDebugStepOver(const std::vector<std::string>& args)
 
 static std::string HandleDebugContinue(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received DEBUG_CONTINUE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received DEBUG_CONTINUE" << std::endl;
+	}
 
 	if (!debugger_request_continue()) {
 		return make_response(false, {"Debugger is not stopped"});
@@ -2372,11 +2673,116 @@ static std::string HandleDebugContinue(const std::vector<std::string>& args)
 
 	return make_response(true, {"Execution continued"});
 }
+
+#ifdef GDBSERVER
+static bool monitor_prefix(const std::string& text, const char* prefix)
+{
+	const size_t n = strlen(prefix);
+	return text.compare(0, n, prefix) == 0 && (text.size() == n || text[n] == ' ');
+}
+
+static bool monitor_changes_state(const std::string& text)
+{
+	return monitor_prefix(text, "watch add") || monitor_prefix(text, "watch range") ||
+		monitor_prefix(text, "watch remove") || text == "watch clear-events" ||
+		monitor_prefix(text, "dma-watch add") || monitor_prefix(text, "dma-watch remove") ||
+		monitor_prefix(text, "condition add") || monitor_prefix(text, "condition remove") ||
+		monitor_prefix(text, "exception-mask") ||
+		text == "history on" || text == "history off" ||
+		text == "guest-output on" || text == "guest-output off" || text == "guest-output clear" ||
+		monitor_prefix(text, "process-break name") || monitor_prefix(text, "process-break address") ||
+		text == "process-break clear";
+}
+
+static bool monitor_reads_guest(const std::string& text)
+{
+	return monitor_prefix(text, "disasm") || text == "tasks" ||
+		text == "segments" || monitor_prefix(text, "segments");
+}
+
+static std::string monitor_refusal(const std::string& text)
+{
+	// gdb_server.cpp refuses the threaded CPU because debug() and bank remaps
+	// can run while the other thread is still executing. The same constraint
+	// applies to MONITOR mutations and guest-memory reads.
+	if (monitor_prefix(text, "input sequence"))
+		return "input sequence is advanced only while a GDB client is connected; use input event";
+	if (currprefs.cpu_thread && (monitor_changes_state(text) || monitor_reads_guest(text)))
+		return "not available with the threaded CPU (cpu_threaded=true)";
+	// A connected GDB client owns the shared monitor object, and its detach
+	// clears all of it, held input included.
+	if (gdb_server_connected() && (monitor_changes_state(text) ||
+		monitor_prefix(text, "input event") || text == "input release"))
+		return "a GDB client is connected; monitor state changes are refused";
+	if (monitor_changes_state(text) && !pause_emulation && !debugger_is_stopped())
+		return "monitor state changes require PAUSE or a stopped debugger";
+	return {};
+}
+
+static std::vector<std::string> monitor_result_fields(const std::string& result)
+{
+	std::vector<std::string> fields;
+	size_t start = 0;
+	while (start < result.size()) {
+		auto end = result.find('\n', start);
+		if (end == std::string::npos)
+			end = result.size();
+		std::string line = result.substr(start, end - start);
+		if (!line.empty() && line.back() == '\r')
+			line.pop_back();
+		if (!line.empty()) {
+			for (char& c : line) {
+				if (c == '\t')
+					c = ' ';
+			}
+			fields.push_back(std::move(line));
+		}
+		if (end == result.size())
+			break;
+		start = end + 1;
+	}
+	return fields;
+}
+
+static std::string HandleMonitor(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received MONITOR" << std::endl;
+	}
+	if (args.empty())
+		return make_response(false, {"Usage: MONITOR <command> [args]"});
+
+	std::string text;
+	for (size_t i = 0; i < args.size(); i++) {
+		if (i)
+			text += ' ';
+		text += args[i];
+	}
+	for (unsigned char c : text) {
+		if (c < 0x20)
+			return make_response(false, {"Invalid control character in monitor command"});
+	}
+	std::string refusal = monitor_refusal(text);
+	if (!refusal.empty())
+		return make_response(false, {refusal});
+
+	std::string result, error;
+	if (!gdb_monitor_command(text, result, error))
+		return make_response(false, {error.empty() ? std::string("monitor command failed") : error});
+	// Conditions, history and program-entry breaks all depend on
+	// per-instruction trace checks; recompute them from every source.
+	if (monitor_changes_state(text))
+		debugger_breakpoints_changed();
+	return make_response(true, monitor_result_fields(result));
+}
+#endif
 #endif
 
 static std::string HandleGetCPURegs(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_CPU_REGS" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_CPU_REGS" << std::endl;
+	}
 
 	std::vector<std::string> responses;
 
@@ -2423,7 +2829,9 @@ static std::string HandleGetCPURegs(const std::vector<std::string>& args)
 
 static std::string HandleGetCustomRegs(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_CUSTOM_REGS" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_CUSTOM_REGS" << std::endl;
+	}
 
 	std::vector<std::string> responses;
 	char buf[64];
@@ -2455,7 +2863,9 @@ static std::string HandleGetCustomRegs(const std::vector<std::string>& args)
 
 static std::string HandleDisassemble(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received DISASSEMBLE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received DISASSEMBLE" << std::endl;
+	}
 
 	uaecptr addr = M68K_GETPC;  // Default to current PC
 	int lines = 10;             // Default lines
@@ -2508,7 +2918,9 @@ static std::string HandleDisassemble(const std::vector<std::string>& args)
 #ifdef DEBUGGER
 static std::string HandleSetBreakpoint(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received SET_BREAKPOINT" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SET_BREAKPOINT" << std::endl;
+	}
 
 	if (args.empty()) {
 		return make_response(false, {"Usage: SET_BREAKPOINT <address> [slot]"});
@@ -2536,12 +2948,15 @@ static std::string HandleSetBreakpoint(const std::vector<std::string>& args)
 		} catch (...) {
 			slot = -1;
 		}
+		if (slot >= 0 && gdb_monitor_has_condition(slot)) {
+			return make_response(false, {"Slot " + std::to_string(slot) + " is reserved for a monitor condition"});
+		}
 	}
 
 	// Find a free slot if not specified
 	if (slot < 0) {
 		for (int i = 0; i < BREAKPOINT_TOTAL; i++) {
-			if (!bpnodes[i].enabled) {
+			if (!bpnodes[i].enabled && !gdb_monitor_has_condition(i)) {
 				slot = i;
 				break;
 			}
@@ -2570,14 +2985,18 @@ static std::string HandleSetBreakpoint(const std::vector<std::string>& args)
 
 static std::string HandleClearBreakpoint(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received CLEAR_BREAKPOINT" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received CLEAR_BREAKPOINT" << std::endl;
+	}
 
 	std::string selector = args.empty() ? "ALL" : args[0];
 	std::transform(selector.begin(), selector.end(), selector.begin(), ::toupper);
 	if (selector == "ALL") {
 		// Clear all breakpoints
 		for (int i = 0; i < BREAKPOINT_TOTAL; i++) {
-			bpnodes[i].enabled = 0;
+			if (!gdb_monitor_has_condition(i)) {
+				bpnodes[i].enabled = 0;
+			}
 		}
 		debugger_breakpoints_changed();
 		return make_response(true, {"All breakpoints cleared"});
@@ -2592,7 +3011,7 @@ static std::string HandleClearBreakpoint(const std::vector<std::string>& args)
 
 	int cleared = 0;
 	for (int i = 0; i < BREAKPOINT_TOTAL; i++) {
-		if (bpnodes[i].enabled && bpnodes[i].type == BREAKPOINT_REG_PC && bpnodes[i].value1 == addr) {
+		if (bpnodes[i].enabled && bpnodes[i].type == BREAKPOINT_REG_PC && bpnodes[i].value1 == addr && !gdb_monitor_has_condition(i)) {
 			bpnodes[i].enabled = 0;
 			cleared++;
 		}
@@ -2609,13 +3028,15 @@ static std::string HandleClearBreakpoint(const std::vector<std::string>& args)
 
 static std::string HandleListBreakpoints(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received LIST_BREAKPOINTS" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received LIST_BREAKPOINTS" << std::endl;
+	}
 
 	std::vector<std::string> responses;
 	int count = 0;
 
 	for (int i = 0; i < BREAKPOINT_TOTAL; i++) {
-		if (bpnodes[i].enabled) {
+		if (bpnodes[i].enabled && !gdb_monitor_has_condition(i)) {
 			char buf[128];
 			snprintf(buf, sizeof(buf), "slot=%d address=%08X type=%d enabled=1",
 				i, bpnodes[i].value1, bpnodes[i].type);
@@ -2636,7 +3057,9 @@ static std::string HandleListBreakpoints(const std::vector<std::string>& args)
 
 static std::string HandleGetCopperState(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_COPPER_STATE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_COPPER_STATE" << std::endl;
+	}
 
 	std::vector<std::string> responses;
 	char buf[64];
@@ -2654,7 +3077,9 @@ static std::string HandleGetCopperState(const std::vector<std::string>& args)
 
 static std::string HandleGetBlitterState(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_BLITTER_STATE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_BLITTER_STATE" << std::endl;
+	}
 
 	std::vector<std::string> responses;
 	char buf[64];
@@ -2690,7 +3115,9 @@ static std::string HandleGetBlitterState(const std::vector<std::string>& args)
 
 static std::string HandleGetDriveState(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_DRIVE_STATE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_DRIVE_STATE" << std::endl;
+	}
 
 	int drive = -1;  // All drives by default
 	if (!args.empty()) {
@@ -2738,7 +3165,9 @@ static std::string HandleGetDriveState(const std::vector<std::string>& args)
 
 static std::string HandleGetAudioState(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_AUDIO_STATE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_AUDIO_STATE" << std::endl;
+	}
 
 	std::vector<std::string> responses;
 
@@ -2758,7 +3187,9 @@ static std::string HandleGetAudioState(const std::vector<std::string>& args)
 
 static std::string HandleGetDMAState(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received GET_DMA_STATE" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_DMA_STATE" << std::endl;
+	}
 
 	std::vector<std::string> responses;
 	char buf[64];
@@ -2784,7 +3215,9 @@ static std::string HandleGetDMAState(const std::vector<std::string>& args)
 
 static std::string HandleHelp(const std::vector<std::string>& args)
 {
-	std::cout << "IPC: Received HELP" << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received HELP" << std::endl;
+	}
 	std::vector<std::string> commands;
 	commands.emplace_back("Available commands:");
 	commands.emplace_back("QUIT, PAUSE, RESUME, RESET [HARD|SOFT]");
@@ -2832,6 +3265,9 @@ static std::string HandleHelp(const std::vector<std::string>& args)
 	commands.emplace_back("--- Debugging Commands ---");
 	commands.emplace_back("DEBUG_ACTIVATE, DEBUG_DEACTIVATE, DEBUG_STATUS");
 	commands.emplace_back("DEBUG_STEP [count], DEBUG_STEP_OVER, DEBUG_CONTINUE");
+#ifdef GDBSERVER
+	commands.emplace_back("MONITOR <text> - GDB monitor command; lines returned as fields");
+#endif
 	commands.emplace_back("GET_CPU_REGS, GET_CUSTOM_REGS");
 	commands.emplace_back("DISASSEMBLE <addr> [count] - disassemble instructions");
 	commands.emplace_back("SET_BREAKPOINT <addr>, CLEAR_BREAKPOINT <addr|ALL>, LIST_BREAKPOINTS");
@@ -2950,6 +3386,9 @@ static void InitHandlers()
 	command_handlers[CMD_DEBUG_STEP] = HandleDebugStep;
 	command_handlers[CMD_DEBUG_STEP_OVER] = HandleDebugStepOver;
 	command_handlers[CMD_DEBUG_CONTINUE] = HandleDebugContinue;
+#ifdef GDBSERVER
+	command_handlers[CMD_MONITOR] = HandleMonitor;
+#endif
 	command_handlers[CMD_GET_CPU_REGS] = HandleGetCPURegs;
 	command_handlers[CMD_GET_CUSTOM_REGS] = HandleGetCustomRegs;
 	command_handlers[CMD_DISASSEMBLE] = HandleDisassemble;
@@ -2987,6 +3426,381 @@ static std::string ProcessCommand(const std::string& line)
 	return make_response(false, {"Unknown command: " + cmd});
 }
 
+// Transport. POSIX builds listen on a Unix-domain socket. Windows builds listen
+// on a named pipe: CPython, Node and Windows PowerShell can all open a named
+// pipe, but none of them can connect to an AF_UNIX socket on Windows. Both are
+// driven from the emulation thread without blocking, through the Conn*,
+// AcceptClients and WaitForActivity functions; request handling is shared.
+
+enum class IoStatus {
+	Ok,         // data moved
+	WouldBlock, // nothing more can move until the peer acts
+	Closed,     // end of stream or connection error
+};
+
+#ifdef _WIN32
+
+static constexpr DWORD IPC_PIPE_BUFFER_SIZE = 64 * 1024;
+
+// One pipe instance, first waiting for a client and then connected to it.
+// Overlapped operations keep pointers into this object until they complete,
+// so it is heap allocated and never moves. The pending connect uses read_ov.
+struct PipeConnection {
+	HANDLE pipe = INVALID_HANDLE_VALUE;
+	OVERLAPPED read_ov{};
+	OVERLAPPED write_ov{};
+	bool read_pending = false;
+	bool write_pending = false;
+	char read_buffer[4096]{};
+	std::string write_buffer;
+
+	PipeConnection()
+	{
+		read_ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		write_ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	}
+	PipeConnection(const PipeConnection&) = delete;
+	PipeConnection& operator=(const PipeConnection&) = delete;
+	~PipeConnection()
+	{
+		if (pipe != INVALID_HANDLE_VALUE) {
+			// Bytes the pipe has accepted stay readable by the client after the
+			// handle is closed; only operations still in flight are dropped.
+			if (read_pending || write_pending) {
+				CancelIoEx(pipe, nullptr);
+				DWORD ignored;
+				if (read_pending) {
+					GetOverlappedResult(pipe, &read_ov, &ignored, TRUE);
+				}
+				if (write_pending) {
+					GetOverlappedResult(pipe, &write_ov, &ignored, TRUE);
+				}
+			}
+			CloseHandle(pipe);
+		}
+		if (read_ov.hEvent) {
+			CloseHandle(read_ov.hEvent);
+		}
+		if (write_ov.hEvent) {
+			CloseHandle(write_ov.hEvent);
+		}
+	}
+};
+
+using IPCConnection = std::unique_ptr<PipeConnection>;
+#else
+using IPCConnection = int;
+#endif
+
+// A connected controller. Connections stay open across IPCHandle() calls
+// until the client closes them, so a controller can keep one connection for
+// many requests or open one connection per request.
+struct IPCClient {
+	IPCConnection conn;
+	std::string pending; // received bytes not handled yet
+	std::string output;  // reply bytes the connection has not accepted yet
+	bool eof;            // the client has stopped sending
+};
+
+static std::vector<IPCClient> ipc_clients;
+static constexpr size_t IPC_MAX_CLIENTS = 16;
+using IPCReadyFlags = std::array<bool, IPC_MAX_CLIENTS>;
+
+// Commands run on the emulation thread, which calls IPCHandle() once per
+// frame. After handling a request, keep listening briefly for the next one so
+// a controller that sends requests back to back is not limited to one request
+// per frame. No new command starts after IPC_MAX_SERVICE_TIME, except that
+// each client with a request waiting gets at least one per pass.
+static constexpr std::chrono::milliseconds IPC_FOLLOWUP_WAIT{2};
+static constexpr std::chrono::milliseconds IPC_MAX_SERVICE_TIME{5};
+
+// Upper bound on reads (4 KiB each) from one client per service pass, so a
+// client that writes continuously cannot hold the emulation thread.
+static constexpr int IPC_MAX_READS_PER_PASS = 16;
+
+// Longest request line accepted. A client that sends more than this without a
+// newline is disconnected (after a best-effort error reply), so a malformed
+// controller cannot grow the receive buffer without limit.
+static constexpr size_t IPC_MAX_REQUEST_BYTES = 64 * 1024;
+
+static bool OutputBusy(const IPCClient& client);
+
+#ifdef _WIN32
+
+// The instance waiting for the next client.
+static IPCConnection pipe_listener;
+
+// Grants pipe access to the account Amiberry runs as and nobody else, like the
+// per-user XDG_RUNTIME_DIR that holds the Unix socket. The default pipe DACL
+// would let every local account open read-only connections and use up the
+// client slots.
+static PSECURITY_DESCRIPTOR pipe_security = nullptr;
+
+static bool CreatePipeSecurity()
+{
+	HANDLE token;
+	if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+		return false;
+	}
+	DWORD size = 0;
+	GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+	std::vector<BYTE> user(size);
+	const bool have_user = size != 0
+		&& GetTokenInformation(token, TokenUser, user.data(), size, &size);
+	CloseHandle(token);
+	LPSTR sid = nullptr;
+	if (!have_user
+		|| !ConvertSidToStringSidA(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid, &sid)) {
+		return false;
+	}
+	const std::string sddl = std::string("D:P(A;;GA;;;") + sid + ")";
+	LocalFree(sid);
+	return ConvertStringSecurityDescriptorToSecurityDescriptorA(
+		sddl.c_str(), SDDL_REVISION_1, &pipe_security, nullptr);
+}
+
+static bool ConnIsOpen(const IPCClient& client)
+{
+	return client.conn != nullptr;
+}
+
+static void CloseClient(IPCClient& client)
+{
+	client.conn.reset();
+}
+
+// Creates a pipe instance and starts waiting for a client on it. With
+// first_instance set, creation fails with ERROR_ACCESS_DENIED when another
+// process already owns the name.
+static IPCConnection CreatePipeListener(const std::string& name, bool first_instance, DWORD& error)
+{
+	auto conn = std::make_unique<PipeConnection>();
+	if (!conn->read_ov.hEvent || !conn->write_ov.hEvent) {
+		error = GetLastError();
+		return nullptr;
+	}
+	DWORD open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+	if (first_instance) {
+		open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+	}
+	SECURITY_ATTRIBUTES security{sizeof(security), pipe_security, FALSE};
+	conn->pipe = CreateNamedPipeA(name.c_str(), open_mode,
+		PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+		PIPE_UNLIMITED_INSTANCES, IPC_PIPE_BUFFER_SIZE, IPC_PIPE_BUFFER_SIZE, 0, &security);
+	if (conn->pipe == INVALID_HANDLE_VALUE) {
+		error = GetLastError();
+		return nullptr;
+	}
+	if (!ConnectNamedPipe(conn->pipe, &conn->read_ov)) {
+		error = GetLastError();
+		if (error == ERROR_IO_PENDING) {
+			conn->read_pending = true;
+		} else if (error != ERROR_PIPE_CONNECTED && error != ERROR_NO_DATA) {
+			return nullptr;
+		}
+	}
+	// Connected already (a client that has also gone again is accepted and
+	// then closed on its first read): let the accept path see it.
+	if (!conn->read_pending) {
+		SetEvent(conn->read_ov.hEvent);
+	}
+	error = ERROR_SUCCESS;
+	return conn;
+}
+
+// Replaces the listener after a connection. IPCHandle retries every frame
+// while this fails, so each distinct error is reported once.
+static void RestartPipeListener()
+{
+	static DWORD reported_error = ERROR_SUCCESS;
+	DWORD error = ERROR_SUCCESS;
+	pipe_listener = CreatePipeListener(socket_path, false, error);
+	if (!pipe_listener && error != reported_error && !currprefs.ipc_disable_logging) {
+		std::cerr << "IPC: Failed to create pipe instance: error " << error << std::endl;
+	}
+	reported_error = error;
+}
+
+// Starts a read so the read event signals when data or end of stream arrives.
+static bool StartRead(PipeConnection& c)
+{
+	if (c.read_pending) {
+		return true;
+	}
+	if (!ReadFile(c.pipe, c.read_buffer, sizeof(c.read_buffer), nullptr, &c.read_ov)
+		&& GetLastError() != ERROR_IO_PENDING) {
+		return false;
+	}
+	c.read_pending = true;
+	return true;
+}
+
+// Appends whatever one read delivers to out.
+static IoStatus ConnRead(IPCClient& client, std::string& out)
+{
+	PipeConnection& c = *client.conn;
+	if (!StartRead(c)) {
+		return IoStatus::Closed;
+	}
+	DWORD received = 0;
+	if (!GetOverlappedResult(c.pipe, &c.read_ov, &received, FALSE)) {
+		if (GetLastError() == ERROR_IO_INCOMPLETE) {
+			return IoStatus::WouldBlock;
+		}
+		c.read_pending = false;
+		return IoStatus::Closed;
+	}
+	c.read_pending = false;
+	out.append(c.read_buffer, received);
+	return IoStatus::Ok;
+}
+
+// A write handed to the pipe has not been accepted into its buffer yet.
+static bool ConnWriteBusy(const IPCClient& client)
+{
+	return client.conn && client.conn->write_pending
+		&& WaitForSingleObject(client.conn->write_ov.hEvent, 0) != WAIT_OBJECT_0;
+}
+
+// Hands data to the pipe. The pipe owns the bytes from then on, but the next
+// write waits until it has accepted them (ConnWriteBusy).
+static IoStatus ConnWrite(IPCClient& client, const char* data, size_t size, size_t& written)
+{
+	PipeConnection& c = *client.conn;
+	written = 0;
+	if (c.write_pending) {
+		DWORD done = 0;
+		if (!GetOverlappedResult(c.pipe, &c.write_ov, &done, FALSE)) {
+			if (GetLastError() == ERROR_IO_INCOMPLETE) {
+				return IoStatus::WouldBlock;
+			}
+			c.write_pending = false;
+			return IoStatus::Closed;
+		}
+		c.write_pending = false;
+	}
+	c.write_buffer.assign(data, size);
+	if (!WriteFile(c.pipe, c.write_buffer.data(), static_cast<DWORD>(c.write_buffer.size()), nullptr, &c.write_ov)
+		&& GetLastError() != ERROR_IO_PENDING) {
+		return IoStatus::Closed;
+	}
+	c.write_pending = true;
+	written = size;
+	return IoStatus::Ok;
+}
+
+static void ConnWaitWritable(IPCClient& client, int timeout_ms)
+{
+	WaitForSingleObject(client.conn->write_ov.hEvent, static_cast<DWORD>(timeout_ms));
+}
+
+// Closing the handle ends the client's stream after the bytes already sent.
+static void ConnFinishWrite(IPCClient&)
+{
+}
+
+// Accept every connected pipe instance, up to the client limit.
+// Returns true if at least one connection was accepted.
+static bool AcceptClients()
+{
+	bool accepted = false;
+	while (ipc_clients.size() < IPC_MAX_CLIENTS && pipe_listener) {
+		if (pipe_listener->read_pending) {
+			DWORD ignored;
+			if (!GetOverlappedResult(pipe_listener->pipe, &pipe_listener->read_ov, &ignored, FALSE)) {
+				if (GetLastError() == ERROR_IO_INCOMPLETE) {
+					break;
+				}
+				// The connect failed; wait on a fresh instance instead.
+				pipe_listener->read_pending = false;
+				RestartPipeListener();
+				continue;
+			}
+			pipe_listener->read_pending = false;
+		}
+		ipc_clients.push_back({std::move(pipe_listener), {}, {}, false});
+		accepted = true;
+		RestartPipeListener();
+	}
+	return accepted;
+}
+
+// Waits up to timeout_ms until the listener or a client can make progress.
+// Sets accept_ready and ready[i] for each such client in ipc_clients.
+// Returns the number of ready objects, 0 on timeout, or -1 on failure.
+static int WaitForActivity(bool can_accept, int timeout_ms, bool& accept_ready, IPCReadyFlags& ready)
+{
+	constexpr size_t listener_owner = IPC_MAX_CLIENTS;
+	std::array<HANDLE, IPC_MAX_CLIENTS + 1> handles{};
+	std::array<size_t, IPC_MAX_CLIENTS + 1> owners{};
+	DWORD count = 0;
+	int immediate = 0;
+	accept_ready = false;
+	ready.fill(false);
+
+	if (can_accept && pipe_listener) {
+		owners[count] = listener_owner;
+		handles[count++] = pipe_listener->read_ov.hEvent;
+	}
+	for (size_t i = 0; i < ipc_clients.size(); ++i) {
+		IPCClient& client = ipc_clients[i];
+		HANDLE event;
+		if (OutputBusy(client)) {
+			event = client.conn->write_ov.hEvent;
+		} else if (!client.eof && StartRead(*client.conn)) {
+			event = client.conn->read_ov.hEvent;
+		} else {
+			// The client has stopped sending, or its read failed at once:
+			// servicing it answers what is left and closes it.
+			ready[i] = true;
+			++immediate;
+			continue;
+		}
+		owners[count] = i;
+		handles[count++] = event;
+	}
+
+	if (count == 0) {
+		return immediate;
+	}
+	const DWORD result = WaitForMultipleObjects(count, handles.data(), FALSE,
+		immediate > 0 ? 0 : static_cast<DWORD>(timeout_ms));
+	if (result == WAIT_FAILED) {
+		return -1;
+	}
+	if (result == WAIT_TIMEOUT) {
+		return immediate;
+	}
+	int signalled = immediate;
+	for (DWORD h = 0; h < count; ++h) {
+		if (WaitForSingleObject(handles[h], 0) != WAIT_OBJECT_0) {
+			continue;
+		}
+		++signalled;
+		if (owners[h] == listener_owner) {
+			accept_ready = true;
+		} else {
+			ready[owners[h]] = true;
+		}
+	}
+	return signalled;
+}
+
+#else
+
+static bool ConnIsOpen(const IPCClient& client)
+{
+	return client.conn >= 0;
+}
+
+static void CloseClient(IPCClient& client)
+{
+	if (client.conn >= 0) {
+		close(client.conn);
+		client.conn = -1;
+	}
+}
+
 static void ConfigureClientSocket(int client_socket)
 {
 #ifdef SO_NOSIGPIPE
@@ -2999,98 +3813,238 @@ static void ConfigureClientSocket(int client_socket)
 	}
 }
 
-static bool SendResponse(int client_socket, const std::string& response)
+// Appends whatever one read delivers to out.
+static IoStatus ConnRead(IPCClient& client, std::string& out)
 {
-	const char* data = response.c_str();
-	size_t remaining = response.length();
-
-	while (remaining > 0) {
-		const ssize_t written = send(client_socket, data, remaining, MSG_NOSIGNAL);
-		if (written > 0) {
-			data += written;
-			remaining -= written;
+	char buffer[4096];
+	for (;;) {
+		const ssize_t n = read(client.conn, buffer, sizeof(buffer));
+		if (n > 0) {
+			out.append(buffer, static_cast<size_t>(n));
+			return IoStatus::Ok;
+		}
+		if (n < 0 && errno == EINTR) {
 			continue;
 		}
-		if (written < 0 && errno == EINTR) {
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			return IoStatus::WouldBlock;
+		}
+		return IoStatus::Closed;
+	}
+}
+
+static bool ConnWriteBusy(const IPCClient&)
+{
+	return false;
+}
+
+static IoStatus ConnWrite(IPCClient& client, const char* data, size_t size, size_t& written)
+{
+	written = 0;
+	for (;;) {
+		const ssize_t n = send(client.conn, data, size, MSG_NOSIGNAL);
+		if (n > 0) {
+			written = static_cast<size_t>(n);
+			return IoStatus::Ok;
+		}
+		if (n < 0 && errno == EINTR) {
 			continue;
 		}
-		if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-			struct pollfd pfd{};
-			pfd.fd = client_socket;
-			pfd.events = POLLOUT;
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			return IoStatus::WouldBlock;
+		}
+		return IoStatus::Closed;
+	}
+}
 
-			int ret;
-			do {
-				ret = poll(&pfd, 1, 100);
-			} while (ret < 0 && errno == EINTR);
+static void ConnWaitWritable(IPCClient& client, int timeout_ms)
+{
+	pollfd pfd{client.conn, POLLOUT, 0};
+	poll(&pfd, 1, timeout_ms);
+}
 
-			if (ret > 0 && (pfd.revents & POLLOUT)) {
+static void ConnFinishWrite(IPCClient& client)
+{
+	shutdown(client.conn, SHUT_WR);
+}
+
+// Accept every queued connection, up to the client limit.
+// Returns true if at least one connection was accepted.
+static bool AcceptClients()
+{
+	bool accepted = false;
+	while (ipc_clients.size() < IPC_MAX_CLIENTS) {
+		const int client_socket = accept(server_socket, nullptr, nullptr);
+		if (client_socket < 0) {
+			if (errno == EINTR) {
 				continue;
 			}
+			break;
 		}
-		return false;
+		ConfigureClientSocket(client_socket);
+		ipc_clients.push_back({client_socket, {}, {}, false});
+		accepted = true;
+	}
+	return accepted;
+}
+
+// Waits up to timeout_ms until the listener or a client can make progress.
+// Sets accept_ready and ready[i] for each such client in ipc_clients.
+// Returns the number of ready objects, 0 on timeout, or -1 on failure.
+static int WaitForActivity(bool can_accept, int timeout_ms, bool& accept_ready, IPCReadyFlags& ready)
+{
+	std::array<pollfd, IPC_MAX_CLIENTS + 1> fds{};
+	nfds_t count = 0;
+	if (can_accept) {
+		fds[count++] = {server_socket, POLLIN, 0};
+	}
+	const nfds_t first_client = count;
+	for (const auto& client : ipc_clients) {
+		fds[count++] = {client.conn, static_cast<short>(OutputBusy(client) ? POLLOUT : POLLIN), 0};
 	}
 
+	int ret;
+	do {
+		ret = poll(fds.data(), count, timeout_ms);
+	} while (ret < 0 && errno == EINTR);
+
+	accept_ready = ret > 0 && can_accept && (fds[0].revents & POLLIN);
+	ready.fill(false);
+	for (size_t i = 0; ret > 0 && i < ipc_clients.size(); ++i) {
+		ready[i] = fds[first_client + i].revents != 0;
+	}
+	return ret;
+}
+
+#endif
+
+// A reply is waiting to go out, so the client's next request must wait.
+static bool OutputBusy(const IPCClient& client)
+{
+	return !client.output.empty() || ConnWriteBusy(client);
+}
+
+// Write as much queued output as the connection accepts without blocking.
+// Returns false if the connection failed.
+static bool FlushOutput(IPCClient& client)
+{
+	size_t sent = 0;
+	while (sent < client.output.size()) {
+		size_t written = 0;
+		const IoStatus status = ConnWrite(client, client.output.data() + sent,
+			client.output.size() - sent, written);
+		if (status == IoStatus::Closed) {
+			return false;
+		}
+		if (status == IoStatus::WouldBlock) {
+			break;
+		}
+		sent += written;
+	}
+	client.output.erase(0, sent);
 	return true;
 }
 
-// Handle a single client connection
-static void HandleClient(int client_socket)
+// A complete request is waiting and nothing blocks answering it.
+static bool HasBacklog(const IPCClient& client)
 {
-	char buffer[4096];
-	std::string accumulated;
-	bool quit_after_reply = false;
+	return !OutputBusy(client) && client.pending.find('\n') != std::string::npos;
+}
 
-	ConfigureClientSocket(client_socket);
-
-	// Read with timeout
-	struct pollfd pfd{};
-	pfd.fd = client_socket;
-	pfd.events = POLLIN;
-
-	while (!quit_after_reply) {
-		int ret = poll(&pfd, 1, 100); // 100ms timeout
-		if (ret <= 0) break;
-
-		ssize_t n = read(client_socket, buffer, sizeof(buffer) - 1);
-		if (n <= 0) break;
-
-		buffer[n] = '\0';
-		accumulated += buffer;
-
-		// Process complete lines
-		size_t pos;
-		while ((pos = accumulated.find('\n')) != std::string::npos) {
-			std::string line = accumulated.substr(0, pos);
-			accumulated.erase(0, pos + 1);
-
-			// Remove trailing \r if present
-			if (!line.empty() && line.back() == '\r') {
-				line.pop_back();
-			}
-
-			if (!line.empty()) {
-				std::string response = ProcessCommand(line);
-				quit_after_reply = ipc_quit_requested;
-				SendResponse(client_socket, response);
-				if (quit_after_reply) {
-					break;
-				}
-			}
-		}
-	}
-
-	if (quit_after_reply) {
-		shutdown(client_socket, SHUT_WR);
-	}
-	close(client_socket);
-
-	if (quit_after_reply) {
-		ipc_quit_requested = false;
-		uae_quit();
+// QUIT ends the process, so this is the one place where waiting for a client
+// is acceptable: give the reply a bounded chance to go out before closing.
+static void FlushBeforeQuit(IPCClient& client)
+{
+	const auto give_up = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+	while (FlushOutput(client) && OutputBusy(client)
+		&& std::chrono::steady_clock::now() < give_up) {
+		ConnWaitWritable(client, 50);
 	}
 }
 
+// Send queued replies, then read what the client has sent and answer complete
+// lines. Nothing ever waits for the connection: while a reply is still queued,
+// the client's further requests stay unread, so a controller that stops
+// reading replies is held back by its own connection instead of stalling
+// emulation.
+// Requests are answered until the deadline passes, but at least one per call,
+// so every client makes progress; the rest wait for the next call, and nothing
+// more is read from the client until they are answered.
+// Closes the client once it has stopped sending and every reply is out, and
+// on error, oversized request, or QUIT.
+// Returns true if a queued reply finished sending or a command ran, so the
+// caller keeps listening for the client's next request.
+static bool ServiceClient(IPCClient& client, std::chrono::steady_clock::time_point deadline)
+{
+	const bool drained = OutputBusy(client);
+	if (!FlushOutput(client)) {
+		CloseClient(client);
+		return false;
+	}
+	if (OutputBusy(client)) {
+		return false;
+	}
+
+	const bool backlog = client.pending.find('\n') != std::string::npos;
+	for (int reads = 0; !backlog && !client.eof && reads < IPC_MAX_READS_PER_PASS; ++reads) {
+		const IoStatus status = ConnRead(client, client.pending);
+		if (status == IoStatus::WouldBlock) {
+			break;
+		}
+		if (status == IoStatus::Closed) {
+			// Lines already received are still answered; a client that
+			// half-closes after sending can read the replies.
+			client.eof = true;
+		}
+	}
+
+	int processed = 0;
+	size_t start = 0;
+	size_t pos;
+	while (!OutputBusy(client)
+		&& (processed == 0 || std::chrono::steady_clock::now() < deadline)
+		&& (pos = client.pending.find('\n', start)) != std::string::npos) {
+		std::string line = client.pending.substr(start, pos - start);
+		start = pos + 1;
+
+		// Remove trailing \r if present
+		if (!line.empty() && line.back() == '\r') {
+			line.pop_back();
+		}
+		if (line.empty()) {
+			continue;
+		}
+
+		client.output += ProcessCommand(line);
+		++processed;
+		if (ipc_quit_requested) {
+			FlushBeforeQuit(client);
+			ConnFinishWrite(client);
+			CloseClient(client);
+			return true;
+		}
+		if (!FlushOutput(client)) {
+			CloseClient(client);
+			return true;
+		}
+	}
+	client.pending.erase(0, start);
+
+	const size_t last_newline = client.pending.rfind('\n');
+	const size_t unterminated = last_newline == std::string::npos
+		? client.pending.size()
+		: client.pending.size() - last_newline - 1;
+	if (unterminated > IPC_MAX_REQUEST_BYTES) {
+		client.output += make_response(false, {"Request too long"});
+		FlushOutput(client);
+		CloseClient(client);
+	} else if (client.eof && !OutputBusy(client) && last_newline == std::string::npos) {
+		CloseClient(client);
+	}
+	return drained || processed > 0;
+}
+
+#ifndef _WIN32
 // Helper: Check if a socket is stale (no process listening)
 static bool is_socket_stale(const std::string& path)
 {
@@ -3136,10 +4090,15 @@ static bool is_socket_stale(const std::string& path)
 	// Other errors - assume stale to allow cleanup
 	return true;
 }
+#endif
 
-// Helper: Generate socket path with optional instance suffix
+// Helper: Generate socket path (pipe name on Windows) with optional instance suffix
 static std::string get_socket_path(int instance = 0)
 {
+#ifdef _WIN32
+	const std::string base_path = "\\\\.\\pipe\\amiberry";
+	const char* suffix = "";
+#else
 	std::string base_path;
 	const char* xdg_runtime = getenv("XDG_RUNTIME_DIR");
 	if (xdg_runtime) {
@@ -3147,15 +4106,47 @@ static std::string get_socket_path(int instance = 0)
 	} else {
 		base_path = "/tmp/amiberry";
 	}
+	const char* suffix = ".sock";
+#endif
 
 	if (instance == 0) {
-		return base_path + ".sock";
+		return base_path + suffix;
 	} else {
-		return base_path + "_" + std::to_string(instance) + ".sock";
+		return base_path + "_" + std::to_string(instance) + suffix;
 	}
 }
 
-void Amiberry::IPC::IPCSetup()
+#ifdef _WIN32
+// Claims the first free pipe name. A pipe disappears with the process that
+// created it, so there are no stale names to clean up.
+static bool OpenListener()
+{
+	if (!CreatePipeSecurity()) {
+		std::cerr << "IPC: Failed to build pipe security descriptor: error " << GetLastError() << std::endl;
+		return false;
+	}
+	for (int instance = 0; instance < 10; ++instance) {
+		socket_path = get_socket_path(instance);
+		DWORD error = ERROR_SUCCESS;
+		pipe_listener = CreatePipeListener(socket_path, true, error);
+		if (pipe_listener) {
+			socket_instance = instance;
+			if (instance > 0 && !currprefs.ipc_disable_logging) {
+				std::cout << "IPC: Default pipe in use, using instance " << instance << std::endl;
+			}
+			return true;
+		}
+		// ERROR_ACCESS_DENIED: another process owns this name.
+		if (error != ERROR_ACCESS_DENIED && error != ERROR_PIPE_BUSY) {
+			std::cerr << "IPC: Failed to create pipe " << socket_path << ": error " << error << std::endl;
+			return false;
+		}
+	}
+	std::cerr << "IPC: Could not find available pipe name after 10 attempts" << std::endl;
+	return false;
+}
+#else
+static bool OpenListener()
 {
 	// Try to find an available socket path
 	// First, try the default path
@@ -3163,7 +4154,9 @@ void Amiberry::IPC::IPCSetup()
 
 	// Check if existing socket is stale (from a crashed instance)
 	if (is_socket_stale(socket_path)) {
-		std::cout << "IPC: Removing stale socket at " << socket_path << std::endl;
+		if (!currprefs.ipc_disable_logging) {
+			std::cout << "IPC: Removing stale socket at " << socket_path << std::endl;
+		}
 		unlink(socket_path.c_str());
 	}
 
@@ -3171,7 +4164,7 @@ void Amiberry::IPC::IPCSetup()
 	server_socket = socket(AF_UNIX, SOCK_STREAM, 0);
 	if (server_socket < 0) {
 		std::cerr << "IPC: Failed to create socket: " << strerror(errno) << std::endl;
-		return;
+		return false;
 	}
 
 	// Set non-blocking
@@ -3189,7 +4182,9 @@ void Amiberry::IPC::IPCSetup()
 
 			// Check for stale socket at this path too
 			if (is_socket_stale(socket_path)) {
-				std::cout << "IPC: Removing stale socket at " << socket_path << std::endl;
+				if (!currprefs.ipc_disable_logging) {
+					std::cout << "IPC: Removing stale socket at " << socket_path << std::endl;
+				}
 				unlink(socket_path.c_str());
 			}
 		}
@@ -3200,7 +4195,8 @@ void Amiberry::IPC::IPCSetup()
 
 		if (::bind(server_socket, (struct sockaddr*)&addr, sizeof(addr)) == 0) {
 			bound = true;
-			if (instance > 0) {
+			socket_instance = instance;
+			if (instance > 0 && !currprefs.ipc_disable_logging) {
 				std::cout << "IPC: Default socket in use, using instance " << instance << std::endl;
 			}
 			break;
@@ -3211,7 +4207,7 @@ void Amiberry::IPC::IPCSetup()
 			std::cerr << "IPC: Failed to bind socket: " << strerror(errno) << std::endl;
 			close(server_socket);
 			server_socket = -1;
-			return;
+			return false;
 		}
 	}
 
@@ -3219,15 +4215,24 @@ void Amiberry::IPC::IPCSetup()
 		std::cerr << "IPC: Could not find available socket path after 10 attempts" << std::endl;
 		close(server_socket);
 		server_socket = -1;
-		return;
+		return false;
 	}
 
 	// Listen
-	if (listen(server_socket, 5) < 0) {
+	if (listen(server_socket, SOMAXCONN) < 0) {
 		std::cerr << "IPC: Failed to listen on socket: " << strerror(errno) << std::endl;
 		close(server_socket);
 		server_socket = -1;
 		unlink(socket_path.c_str());
+		return false;
+	}
+	return true;
+}
+#endif
+
+void Amiberry::IPC::IPCSetup()
+{
+	if (!OpenListener()) {
 		return;
 	}
 
@@ -3235,7 +4240,9 @@ void Amiberry::IPC::IPCSetup()
 	InitHandlers();
 
 	ipc_active = true;
-	std::cout << "IPC: Listening on " << socket_path << std::endl;
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Listening on " << socket_path << std::endl;
+	}
 
 	// Register cleanup
 	atexit(Amiberry::IPC::IPCCleanUp);
@@ -3243,6 +4250,17 @@ void Amiberry::IPC::IPCSetup()
 
 void Amiberry::IPC::IPCCleanUp()
 {
+	for (auto& client : ipc_clients) {
+		CloseClient(client);
+	}
+	ipc_clients.clear();
+
+#ifdef _WIN32
+	pipe_listener.reset();
+	LocalFree(pipe_security);
+	pipe_security = nullptr;
+	socket_path.clear();
+#else
 	if (server_socket >= 0) {
 		close(server_socket);
 		server_socket = -1;
@@ -3252,6 +4270,7 @@ void Amiberry::IPC::IPCCleanUp()
 		unlink(socket_path.c_str());
 		socket_path.clear();
 	}
+#endif
 
 	ipc_active = false;
 }
@@ -3261,23 +4280,84 @@ void Amiberry::IPC::IPCHandle()
 	std::unique_lock<std::mutex> lock(ipc_handle_mutex, std::try_to_lock);
 	if (!lock.owns_lock()) return;
 
+#ifdef _WIN32
+	if (!ipc_active) return;
+	if (!pipe_listener) {
+		// Creating the next instance failed earlier; try again.
+		RestartPipeListener();
+	}
+#else
 	if (server_socket < 0) return;
+#endif
 
-	// Check for incoming connections (non-blocking)
-	struct pollfd pfd{};
-	pfd.fd = server_socket;
-	pfd.events = POLLIN;
+	using clock = std::chrono::steady_clock;
+	const auto started = clock::now();
+	auto last_activity = started;
+	bool active = false;
+	IPCReadyFlags ready{};
 
-	int ret = poll(&pfd, 1, 0); // Non-blocking
-	if (ret > 0 && (pfd.revents & POLLIN)) {
-		struct sockaddr_un client_addr{};
-		socklen_t client_len = sizeof(client_addr);
+	while (!ipc_quit_requested) {
+		// Without activity, only take what is already waiting. After a request
+		// or a new connection, wait a little for the next request.
+		const auto hard_deadline = started + IPC_MAX_SERVICE_TIME;
+		auto deadline = hard_deadline;
+		if (active) {
+			deadline = std::min(deadline, last_activity + IPC_FOLLOWUP_WAIT);
+		}
+		const auto now = clock::now();
+		if (now >= deadline) {
+			break;
+		}
 
-		int client_socket = accept(server_socket, (struct sockaddr*)&client_addr, &client_len);
-		if (client_socket >= 0) {
-			HandleClient(client_socket);
+		const bool can_accept = ipc_clients.size() < IPC_MAX_CLIENTS;
+		bool backlog = false;
+		for (const auto& client : ipc_clients) {
+			backlog = backlog || HasBacklog(client);
+		}
+
+		// Requests left over from an earlier pass are answered without waiting.
+		const int timeout_ms = active && !backlog
+			? static_cast<int>(std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count())
+			: 0;
+		bool accept_ready = false;
+		const int ret = WaitForActivity(can_accept, timeout_ms, accept_ready, ready);
+		if (ret < 0 || (ret == 0 && !backlog)) {
+			break;
+		}
+
+		bool progressed = false;
+		const size_t waited_on = ipc_clients.size();
+		for (size_t i = 0; i < waited_on && !ipc_quit_requested; ++i) {
+			IPCClient& client = ipc_clients[i];
+			if ((ready[i] || HasBacklog(client))
+				&& ServiceClient(client, hard_deadline)) {
+				progressed = true;
+			}
+		}
+		ipc_clients.erase(
+			std::remove_if(ipc_clients.begin(), ipc_clients.end(),
+				[](const IPCClient& client) { return !ConnIsOpen(client); }),
+			ipc_clients.end());
+
+		if (can_accept && accept_ready && !ipc_quit_requested && AcceptClients()) {
+			progressed = true;
+		}
+
+		if (progressed) {
+			active = true;
+			last_activity = clock::now();
 		}
 	}
+
+	if (ipc_quit_requested) {
+		ipc_quit_requested = false;
+		uae_quit();
+	}
+}
+
+int Amiberry::IPC::IPCInstance()
+{
+	return ipc_active ? socket_instance : 0;
 }
 
 bool Amiberry::IPC::IPCIsActive()

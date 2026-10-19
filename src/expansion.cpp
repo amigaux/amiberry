@@ -1052,28 +1052,28 @@ addrbank romboardmem_bank[MAX_ROM_BOARDS] =
 	{
 		romboardmem0_lget, romboardmem0_wget, romboardmem0_bget,
 		empty_put, empty_put, empty_put,
-		romboardmem0_xlate, romboardmem0_check, NULL, _T("*"), _T("ROM board"),
+		romboardmem0_xlate, romboardmem0_check, NULL, _T("*"), _T("Custom ROM board #1"),
 		romboardmem0_lget, romboardmem0_wget,
 		ABFLAG_ROM | ABFLAG_THREADSAFE | ABFLAG_CACHE_ENABLE_ALL | ABFLAG_DIRECTACCESS, 0, 0
 	},
 	{
 		romboardmem1_lget, romboardmem1_wget, romboardmem1_bget,
 		empty_put, empty_put, empty_put,
-		romboardmem1_xlate, romboardmem1_check, NULL, _T("*"), _T("ROM board"),
+		romboardmem1_xlate, romboardmem1_check, NULL, _T("*"), _T("Custom ROM board #2"),
 		romboardmem1_lget, romboardmem1_wget,
 		ABFLAG_ROM | ABFLAG_THREADSAFE | ABFLAG_CACHE_ENABLE_ALL | ABFLAG_DIRECTACCESS, 0, 0
 	},
 	{
 		romboardmem2_lget, romboardmem2_wget, romboardmem2_bget,
 		empty_put, empty_put, empty_put,
-		romboardmem2_xlate, romboardmem2_check, NULL, _T("*"), _T("ROM board"),
+		romboardmem2_xlate, romboardmem2_check, NULL, _T("*"), _T("Custom ROM board #3"),
 		romboardmem2_lget, romboardmem2_wget,
 		ABFLAG_ROM | ABFLAG_THREADSAFE | ABFLAG_CACHE_ENABLE_ALL | ABFLAG_DIRECTACCESS, 0, 0
 	},
 	{
 		romboardmem3_lget, romboardmem3_wget, romboardmem3_bget,
 		empty_put, empty_put, empty_put,
-		romboardmem3_xlate, romboardmem3_check, NULL, _T("*"), _T("ROM board"),
+		romboardmem3_xlate, romboardmem3_check, NULL, _T("*"), _T("Custom ROM board #4"),
 		romboardmem3_lget, romboardmem3_wget,
 		ABFLAG_ROM | ABFLAG_THREADSAFE | ABFLAG_CACHE_ENABLE_ALL | ABFLAG_DIRECTACCESS, 0, 0
 	}
@@ -2381,11 +2381,13 @@ static void allocate_expamem (void)
 	struct rtgboardconfig *rbc = &currprefs.rtgboards[0];
 	if (gfxmem_banks[0]->reserved_size != rbc->rtgmem_size) {
 		mapped_free (gfxmem_banks[0]);
-		// Hardware boards can own VRAM outside this bank (e.g. ZZ9000/A2410).
-		if (rbc->rtgmem_type < GFXBOARD_HARDWARE) {
+		if (rbc->rtgmem_type < GFXBOARD_HARDWARE)
 			mapped_malloc_dynamic (&rbc->rtgmem_size, &changed_prefs.rtgboards[0].rtgmem_size, gfxmem_banks[0], 1, NULL);
+		// These framebuffer boards allocate private VRAM, so this bank stays empty.
+		// Configuration changes are handled by init_shm() before memory_reset().
+		if (rbc->rtgmem_type != GFXBOARD_ID_ZZ9000_Z2 && rbc->rtgmem_type != GFXBOARD_ID_ZZ9000_Z3 &&
+			rbc->rtgmem_type != GFXBOARD_ID_HARLEQUIN && rbc->rtgmem_type != GFXBOARD_ID_RAINBOWII)
 			memory_hardreset (1);
-		}
 	}
 #endif
 

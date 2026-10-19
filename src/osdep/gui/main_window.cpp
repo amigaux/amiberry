@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <array>
 #include <nlohmann/json.hpp>
+#include <cfloat>
 #include <SDL3_image/SDL_image.h>
 #include <dpi_handler.hpp>
 #include <unordered_map>
@@ -50,6 +51,7 @@
 #ifdef USE_OPENGL
 #include "imgui_impl_opengl3.h"
 #include <SDL3/SDL_opengl.h>
+#include "gl_platform.h"
 #endif
 #ifdef USE_VULKAN
 #include "imgui_impl_vulkan.h"
@@ -80,6 +82,10 @@ static bool touch_scrolling = false;
 static bool touch_scroll_on_widget = false;  // true when finger-down landed on an active ImGui widget (e.g. scrollbar)
 static float touch_scroll_accum = 0.0f;
 static SDL_FingerID touch_scroll_finger = 0;
+#if defined(__ANDROID__) && defined(USE_IMGUI)
+// SDL leaves its synthesized touch mouse at the last contact position after release.
+static bool clear_touch_hover_next_frame = false;
+#endif
 
 static TCHAR startup_title[MAX_STARTUP_TITLE] = _T("");
 static TCHAR startup_message[MAX_STARTUP_MESSAGE] = _T("");
@@ -1032,6 +1038,17 @@ void AmigaCircularBevel(const ImVec2 center, const float radius, const bool rece
 	draw_list->PathStroke(col_bottom_right, 0, 1.0f);
 }
 
+void RenderFloppyDriveResetNotice()
+{
+	if (!emulating)
+		return;
+
+	ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.6f, 0.2f, 1.0f));
+	ImGui::TextWrapped(ICON_FA_CIRCLE_INFO " Changes to connected floppy drives require resetting the emulated Amiga before AmigaOS can detect them.");
+	ImGui::PopStyleColor();
+	ImGui::Spacing();
+}
+
 static bool g_groupbox_collapsed = false;
 static bool g_groupbox_collapsible = false;
 
@@ -1732,13 +1749,11 @@ void amiberry_gui_init()
 		SDL_GLContext ctx = gl_renderer ? gl_renderer->get_gl_context() : nullptr;
 		SDL_GL_MakeCurrent(mon->gui_window, ctx);
 		ImGui_ImplSDL3_InitForOpenGL(mon->gui_window, ctx);
-		// Pass nullptr so the backend auto-picks "#version 300 es" when
-		// IMGUI_IMPL_OPENGL_ES3 is defined (Pi/GLES build) and "#version 130"
-		// on desktop GL. A desktop build whose GL context fell back to the
-		// runtime GLES tier (ladder modes 4/5) also needs the ES version
-		// string — the desktop default does not compile on a GLES context.
-		ImGui_ImplOpenGL3_Init(
-			get_gl_capabilities().is_gles ? "#version 300 es" : nullptr);
+		// Pick the GLSL version from the context the ladder actually
+		// obtained: desktop GL 2.x (e.g. Raspberry Pi vc4 via KMSDRM) needs
+		// "#version 120" — the backend's "#version 130" default does not
+		// compile there and aborts the GUI. GLES tiers get their ES string.
+		ImGui_ImplOpenGL3_Init(get_imgui_glsl_version());
 	} else
 #endif
 	{
@@ -2076,8 +2091,24 @@ void run_gui()
 				continue;
 			}
 
+#ifdef __ANDROID__
+			// SDL sends no motion for a second tap on the same spot, so restore
+			// the position that was cleared after the previous touch release.
+			if (gui_event.type == SDL_EVENT_MOUSE_BUTTON_DOWN
+				&& gui_event.button.which == SDL_TOUCH_MOUSEID)
+				ImGui::GetIO().AddMousePosEvent(gui_event.button.x, gui_event.button.y);
+#endif
+
 			// Make sure ImGui sees all unconsumed events
 			ImGui_ImplSDL3_ProcessEvent(&gui_event);
+
+#ifdef __ANDROID__
+			if ((gui_event.type == SDL_EVENT_MOUSE_BUTTON_UP
+				&& gui_event.button.which == SDL_TOUCH_MOUSEID)
+				|| gui_event.type == SDL_EVENT_FINGER_UP
+				|| gui_event.type == SDL_EVENT_FINGER_CANCELED)
+				clear_touch_hover_next_frame = true;
+#endif
 
 			if (gui_event.type == SDL_EVENT_QUIT)	{
 				uae_quit();
@@ -2119,6 +2150,9 @@ void run_gui()
 				|| gui_event.type == SDL_EVENT_JOYSTICK_REMOVED) {
 				handle_joy_device_event(gui_event.jdevice.which,
 					gui_event.type == SDL_EVENT_JOYSTICK_REMOVED);
+			}
+			else if (gui_event.type == SDL_EVENT_KEYBOARD_ADDED) {
+				install_fault_signal_handlers();
 			}
 			else if (gui_event.type == SDL_EVENT_WINDOW_MOVED
 				&& gui_event.window.windowID == SDL_GetWindowID(mon->gui_window)) {
@@ -2253,6 +2287,15 @@ void run_gui()
 
 		ImGui::NewFrame();
 
+#ifdef __ANDROID__
+		// Queue the leave after this frame has consumed the touch release, so the
+		// click still activates its target before its hover state is cleared.
+		if (clear_touch_hover_next_frame) {
+			ImGui::GetIO().AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+			clear_touch_hover_next_frame = false;
+		}
+#endif
+
 		// Update GUI window title with config name and dirty indicator
 		update_gui_window_title(mon->gui_window);
 
@@ -2332,13 +2375,13 @@ void run_gui()
 
 		struct SidebarGroup { int first_index; const char* label; const char* key; };
 		static const SidebarGroup sidebar_groups[] = {
-			{ 0,  "General",    "General" },
-			{ 5,  "Hardware",   "Hardware" },
-			{ 10, "Storage",    "Storage" },
-			{ 12, "Expansion",  "Expansion" },
-			{ 15, "Output",     "Output" },
-			{ 18, "Input / IO", "InputIO" },
-			{ 21, "Utility",    "Utility" },
+		{ 0,  "General",    "General" },
+		{ 6,  "Hardware",   "Hardware" },
+		{ 11, "Storage",    "Storage" },
+		{ 13, "Expansion",  "Expansion" },
+		{ 16, "Output",     "Output" },
+		{ 19, "Input / IO", "InputIO" },
+		{ 23, "Utility",    "Utility" },
 		};
 		constexpr int num_groups = sizeof(sidebar_groups) / sizeof(sidebar_groups[0]);
 		int next_group = 0;
@@ -2965,6 +3008,10 @@ void run_gui()
         }
 
 		ImGui::End();
+
+		// Runtime requests, such as replacing a missing floppy referenced by a
+		// restored state, must be rendered independently of the active panel.
+		FloppyRecoveryDialog_Render();
 
 		// Pop touch-scrolling hover suppression colors
 		if (touch_scrolling) {

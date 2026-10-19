@@ -29,6 +29,8 @@ class ConfigParserTest {
 		assertEquals(68000, result.settings.cpuModel)
 		assertEquals("ocs", result.settings.chipset)
 		assertEquals(1, result.settings.chipRam)
+		// Must match the core default (cfgfile.cpp), or saving rewrites a missing key to a lower level.
+		assertEquals("full", result.settings.collisionLevel)
 		assertTrue(result.unknownLines.isEmpty())
 		assertEquals("", result.description)
 	}
@@ -190,6 +192,7 @@ class ConfigParserTest {
 		val file = writeConfig("""
 			sound_output=normal
 			sound_frequency=48000
+			sound_max_buff=16384
 			sound_channels=mono
 		""".trimIndent())
 		val result = ConfigParser.parse(file)
@@ -197,6 +200,7 @@ class ConfigParserTest {
 
 		assertEquals("normal", s.soundOutput)
 		assertEquals(48000, s.soundFreq)
+		assertEquals(16384, s.soundBuffer)
 		assertEquals("mono", s.soundChannels)
 	}
 
@@ -278,7 +282,7 @@ class ConfigParserTest {
 		// android_joyport1 takes priority over joyport1
 		assertEquals("onscreen_joy", s.joyport1)
 		assertTrue(s.onScreenJoystick)
-		assertFalse(s.onScreenKeyboard)
+		assertFalse(s.onScreenKeyboardButton)
 	}
 
 	@Test
@@ -297,6 +301,18 @@ class ConfigParserTest {
 	}
 
 	@Test
+	fun `parse input ignores unparsable analog mouse speed key and keeps default`() {
+		val file = writeConfig("""
+			input.joymouse_speed_analog=invalid
+		""".trimIndent())
+		val result = ConfigParser.parse(file)
+
+		assertEquals(25, result.settings.analogMouseSpeed)
+		assertTrue("input.joymouse_speed_analog" in result.explicitKeys)
+		assertTrue(result.unknownLines.none { it.trimStart().startsWith("input.joymouse_speed_analog=") })
+	}
+
+	@Test
 	fun `parse input uses native vkbd key before default osk`() {
 		val file = writeConfig("""
 			amiberry.vkbd_enabled=true
@@ -304,7 +320,7 @@ class ConfigParserTest {
 		""".trimIndent())
 		val result = ConfigParser.parse(file)
 
-		assertTrue(result.settings.onScreenKeyboard)
+		assertTrue(result.settings.onScreenKeyboardButton)
 		assertTrue(result.unknownLines.isEmpty())
 	}
 
@@ -313,7 +329,7 @@ class ConfigParserTest {
 		val file = writeConfig("amiberry.vkbd_enabled=false")
 		val result = ConfigParser.parse(file)
 
-		assertFalse(result.settings.onScreenKeyboard)
+		assertFalse(result.settings.onScreenKeyboardButton)
 		assertTrue(result.unknownLines.isEmpty())
 	}
 

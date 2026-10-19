@@ -24,7 +24,7 @@ endif ()
 
 if (USE_IPC_SOCKET)
     target_compile_definitions(${PROJECT_NAME} PRIVATE USE_IPC_SOCKET)
-    message(STATUS "Unix socket IPC enabled")
+    message(STATUS "IPC control socket enabled")
 endif ()
 
 if (USE_OPENGL)
@@ -85,6 +85,75 @@ endif()
 target_compile_definitions(${PROJECT_NAME} PRIVATE USE_SDL3)
 message(STATUS "Using SDL3")
 
+if(USE_VIDEOGRAB)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE VIDEOGRAB)
+    message(STATUS "Genlock video/camera input enabled")
+endif()
+
+if(USE_FFMPEG)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(FFMPEG QUIET IMPORTED_TARGET
+            libavformat>=59.27
+            libavcodec>=59.37
+            libavutil>=57.28
+            libswscale>=6.7
+            libswresample>=4.7
+        )
+    endif()
+
+    if(TARGET PkgConfig::FFMPEG)
+        target_compile_definitions(${PROJECT_NAME} PRIVATE AMIBERRY_WITH_FFMPEG)
+        target_link_libraries(${PROJECT_NAME} PRIVATE PkgConfig::FFMPEG)
+        set(AMIBERRY_WITH_FFMPEG ON)
+        message(STATUS "FFmpeg 5.1+ media decoding enabled")
+    else()
+        find_package(FFMPEG QUIET)
+        if(FFMPEG_FOUND
+            AND FFMPEG_libavformat_VERSION VERSION_GREATER_EQUAL "59.27"
+            AND FFMPEG_libavcodec_VERSION VERSION_GREATER_EQUAL "59.37"
+            AND FFMPEG_libavutil_VERSION VERSION_GREATER_EQUAL "57.28"
+            AND FFMPEG_libswscale_VERSION VERSION_GREATER_EQUAL "6.7"
+            AND FFMPEG_libswresample_VERSION VERSION_GREATER_EQUAL "4.7")
+            target_compile_definitions(${PROJECT_NAME} PRIVATE AMIBERRY_WITH_FFMPEG)
+            target_include_directories(${PROJECT_NAME} PRIVATE ${FFMPEG_INCLUDE_DIRS})
+            target_link_libraries(${PROJECT_NAME} PRIVATE ${FFMPEG_LIBRARIES})
+            set(AMIBERRY_WITH_FFMPEG ON)
+            message(STATUS "FFmpeg 5.1+ media decoding enabled")
+        else()
+            message(STATUS "FFmpeg 5.1+ development libraries not found; FFmpeg media decoding disabled")
+        endif()
+    endif()
+else()
+    message(STATUS "FFmpeg media decoding disabled")
+endif()
+
+if(USE_WEBP)
+    find_package(WebP CONFIG QUIET)
+    if(TARGET WebP::webp AND TARGET WebP::webpdemux)
+        target_compile_definitions(${PROJECT_NAME} PRIVATE AMIBERRY_WITH_WEBP)
+        target_link_libraries(${PROJECT_NAME} PRIVATE WebP::webp WebP::webpdemux)
+        set(AMIBERRY_WITH_WEBP ON)
+        message(STATUS "libwebp still and animated WebP decoding enabled")
+    else()
+        find_package(PkgConfig QUIET)
+        if(PkgConfig_FOUND)
+            pkg_check_modules(WEBP QUIET IMPORTED_TARGET libwebp libwebpdemux)
+        endif()
+
+        if(TARGET PkgConfig::WEBP)
+            target_compile_definitions(${PROJECT_NAME} PRIVATE AMIBERRY_WITH_WEBP)
+            target_link_libraries(${PROJECT_NAME} PRIVATE PkgConfig::WEBP)
+            set(AMIBERRY_WITH_WEBP ON)
+            message(STATUS "libwebp still and animated WebP decoding enabled")
+        else()
+            message(STATUS "libwebp and libwebpdemux development libraries not found; WebP decoding disabled")
+        endif()
+    endif()
+else()
+    message(STATUS "WebP decoding disabled")
+endif()
+
 if(ANDROID)
     include(FetchContent)
 
@@ -105,12 +174,12 @@ if(ANDROID)
     FetchContent_Declare(
         sdl3
         GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
-        GIT_TAG        release-3.4.14
+        GIT_TAG        release-3.4.16
     )
     FetchContent_Declare(
         sdl3_image
         GIT_REPOSITORY https://github.com/libsdl-org/SDL_image.git
-        GIT_TAG        release-3.4.4
+        GIT_TAG        release-3.4.6
     )
     set(SDLIMAGE_AVIF OFF CACHE BOOL "Disable AVIF support in Android vendored SDL_image" FORCE)
     set(SDLIMAGE_PNG_LIBPNG OFF CACHE BOOL "Use SDL's PNG helpers instead of SDL_image's vendored libpng on Android" FORCE)
@@ -670,6 +739,25 @@ if(TARGET CURL::libcurl)
 elseif(CURL_FOUND)
     target_link_libraries(${PROJECT_NAME} PRIVATE ${CURL_LIBRARIES})
     target_compile_definitions(${PROJECT_NAME} PRIVATE AMIBERRY_HAS_CURL)
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(NOT CURL_CONFIG_EXECUTABLE)
+        find_program(CURL_CONFIG_EXECUTABLE NAMES curl-config)
+    endif()
+    if(CURL_CONFIG_EXECUTABLE)
+        execute_process(
+            COMMAND "${CURL_CONFIG_EXECUTABLE}" --ca
+            RESULT_VARIABLE AMIBERRY_CURL_CONFIG_RESULT
+            OUTPUT_VARIABLE AMIBERRY_CURL_CA_BUNDLE
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+        )
+        if(AMIBERRY_CURL_CONFIG_RESULT EQUAL 0
+                AND IS_ABSOLUTE "${AMIBERRY_CURL_CA_BUNDLE}")
+            target_compile_definitions(${PROJECT_NAME} PRIVATE
+                    AMIBERRY_CURL_CA_BUNDLE="${AMIBERRY_CURL_CA_BUNDLE}")
+        endif()
+    endif()
 endif()
 
 if (NOT ANDROID AND NOT WIN32)

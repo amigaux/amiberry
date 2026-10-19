@@ -2032,6 +2032,7 @@ static uaecptr mmu030_put_atc_generic(uaecptr addr, int l, uae_u32 fc, int flags
         return 0;
     }
 
+	mmu030_cache_state = mmu030.atc[l].physical.cache_inhibit;
 	mmu030_add_data_write_cache(addr, physical_addr, fc);
 
 	return physical_addr + page_index;
@@ -2052,6 +2053,7 @@ static uae_u32 mmu030_get_atc_generic(uaecptr addr, int l, uae_u32 fc, int flags
         return 0;
     }
 
+	mmu030_cache_state = mmu030.atc[l].physical.cache_inhibit;
 	mmu030_add_data_read_cache(addr, physical_addr, fc);
 
 	return physical_addr + page_index;
@@ -3415,6 +3417,15 @@ void m68k_do_rte_mmu030c (uaecptr a7)
 		regs.prefetch020[1] = stagesbc >> 16;
 		regs.prefetch020[0] = oc >> 16;
 		mmu030_opcode_stageb = (uae_u16)oc;
+		// The pending write is replayed below and can fault again (an
+		// unaligned write whose second half lands in a page the handler
+		// did not map). The frame built for that fault stores regs.irc as
+		// the opcode of the instruction to resume, so it must hold the
+		// stage B opcode from this frame and not this RTE's own opcode:
+		// otherwise the handler's RTE resumes by executing an RTE at the
+		// faulted instruction's PC, on a stack without a frame.
+		regs.irc = (uae_u16)oc;
+		mmu030_opcode = -1;
 
 		mmu030_data_buffer_out = mmu030_data_buffer_out_v;
 		mmu030_state[0] = 0;

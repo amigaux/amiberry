@@ -175,11 +175,12 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 			joyport0 = previousSettings.joyport0,
 			joyport1 = previousSettings.joyport1,
 			onScreenJoystick = previousSettings.onScreenJoystick,
-			onScreenKeyboard = previousSettings.onScreenKeyboard,
+			onScreenKeyboardButton = previousSettings.onScreenKeyboardButton,
 			onScreenKeyboardNumpad = previousSettings.onScreenKeyboardNumpad,
 			onScreenKeyboardToggle = previousSettings.onScreenKeyboardToggle,
 			joyport0MouseMap = previousSettings.joyport0MouseMap,
-			joyport1MouseMap = previousSettings.joyport1MouseMap
+			joyport1MouseMap = previousSettings.joyport1MouseMap,
+			analogMouseSpeed = previousSettings.analogMouseSpeed
 		)
 		applyConstrainedSettings(newSettings, publishNotices = true)
 		appPreferences.saveAndroidControls(settings)

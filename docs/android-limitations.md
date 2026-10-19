@@ -2,27 +2,23 @@
 
 The Android version of Amiberry has some differences from the desktop (Linux/macOS/Windows) builds due to platform constraints.
 
+The Android version is currently in Closed Testing on Google Play, available only to Ko-fi members. For availability, setup, touch controls, and the launcher, see the [Android wiki page](https://github.com/BlitterStudio/amiberry/wiki/Android).
+
 ## Disabled Features
 
-### Serial Port Emulation
-Serial port support is excluded on Android. The host serial device APIs are not available.
+These build options are forced off for Android in `CMakeLists.txt`:
 
-### Network Stack (bsdsocket)
-TCP/IP emulation via bsdsocket is not available. The SLIRP network stack and direct socket emulation are disabled.
+- **CD32 Full Motion Video** — the MPEG decoder (`USE_LIBMPEG2`) is not built.
+- **MP3 decoding** — `USE_MPG123` is off, so MP3 audio tracks in CUE images and the ZZ9000 MP3/MHI decoders are unavailable.
+- **Genlock video, camera input, and ZZ9000 FFmpeg/WebP codecs** — `USE_VIDEOGRAB`, `USE_FFMPEG`, and `USE_WEBP` are off.
+- **uaenet** — the pcap and TAP backends are not available. The built-in SLIRP stack and `bsdsocket.library` emulation are still included.
+- **PowerPC** — `USE_PPC` and the QEMU-UAE plugin loader (`USE_QEMU_PPC`) are off.
+- **D-Bus, IPC socket, and GPIO LEDs** — `USE_DBUS`, `USE_IPC_SOCKET`, and `USE_GPIOD` are off.
 
-### CRT Shader Effects
-Six CRT shader effects are disabled on Android due to GPU performance constraints:
-- CRT Lottes
-- CRT Hyllian
-- CRT Caligari
-- CRT Easymode Halation
-- CRT Guest Advanced
-- CRT NewPixie
+MIDI is built with PortMidi's null backend, so no host MIDI devices are available. Portable mode and the built-in updater are not offered on Android; updates come through Google Play.
 
-The remaining shader effects (scanlines, aperture grille, etc.) work normally.
-
-### Fast Memory Mapping (natmem)
-The native memory mapping optimization used on desktop platforms is disabled on Android. This means the JIT compiler uses a different, slightly slower memory access path. This is necessary to avoid out-of-memory issues with Android's virtual memory management.
+### Shaders
+The Android launcher's **Native Shader** list offers the built-in shaders (`none`, `tv`, `pc`, `lite`, `1084`) plus any `.glslp` presets and top-level `.glsl` files found in `Visuals/Shaders`. The built-in CRT effect switches to lighter shader and blur variants on mobile GPUs.
 
 ### FPU Signaling NaN Detection
 Hardware-based signaling NaN (SNAN) detection is disabled. This is a platform-independent limitation but particularly affects Android due to the ARM64 FPU behavior.
@@ -37,7 +33,7 @@ The Android build supports:
 
 ## Storage
 
-Amiberry requests the `MANAGE_EXTERNAL_STORAGE` permission to access ROM images, disk images, and game archives in user-chosen directories. If denied, the app operates within its scoped storage directory at:
+Amiberry can use the `MANAGE_EXTERNAL_STORAGE` (All Files Access) permission to access ROM images, disk images, and game archives in user-chosen directories. It is not requested at startup. On Android 11 and newer, the launcher shows a **Limited file access** banner with a **Grant Access** button that opens the system permission screen. Without the permission, the app works within its scoped storage directory, and imports through the system file picker still copy files there:
 
 ```
 /storage/emulated/0/Android/data/com.blitterstudio.amiberry/files/
@@ -51,11 +47,18 @@ Amiberry requests the `MANAGE_EXTERNAL_STORAGE` permission to access ROM images,
 
 ## On-Screen Keyboard Controls
 
-The Input settings provide an on-screen keyboard toggle binding. **Default** uses the native default binding; **Disabled** leaves the button available to the game. Saved configurations preserve Default, Disabled, and explicit button selections independently of remembered settings. Older configurations without a toggle setting still inherit the remembered selection.
+The on-screen keyboard has two independent ways to open it:
+
+- **On-Screen Keyboard Button** shows the green **KB** touch button on the on-screen joystick (`amiberry.vkbd_touch_button`). It only appears while the on-screen joystick is shown.
+- **On-Screen Keyboard Toggle Button** picks the controller button that opens and closes the keyboard. **Default** uses the native default binding; **None (disabled)** leaves the button available to the game.
+
+Turning the KB button off keeps the gamepad toggle working, so a TV or other gamepad-only device can hide all touch controls and still type. The keyboard is off entirely only when the KB button is off and the toggle is **None (disabled)**. A gamepad connected at startup hides the on-screen joystick but leaves the keyboard available.
+
+Saved configurations preserve Default, None and explicit button selections independently of remembered settings. Older configurations without a toggle setting still inherit the remembered selection. Configurations and remembered settings from older versions that had the keyboard switched off load with the KB button off and the toggle set to None.
 
 While the keyboard is open, the D-pad or left stick moves focus, South presses the focused key, and East closes the keyboard. Focus stays fixed while South is held. Opening the emulator GUI closes the keyboard so controller releases consumed by the GUI cannot leave stale keyboard holds when emulation resumes.
 
-A WHDLoad sidecar configuration's explicit toggle setting takes precedence. If the sidecar omits it, the launcher's selected binding is retained.
+A WHDLoad sidecar configuration's explicit keyboard settings take precedence. If the sidecar omits them, the launcher's KB button and toggle selections are retained.
 
 ## Desktop-Style Use on ChromeOS
 

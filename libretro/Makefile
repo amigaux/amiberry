@@ -228,6 +228,7 @@ INCFLAGS += -I$(AMIBERRY_DIR)/external/floppybridge/src
 INCFLAGS += -I$(LIBRETRO_DIR)
 INCFLAGS += -I$(LIBCO_DIR)
 INCFLAGS += -I$(LIBRETRO_COMMON)/include
+INCFLAGS += -I$(AMIBERRY_DIR)/external/imgui
 
 ZLIB_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags zlib 2>/dev/null)
 ZLIB_LIBS ?= $(shell $(PKG_CONFIG) --libs zlib 2>/dev/null)
@@ -248,7 +249,9 @@ endif
 
 ifneq (,$(findstring android,$(platform)))
 # bionic keeps pthread and forkpty in libc; only the log sink is separate.
-LDFLAGS += -ldl -lm -llog
+# NDK clang++ links libc++_shared by default, and RetroArch does not ship
+# that library alongside downloaded cores, so link libc++ statically.
+LDFLAGS += -ldl -lm -llog -static-libstdc++
 endif
 
 ifeq ($(platform), osx)
@@ -324,9 +327,18 @@ SOURCES_CORE := $(AMIBERRY_DIR)/src/a2065.cpp \
                $(AMIBERRY_DIR)/src/softfloat/softfloat_fpsp.cpp \
                $(AMIBERRY_DIR)/src/framebufferboards.cpp \
                $(AMIBERRY_DIR)/src/zz9000.cpp \
+               $(AMIBERRY_DIR)/src/zz9000_sdk.cpp \
+               $(AMIBERRY_DIR)/src/zz9000_sdk_audio_codec.cpp \
+               $(AMIBERRY_DIR)/src/zz9000_sdk_webp.cpp \
+               $(AMIBERRY_DIR)/src/zz9000_sdk_media_av.cpp \
+               $(AMIBERRY_DIR)/src/zz9000_sdk_console.cpp \
                $(AMIBERRY_DIR)/src/fsdb.cpp \
                $(AMIBERRY_DIR)/src/fsusage.cpp \
                $(AMIBERRY_DIR)/src/gayle.cpp \
+               $(AMIBERRY_DIR)/src/gdb_monitor.cpp \
+               $(AMIBERRY_DIR)/src/gdb_protocol.cpp \
+               $(AMIBERRY_DIR)/src/gdb_server.cpp \
+               $(AMIBERRY_DIR)/src/gdb_target.cpp \
                $(AMIBERRY_DIR)/src/gfxboard.cpp \
                $(AMIBERRY_DIR)/src/gfxlib.cpp \
                $(AMIBERRY_DIR)/src/gfxutil.cpp \
@@ -383,6 +395,7 @@ SOURCES_OSDEP := $(LIBRETRO_DIR)/libretro.cpp \
                 $(LIBRETRO_DIR)/sdl_stub.cpp \
                 $(LIBRETRO_DIR)/libretro_gui_stubs.cpp \
                 $(AMIBERRY_DIR)/src/osdep/amiberry.cpp \
+                $(AMIBERRY_DIR)/src/osdep/amiberry_curl.cpp \
                 $(AMIBERRY_DIR)/src/osdep/perf_monitor.cpp \
                 $(AMIBERRY_DIR)/src/osdep/amiberry_adpf.cpp \
                 $(AMIBERRY_DIR)/src/osdep/host_detect.cpp \
@@ -390,9 +403,14 @@ SOURCES_OSDEP := $(LIBRETRO_DIR)/libretro.cpp \
                 $(AMIBERRY_DIR)/src/osdep/gfx_window.cpp \
                 $(AMIBERRY_DIR)/src/osdep/gfx_colors.cpp \
                 $(AMIBERRY_DIR)/src/osdep/gfx_prefs_check.cpp \
+                $(AMIBERRY_DIR)/src/osdep/imgui_osk.cpp \
                 $(AMIBERRY_DIR)/src/osdep/display_modes.cpp \
                 $(AMIBERRY_DIR)/src/osdep/renderer_factory.cpp \
                 $(AMIBERRY_DIR)/src/osdep/sdl_renderer.cpp \
+                $(AMIBERRY_DIR)/src/osdep/service_transport.cpp \
+                $(AMIBERRY_DIR)/src/osdep/minigl_display.cpp \
+                $(AMIBERRY_DIR)/src/osdep/dmabuf_surface.cpp \
+                $(AMIBERRY_DIR)/src/osdep/gl_context_ladder.cpp \
                 $(AMIBERRY_DIR)/src/osdep/amiberry_input.cpp \
                 $(AMIBERRY_DIR)/src/osdep/amiberry_mem.cpp \
                 $(AMIBERRY_DIR)/src/osdep/amiberry_serial.cpp \
@@ -734,18 +752,12 @@ $(NLOHMANN_JSON_HEADER):
 $(TARGET): $(OBJECTS)
 	$(CXX) $(INCFLAGS) $(FLAGS) -o $@ $^ $(LDFLAGS)
 
-$(LIBRETRO_INFO): $(LIBRETRO_DIR)/libretro.cpp $(AMIBERRY_DIR)/CMakeLists.txt
-	@printf 'display_name = "Amiberry"\n' > $@
-	@printf 'authors = "Amiberry Team"\n' >> $@
-	@printf 'supported_extensions = "%s"\n' "$(LIBRETRO_SUPPORTED_EXTENSIONS)" >> $@
-	@printf 'corename = "Amiberry"\n' >> $@
-	@printf 'categories = "Emulator"\n' >> $@
-	@printf 'license = "GPLv3"\n' >> $@
-	@printf 'permissions = "Content loading"\n' >> $@
-	@printf 'display_version = "v%s"\n' "$(AMIBERRY_VERSION)" >> $@
-	@printf 'supports_no_game = "true"\n' >> $@
-	@printf 'database = "Commodore - Amiga"\n' >> $@
-	@printf 'notes = "Requires Kickstart ROM files in the frontend system directory."\n' >> $@
+# Canonical core info entry: whenever it changes, submit the generated file to
+# libretro/libretro-super as dist/info/amiberry_libretro.info.
+# libretro/libretro-core-info only mirrors that copy.
+$(LIBRETRO_INFO): $(LIBRETRO_DIR)/amiberry_libretro.info.in $(LIBRETRO_DIR)/libretro.cpp $(AMIBERRY_DIR)/CMakeLists.txt
+	sed -e 's/@SUPPORTED_EXTENSIONS@/$(LIBRETRO_SUPPORTED_EXTENSIONS)/' \
+		-e 's/@VERSION@/$(AMIBERRY_VERSION)/' $< > $@
 
 %.o: %.cpp | $(NLOHMANN_JSON_HEADER)
 	$(CXX) $(INCFLAGS) $(FLAGS) -std=gnu++17 -c -o $@ $<

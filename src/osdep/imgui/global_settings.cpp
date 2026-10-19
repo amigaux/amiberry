@@ -489,8 +489,8 @@ void render_panel_global_settings()
 	render_group("Input defaults and hotkeys", "GlobalInputDefaults", [&]() {
 		render_bool_row("RCtrl as RAmiga", &amiberry_options.rctrl_as_ramiga,
 			"Map Right Control to the Right Amiga key by default.");
-		render_int_row("Mouse speed", &amiberry_options.input_default_mouse_speed,
-			"Default mouse input speed applied to new configurations.", 1, 1, 1000);
+		render_int_row("Default mouse speed", &amiberry_options.input_default_mouse_speed,
+			"Mouse speed applied to new configurations (100 = normal). Analog stick mouse movement uses the Analog joy-mouse speed setting instead.", 1, 1, 1000);
 		render_bool_row("Keyboard joystick stops keypresses",
 			&amiberry_options.input_keyboard_as_joystick_stop_keypresses,
 			"Stop keyboard-as-joystick mappings from also generating normal Amiga key presses.");
@@ -552,8 +552,6 @@ void render_panel_global_settings()
 		render_combo_row("Auto resolution", &amiberry_options.default_gfx_autoresolution,
 			enabled_options, IM_ARRAYSIZE(enabled_options),
 			"Enable native display auto-resolution switching by default.");
-		render_bool_row("Frameskip", &amiberry_options.default_frameskip,
-			"Enable default frameskip for slower hosts.");
 		render_bool_row("Correct aspect ratio", &amiberry_options.default_correct_aspect_ratio,
 			"Preserve the Amiga display aspect ratio by default.");
 		render_bool_row("Auto crop", &amiberry_options.default_auto_crop,
@@ -710,9 +708,10 @@ void render_panel_global_settings()
 		render_path_row("NVRAM", "NVRAM", get_nvram_path(),
 			[](const std::string& path) { set_nvram_path(path); },
 			"Default folder for NVRAM files.");
-		render_path_row("Plugins", "Plugins", get_plugins_path(),
+		render_path_row("Plugins override", "Plugins", get_plugins_override_path(),
 			[](const std::string& path) { set_plugins_path(path); },
-			"Default folder for runtime plugins.");
+			"Optional folder searched after AMIBERRY_PLUGINS_DIR and before the user plugins folder.");
+
 		render_path_row("Videos", "Videos", get_video_path(),
 			[](const std::string& path) { set_video_path(path); },
 			"Default folder for video output files.");
@@ -726,6 +725,12 @@ void render_panel_global_settings()
 			[](const std::string& path) { set_bezels_path(path); },
 			"Folder containing bezel overlay assets.");
 	});
+
+	if (user_plugins_supported()) {
+		if (BeginGroupBox("Plugin locations", true, false))
+			render_plugin_paths_settings("GlobalPlugins");
+		EndGroupBox("Plugin locations");
+	}
 
 	render_group("Updates", "GlobalUpdates", [&]() {
 		render_combo_row("Startup update check", &amiberry_options.update_check,

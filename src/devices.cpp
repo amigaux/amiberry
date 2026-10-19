@@ -1,5 +1,6 @@
 #include "sysconfig.h"
 #include "sysdeps.h"
+#include "gdb_server.h"
 
 #include "devices.h"
 
@@ -68,7 +69,7 @@
 #endif
 #include "ethernet.h"
 #include "drawing.h"
-#ifdef AVIOUTPUT
+#ifdef VIDEOGRAB
 #include "videograb.h"
 #endif
 #ifdef AHI
@@ -87,6 +88,9 @@
 #include "dsp3210/dsp_glue.h"
 #endif
 #include "keyboard_mcu.h"
+#ifdef AMIBERRY
+#include "service_transport.h"
+#endif
 
 #define MAX_DEVICE_ITEMS 64
 
@@ -237,6 +241,7 @@ void devices_reset_ext(int hardreset)
 
 void devices_reset(int hardreset)
 {
+	gdb_server_reset();
 	memset(device_reset_done, 0, sizeof(device_reset_done));
 #ifdef AMIBERRY
 	uaelib_host_cleanup();
@@ -273,6 +278,11 @@ void devices_reset(int hardreset)
 #endif
 	ethernet_reset();
 	reset_traps();
+#ifdef AMIBERRY
+	// Only now: reset_traps() has drained the trap workers and their queues,
+	// so no plugin dispatch from before the reset can still run.
+	service_transport_reset();
+#endif
 #ifdef FILESYS
 	filesys_prepare_reset();
 	filesys_reset();
@@ -334,6 +344,7 @@ void devices_hsync(void)
 {
 	DISK_hsync();
 	audio_hsync();
+	blitter_hsync();
 
 	decide_blitter(-1);
 #ifdef AHI
@@ -388,6 +399,7 @@ void devices_update_sync(float svpos, float syncadjust)
 
 void virtualdevice_free(void)
 {
+	gdb_server_close();
 #ifdef AMIBERRY
 	uaelib_host_cleanup();
 #endif
@@ -399,6 +411,9 @@ void virtualdevice_free(void)
 	execute_device_items(device_leaves_early, device_leave_early_cnt);
 
 	reset_traps();
+#ifdef AMIBERRY
+	service_transport_reset();
+#endif
 	free_traps();
 #ifdef FILESYS
 	filesys_cleanup();
@@ -425,13 +440,13 @@ void virtualdevice_free(void)
 #endif
 	savestate_free();
 	memory_cleanup();
+	rtarea_free();
 	free_shm();
 	cfgfile_addcfgparam(0);
 #ifdef DRIVESOUND
 	driveclick_free();
 #endif
 	ethernet_enumerate_free();
-	rtarea_free();
 	drawing_free();
 #ifdef WITH_DRACO
 	draco_free();
@@ -558,7 +573,7 @@ void devices_pause(void)
 #ifdef RETROPLATFORM
 	rp_pause(1);
 #endif
-#ifdef AVIOUTPUT
+#ifdef VIDEOGRAB
 	pausevideograb(1);
 #endif
 	ethernet_pause(1);
@@ -576,7 +591,7 @@ void devices_unpause(void)
 #ifdef WITH_DSP
 	dsp_pause(0);
 #endif
-#ifdef AVIOUTPUT
+#ifdef VIDEOGRAB
 	pausevideograb(0);
 #endif
 	ethernet_pause(0);

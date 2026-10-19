@@ -151,7 +151,7 @@ static void ShowHotkeyPopup()
 	}
 }
 
-void render_panel_virtual_keyboard()
+void render_panel_onscreen()
 {
 	ImGui::Indent(4.0f);
 
@@ -180,6 +180,11 @@ void render_panel_virtual_keyboard()
 	AmigaCheckbox("Include numeric keypad", &changed_prefs.vkbd_numpad);
 	if (ImGui::IsItemHovered()) {
 		ImGui::SetTooltip("Include the Amiga numeric keypad; keys will be smaller to fit the full keyboard");
+	}
+
+	AmigaCheckbox("Keyboard button on On-screen Joystick", &changed_prefs.vkbd_touch_button);
+	if (ImGui::IsItemHovered()) {
+		ImGui::SetTooltip("Show the KB touch button next to the fire buttons; the toggle button below works either way");
 	}
 
 	// Transparency slider

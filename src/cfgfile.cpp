@@ -269,7 +269,12 @@ static const TCHAR *lacer[] = { _T("off"), _T("i"), _T("p"), nullptr };
 static const TCHAR *cycleexact[] = { _T("false"), _T("memory"), _T("true"), nullptr  };
 static const TCHAR *unmapped[] = { _T("floating"), _T("zero"), _T("one"), nullptr };
 static const TCHAR *ciatype[] = { _T("default"), _T("391078-01"), nullptr };
-static const TCHAR *debugfeatures[] = { _T("segtracker"), _T("fsdebug"), nullptr };
+static const TCHAR *debugfeatures[] = { _T("segtracker"), _T("fsdebug"),
+#ifdef GDBSERVER
+	_T("gdbserver"),
+#endif
+	nullptr
+};
 static const TCHAR *hvcsync[] = { _T("hvcsync"), _T("csync"), _T("hvsync"), _T("hvcsync_s"), _T("csync_s"), _T("hvsync_s"), nullptr };
 static const TCHAR *eclocksync[] = { _T("default"), _T("68000"), _T("Gayle"), _T("68000_opt"), nullptr };
 static const TCHAR *agnusmodel[] = { _T("default"), _T("velvet"), _T("a1000"), _T("ocs"), _T("ecs"), _T("aga"), nullptr };
@@ -831,11 +836,36 @@ static bool cfgfile_multipath_contains_entry(const struct multipath *mp, const T
 	}
 	return false;
 }
+
+static void cfgfile_make_relative_path_for_save(TCHAR *path, int size)
+{
+	if (target_isrelativemode())
+		target_make_relative_path(path, size);
+}
+
+// The base-relative form wins: a path already stripped to a search-path-relative name
+// would otherwise be made base-relative against the working directory.
+static TCHAR *cfgfile_put_path_for_save(struct multipath *mp, const TCHAR *s)
+{
+	TCHAR path[MAX_DPATH];
+	_tcsncpy(path, s, MAX_DPATH - 1);
+	path[MAX_DPATH - 1] = 0;
+	if (target_isrelativemode() && target_make_relative_path(path, MAX_DPATH))
+		return my_strdup(path);
+	return cfgfile_put_multipath(mp, s);
+}
 #endif
 
 
 static TCHAR *cfgfile_subst_path_load (const TCHAR *path, struct multipath *mp, const TCHAR *file, bool dir)
 {
+#ifdef AMIBERRY
+	TCHAR resolved[MAX_DPATH];
+	_tcsncpy(resolved, file, MAX_DPATH - 1);
+	resolved[MAX_DPATH - 1] = 0;
+	if (target_resolve_relative_path(resolved, MAX_DPATH))
+		return my_strdup(resolved);
+#endif
 	TCHAR *s = cfgfile_get_multipath2 (mp, path, file, dir);
 	if (s)
 		return s;
@@ -1153,8 +1183,15 @@ static void cfgfile_write_rom (struct zfile *f, struct multipath *mp, const TCHA
 #endif
 
 	TCHAR *str = cfgfile_subst_path (mp->path[0], UNEXPANDED, romfile);
+#ifdef AMIBERRY
+	TCHAR *saved = cfgfile_put_path_for_save (mp, str);
+	cfgfile_write_str (f, name, saved);
+	xfree (saved);
+#endif
 	str = cfgfile_put_multipath (mp, str);
+#ifndef AMIBERRY
 	cfgfile_write_str (f, name, str);
+#endif
 	struct zfile *zf = zfile_fopen (str, _T("rb"), ZFD_ALL);
 	if (zf) {
 		struct romdata *rd = getromdatabyzfile (zf);
@@ -1203,13 +1240,21 @@ static void cfgfile_dwrite_path2(struct zfile *f, const TCHAR *option, const TCH
 
 static void cfgfile_write_path (struct zfile *f, struct multipath *mp, const TCHAR *option, const TCHAR *value)
 {
+#ifdef AMIBERRY
+	TCHAR *s = cfgfile_put_path_for_save (mp, value);
+#else
 	TCHAR *s = cfgfile_put_multipath (mp, value);
+#endif
 	cfgfile_write_str (f, option, s);
 	xfree (s);
 }
 static void cfgfile_dwrite_path (struct zfile *f, struct multipath *mp, const TCHAR *option, const TCHAR *value)
 {
+#ifdef AMIBERRY
+	TCHAR *s = cfgfile_put_path_for_save (mp, value);
+#else
 	TCHAR *s = cfgfile_put_multipath (mp, value);
+#endif
 	cfgfile_dwrite_str (f, option, s);
 	xfree (s);
 }
@@ -1218,8 +1263,16 @@ static void cfgfile_dwrite_path (struct zfile *f, struct multipath *mp, const TC
 static void cfgfile_write_multipath(struct zfile *f, const TCHAR *option, const struct multipath *mp)
 {
 	for (int i = 0; i < MAX_PATHS; i++) {
-		if (mp->path[i][0] && !cfgfile_multipath_contains_entry(mp, mp->path[i], i))
-			cfgfile_write_str(f, option, mp->path[i]);
+		if (mp->path[i][0] && !cfgfile_multipath_contains_entry(mp, mp->path[i], i)) {
+			TCHAR path[MAX_DPATH];
+			_tcsncpy(path, mp->path[i], MAX_DPATH - 1);
+			path[MAX_DPATH - 1] = 0;
+			cfgfile_make_relative_path_for_save(path, MAX_DPATH);
+			// "./" is the empty multipath placeholder, so the base folder itself stays absolute.
+			if (!_tcscmp(path, _T("./")))
+				_tcscpy(path, mp->path[i]);
+			cfgfile_write_str(f, option, path);
+		}
 	}
 }
 #endif
@@ -1251,6 +1304,12 @@ static void cfgfile_adjust_path(TCHAR *path, int maxsz, struct multipath *mp)
 	TCHAR *s = target_expand_environment(path, nullptr, 0);
 	_tcsncpy(path, s, maxsz - 1);
 	path[maxsz - 1] = 0;
+#ifdef AMIBERRY
+	if (target_resolve_relative_path(path, maxsz)) {
+		xfree(s);
+		return;
+	}
+#endif
 	if (mp) {
 		for (auto& i : mp->path) {
 			if (i[0] && _tcscmp(i, _T(".\\")) != 0 && _tcscmp(i, _T("./")) != 0 && (path[0] != '/' && path[0] != '\\' && !_tcschr(path, ':'))) {
@@ -1274,6 +1333,13 @@ static void cfgfile_adjust_path(TCHAR *path, int maxsz, struct multipath *mp)
 
 static void cfgfile_resolve_path_out_all(const TCHAR *path, TCHAR *out, int size, int type, bool save)
 {
+#ifdef AMIBERRY
+	// Empty means unset; a search-path lookup would turn it into the search folder itself.
+	if (!path[0]) {
+		out[0] = 0;
+		return;
+	}
+#endif
 	struct uae_prefs *p = &currprefs;
 	TCHAR *s = nullptr;
 	switch (type)
@@ -1303,6 +1369,10 @@ static void cfgfile_resolve_path_out_all(const TCHAR *path, TCHAR *out, int size
 		_tcscpy(out, s);
 		xfree(s);
 	}
+#ifdef AMIBERRY
+	if (save)
+		cfgfile_make_relative_path_for_save(out, size);
+#endif
 	// if (!save) {
 	// 	my_resolvesoftlink(out, size, true);
 	// }
@@ -1412,13 +1482,13 @@ static void write_filesys_config (struct uae_prefs *p, struct zfile *f)
 			if (ci->highcyl || ci->physical_geometry || ci->geometry[0]) {
 				TCHAR *s = tmp + _tcslen (tmp);
 				TCHAR *s2 = s;
-				_sntprintf (s2, sizeof s2, _T(",%d"), ci->highcyl);
+				_sntprintf (s2, sizeof tmp / sizeof *tmp - (s2 - tmp), _T(",%d"), ci->highcyl);
 				if ((ci->physical_geometry && ci->pheads && ci->psecs) || ci->geometry[0]) {
 					s = tmp + _tcslen (tmp);
-					_sntprintf (s, sizeof s, _T(",%d/%d/%d"), ci->pcyls, ci->pheads, ci->psecs);
+					_sntprintf (s, sizeof tmp / sizeof *tmp - (s - tmp), _T(",%d/%d/%d"), ci->pcyls, ci->pheads, ci->psecs);
 					if (ci->geometry[0]) {
 						s = tmp + _tcslen (tmp);
-						_sntprintf (s, sizeof s, _T(",%s"), sgeometry);
+						_sntprintf (s, sizeof tmp / sizeof *tmp - (s - tmp), _T(",%s"), sgeometry);
 					}
 				}
 				_tcscat (tmp3, s2);
@@ -2152,6 +2222,9 @@ void cfgfile_save_options (struct zfile *f, struct uae_prefs *p, int type)
 	cfgfile_write_bool (f, _T("use_debugger"), p->start_debugger);
 	cfgfile_write_multichoice(f, _T("debugging_features"), debugfeatures, p->debugging_features);
 	cfgfile_dwrite_str(f, _T("debugging_options"), p->debugging_options);
+#ifdef GDBSERVER
+	cfgfile_dwrite(f, _T("gdb_port"), _T("%d"), p->gdb_port);
+#endif
 
 	cfgfile_write_rom (f, &p->path_rom, p->romfile, _T("kickstart_rom_file"));
 	cfgfile_write_rom (f, &p->path_rom, p->romextfile, _T("kickstart_ext_rom_file"));
@@ -2380,6 +2453,16 @@ void cfgfile_save_options (struct zfile *f, struct uae_prefs *p, int type)
 				_sntprintf (tmp1, sizeof tmp1, _T("joyport%dkeyboardoverride"), i);
 				cfgfile_write_bool (f, tmp1, !jp->nokeyboardoverride);
 			}
+
+		}
+		if (p->jports_default[i]) {
+			_sntprintf(tmp1, sizeof tmp1, _T("joyportdefault%d"), i);
+			if (p->jports_default[i] > 0) {
+				_sntprintf(tmp2, sizeof tmp2, _T("kbd%d"), p->jports_default[i]);
+				cfgfile_write(f, tmp1, tmp2);
+			} else if (p->jports_default[i] < 0) {
+				cfgfile_write(f, tmp1, _T("none"));
+			}
 		}
 #ifdef AMIBERRY
 		// custom controls SAVING
@@ -2432,6 +2515,10 @@ void cfgfile_save_options (struct zfile *f, struct uae_prefs *p, int type)
 	}
 
 	cfgfile_write_bool (f, _T("bsdsocket_emu"), p->socket_emu);
+#ifdef AMIBERRY
+	cfgfile_write_str(f, _T("zz9000_net"), p->zz9000net_name);
+	cfgfile_write_bool(f, _T("zz9000_int2"), p->zz9000_int2);
+#endif
 
 	{
 		// backwards compatibility
@@ -2462,7 +2549,7 @@ void cfgfile_save_options (struct zfile *f, struct uae_prefs *p, int type)
 			TCHAR *ptmp = tmp + _tcslen (tmp);
 			if (ptmp > tmp)
 				*ptmp++ = ',';
-			_sntprintf (ptmp, sizeof ptmp, _T("%d"), sr->dstport);
+			_sntprintf (ptmp, sizeof tmp / sizeof *tmp - (ptmp - tmp), _T("%d"), sr->dstport);
 		}
 	}
 	if (tmp[0])
@@ -2509,6 +2596,7 @@ void cfgfile_save_options (struct zfile *f, struct uae_prefs *p, int type)
 	cfgfile_dwrite_bool (f, _T("tablet_library"), p->tablet_library);
 	cfgfile_dwrite_bool (f, _T("clipboard_sharing"), p->clipboard_sharing);
 	cfgfile_dwrite_bool(f, _T("native_code"), p->native_code);
+	cfgfile_dwrite_bool(f, _T("minigl_zerocopy"), p->minigl_zerocopy);
 	cfgfile_dwrite_bool(f, _T("cputester"), p->cputester);
 
 	cfgfile_write (f, _T("gfx_display"), _T("%d"), p->gfx_apmode[APMODE_NATIVE].gfx_display);
@@ -2590,6 +2678,7 @@ void cfgfile_save_options (struct zfile *f, struct uae_prefs *p, int type)
 	cfgfile_dwrite(f, _T("gfx_rotation"), _T("%d"), p->gfx_rotation);
 	cfgfile_dwrite(f, _T("gfx_bordercolor"), _T("0x%08x"), p->gfx_bordercolor);
 	cfgfile_dwrite_bool(f, _T("gfx_ntscpixels"), p->gfx_ntscpixels);
+	cfgfile_dwrite_bool(f, _T("gfx_ntscpixelspal"), p->gfx_ntscpixelspal);
 
 	for (int j = 0; j < MAX_FILTERDATA; j++) {
 		struct gfx_filterdata *gf = &p->gf[j];
@@ -2681,6 +2770,9 @@ void cfgfile_save_options (struct zfile *f, struct uae_prefs *p, int type)
 		if (gf->gfx_filteroverlay[0]) {
 			cfgfile_dwrite_ext(f, _T("gfx_filter_overlay"), ext, _T("%s%s"),
 				gf->gfx_filteroverlay, _tcschr (gf->gfx_filteroverlay, ',') ? _T(",") : _T(""));
+		}
+		if (j != 1) {
+			cfgfile_dwrite_ext(f, _T("gfx_filter_blanking"), ext, _T("%d"), gf->gfx_filter_blanking);
 		}
 		cfgfile_dwrite_ext(f, _T("gfx_filter_rotation"), ext, _T("%d"), gf->gfx_filter_rotation);
 	}
@@ -3511,6 +3603,8 @@ static int cfgfile_multipath (const TCHAR *option, const TCHAR *value, const TCH
 	const auto s = target_expand_environment (tmploc, nullptr, 0);
 	_tcsncpy (tmploc, s, MAX_DPATH - 1);
 	tmploc[MAX_DPATH - 1] = 0;
+	if (_tcscmp (tmploc, _T("./")) && _tcscmp (tmploc, _T(".\\")))
+		target_resolve_relative_path (tmploc, MAX_DPATH);
 	fix_trailing (tmploc);
 	xfree (s);
 	if (cfgfile_multipath_contains_entry(mp, tmploc, MAX_PATHS))
@@ -3739,6 +3833,9 @@ static int cfgfile_parse_host (struct uae_prefs *p, TCHAR *option, TCHAR *value)
 	for (i = 0; i < MAX_SPARE_DRIVES; i++) {
 		_sntprintf (tmpbuf, sizeof tmpbuf, _T("diskimage%d"), i);
 		if (cfgfile_string(option, value, tmpbuf, p->dfxlist[i], sizeof p->dfxlist[i] / sizeof(TCHAR))) {
+#ifdef AMIBERRY
+			target_resolve_relative_path(p->dfxlist[i], sizeof p->dfxlist[i] / sizeof(TCHAR));
+#endif
 			return 1;
 		}
 	}
@@ -3816,6 +3913,9 @@ static int cfgfile_parse_host (struct uae_prefs *p, TCHAR *option, TCHAR *value)
 					_tcsncpy (p->cdslots[i].name, path, sizeof(p->cdslots[i].name) / sizeof (TCHAR));
 				}
 				p->cdslots[i].name[sizeof(p->cdslots[i].name) / sizeof(TCHAR) - 1] = 0;
+#ifdef AMIBERRY
+				target_resolve_relative_path(p->cdslots[i].name, sizeof(p->cdslots[i].name) / sizeof(TCHAR));
+#endif
 				p->cdslots[i].inuse = true;
 				p->cdslots[i].type = type;
 				if (path[0] == 0 || !_tcsicmp(path, _T("empty")) || !_tcscmp(path, _T("."))) {
@@ -3843,6 +3943,9 @@ static int cfgfile_parse_host (struct uae_prefs *p, TCHAR *option, TCHAR *value)
 		for (i = 0; i < MAX_LUA_STATES; i++) {
 			if (!p->luafiles[i][0]) {
 				_tcscpy (p->luafiles[i], value);
+#ifdef AMIBERRY
+				target_resolve_relative_path(p->luafiles[i], sizeof p->luafiles[i] / sizeof(TCHAR));
+#endif
 				break;
 			}
 		}
@@ -3887,7 +3990,7 @@ static int cfgfile_parse_host (struct uae_prefs *p, TCHAR *option, TCHAR *value)
 		|| cfgfile_intval (option, value, _T("sampler_buffer"), &p->sampler_buffer, 1)
 		|| cfgfile_intval(option, value, _T("warp_limit"), &p->turbo_emulation_limit, 1)
 		|| cfgfile_intval(option, value, _T("power_led_dim"), &p->power_led_dim, 1)
-		|| cfgfile_intval(option, value, _T("warpboot_delay"), &p->turbo_emulation_limit, 1)
+		|| cfgfile_intval(option, value, _T("warpboot_delay"), &p->turbo_boot_delay, 1)
 
 		|| cfgfile_intval(option, value, _T("gfx_frame_slices"), &p->gfx_display_sections, 1)
 		|| cfgfile_intval(option, value, _T("gfx_framerate"), &p->gfx_framerate, 1)
@@ -3930,6 +4033,7 @@ static int cfgfile_parse_host (struct uae_prefs *p, TCHAR *option, TCHAR *value)
 		|| cfgfile_intval(option, value, _T("gfx_monitorblankdelay"), &p->gfx_monitorblankdelay, 1)
 		|| cfgfile_intval(option, value, _T("gfx_bordercolor"), &p->gfx_bordercolor, 1)
 		|| cfgfile_yesno(option, value, _T("gfx_ntscpixels"), &p->gfx_ntscpixels)
+		|| cfgfile_yesno(option, value, _T("gfx_ntscpixelspal"), &p->gfx_ntscpixelspal)
 
 		|| cfgfile_intval (option, value, _T("floppy0sound"), &p->floppyslots[0].dfxclick, 1)
 		|| cfgfile_intval (option, value, _T("floppy1sound"), &p->floppyslots[1].dfxclick, 1)
@@ -3983,6 +4087,7 @@ static int cfgfile_parse_host (struct uae_prefs *p, TCHAR *option, TCHAR *value)
 		|| cfgfile_yesno(option, value, _T("headless"), &p->headless)
 		|| cfgfile_yesno(option, value, _T("clipboard_sharing"), &p->clipboard_sharing)
 		|| cfgfile_yesno(option, value, _T("native_code"), &p->native_code)
+		|| cfgfile_yesno(option, value, _T("minigl_zerocopy"), &p->minigl_zerocopy)
 		|| cfgfile_yesno(option, value, _T("tablet_library"), &p->tablet_library)
 		|| cfgfile_yesno(option, value, _T("cputester"), &p->cputester)
 		|| cfgfile_yesno(option, value, _T("bsdsocket_emu"), &p->socket_emu))
@@ -4072,6 +4177,14 @@ static int cfgfile_parse_host (struct uae_prefs *p, TCHAR *option, TCHAR *value)
 #ifdef DEBUGGER
 	if (cfgfile_multichoice(option, value, _T("debugging_features"), &p->debugging_features, debugfeatures))
 		return 1;
+#ifdef GDBSERVER
+	if (cfgfile_intval(option, value, _T("gdb_port"), &p->gdb_port, 1)) {
+		if (p->gdb_port < 1 || p->gdb_port > 65535) {
+			p->gdb_port = 2345;
+		}
+		return 1;
+	}
+#endif
 #endif
 
 	if (cfgfile_yesno(option, value, _T("gfx_api_hdr"), &vb)) {
@@ -4131,7 +4244,8 @@ static int cfgfile_parse_host (struct uae_prefs *p, TCHAR *option, TCHAR *value)
 			|| cfgfile_intval(option, value, _T("gfx_filter_keep_autoscale_aspect"), ext, &gf->gfx_filter_keep_autoscale_aspect, 1)
 			|| cfgfile_intval(option, value, _T("gfx_filter_enable"), ext, &gf->enable, 1)
 			|| cfgfile_intval(option, value, _T("gfx_filter_rotation"), ext, &gf->gfx_filter_rotation, 1)
-			|| cfgfile_string(option, value, _T("gfx_filter_mask"), ext, gf->gfx_filtermask[2 * MAX_FILTERSHADERS], sizeof gf->gfx_filtermask[2 * MAX_FILTERSHADERS] / sizeof (TCHAR)))
+			|| cfgfile_string(option, value, _T("gfx_filter_mask"), ext, gf->gfx_filtermask[2 * MAX_FILTERSHADERS], sizeof gf->gfx_filtermask[2 * MAX_FILTERSHADERS] / sizeof (TCHAR))
+			|| cfgfile_intval(option, value, _T("gfx_filter_blanking"), ext, &gf->gfx_filter_blanking, 1))
 			{
 				return 1;
 			}
@@ -4623,6 +4737,16 @@ static int cfgfile_parse_host (struct uae_prefs *p, TCHAR *option, TCHAR *value)
 		p->jports[3].nokeyboardoverride = !vb;
 		return 1;
 	}
+	if (_tcsncmp(option, _T("joyportdefault"), 14) == 0) {
+		for (int i = 0; i < MAX_JPORTS; i++) {
+			_sntprintf(tmpbuf, sizeof tmpbuf, _T("joyportdefault%d"), i);
+			if (!_tcscmp(option, tmpbuf)) {
+				inputdevice_joyport_keyboard_default(p, value, i);
+				return 1;
+			}
+		}
+		return 0;
+	}
 
 	if (cfgfile_path(option, value, _T("trainerfile"), p->trainerfile, sizeof p->trainerfile / sizeof(TCHAR)))
 		return 1;
@@ -5046,7 +5170,7 @@ static void decode_rom_ident (TCHAR *romfile, int maxlen, const TCHAR *ident, in
 						for (i = 0; rl[i]; i++) {
 							if (round) {
 								TCHAR romname[MAX_DPATH];
-								getromname(rl[i]->rd, romname);
+								getromname(rl[i]->rd, romname, sizeof romname / sizeof *romname);
 								_tcscat (romtxt, romname);
 								_tcscat (romtxt, _T("\n"));
 							} else {
@@ -6202,6 +6326,13 @@ static int cfgfile_parse_hardware (struct uae_prefs *p, const TCHAR *option, TCH
 		}
 		return 1;
 	}
+#ifdef AMIBERRY
+	if (cfgfile_string(option, value, _T("zz9000_net"), p->zz9000net_name,
+	                   sizeof p->zz9000net_name / sizeof(TCHAR)))
+		return 1;
+	if (cfgfile_yesno(option, value, _T("zz9000_int2"), &p->zz9000_int2))
+		return 1;
+#endif
 
 	if (cfgfile_string(option, value, _T("ne2000_pci"), p->ne2000pciname, sizeof p->ne2000pciname / sizeof(TCHAR)))
 		return 1;
@@ -6418,6 +6549,16 @@ static int cfgfile_parse_hardware (struct uae_prefs *p, const TCHAR *option, TCH
 		return 1;
 	}
 
+#ifdef AMIBERRY
+	if (cfgfile_string(option, value, _T("flash_file"), p->flashfile, sizeof p->flashfile / sizeof (TCHAR))) {
+		target_resolve_relative_path(p->flashfile, sizeof p->flashfile / sizeof (TCHAR));
+		return 1;
+	}
+	if (cfgfile_string(option, value, _T("rtc_file"), p->rtcfile, sizeof p->rtcfile / sizeof (TCHAR))) {
+		target_resolve_relative_path(p->rtcfile, sizeof p->rtcfile / sizeof (TCHAR));
+		return 1;
+	}
+#endif
 	if (cfgfile_path (option, value, _T("kickstart_rom_file"), p->romfile, sizeof p->romfile / sizeof (TCHAR), &p->path_rom)
 		|| cfgfile_path (option, value, _T("kickstart_ext_rom_file"), p->romextfile, sizeof p->romextfile / sizeof (TCHAR), &p->path_rom)
 		|| cfgfile_path (option, value, _T("kickstart_ext_rom_file2"), p->romextfile2, sizeof p->romextfile2 / sizeof (TCHAR), &p->path_rom)
@@ -6613,12 +6754,14 @@ static int cfgfile_parse_hardware (struct uae_prefs *p, const TCHAR *option, TCH
 		if (cfgfile_string(option, value, tmp, tmpbuf, sizeof tmpbuf / sizeof(TCHAR))) {
 			rbc->rtgmem_type = 0;
 			rbc->rtg_index = i;
+			// walk the board table: board IDs can have gaps
 			for (int j = 0;; j++) {
-				const int id = gfxboard_get_id_from_index(j);
-				if (id < 0)
+				int id = gfxboard_get_id_from_index(j);
+				if (id < 0) {
 					break;
+				}
 				const TCHAR *t = gfxboard_get_configname(id);
-				if (!_tcsicmp(t, tmpbuf)) {
+				if (t && !_tcsicmp(t, tmpbuf)) {
 					rbc->rtgmem_type = id;
 					break;
 				}
@@ -6690,6 +6833,9 @@ static int cfgfile_parse_hardware (struct uae_prefs *p, const TCHAR *option, TCH
 		if (cfgfile_string(option, value, tmpbuf, p->floppyslots[i].df, sizeof p->floppyslots[i].df / sizeof(TCHAR))) {
 			if (!_tcscmp(p->floppyslots[i].df, _T(".")))
 				p->floppyslots[i].df[0] = 0;
+#ifdef AMIBERRY
+			target_resolve_relative_path(p->floppyslots[i].df, sizeof p->floppyslots[i].df / sizeof(TCHAR));
+#endif
 			return 1;
 		}
 		_sntprintf(tmpbuf, sizeof tmpbuf, _T("floppy%dsubtypeid"), i);
@@ -7493,8 +7639,20 @@ static char *cfg_fgets (char *line, int max, struct zfile *fh)
 	return nullptr;
 }
 
+#ifdef AMIBERRY
+// Paths inside a configuration file are relative to the relative path base, also when the
+// file is loaded while command-line arguments are being parsed.
+struct cfgfile_config_path_scope {
+	bool previous = target_set_cmdline_path_mode(false);
+	~cfgfile_config_path_scope() { target_set_cmdline_path_mode(previous); }
+};
+#endif
+
 static int cfgfile_load_2 (struct uae_prefs *p, const TCHAR *filename, bool real, int *type)
 {
+#ifdef AMIBERRY
+	const cfgfile_config_path_scope path_scope;
+#endif
 	struct zfile *fh;
 	char linea[CONFIG_BLEN];
 	TCHAR line[CONFIG_BLEN], line1b[CONFIG_BLEN], line2b[CONFIG_BLEN];
@@ -7732,6 +7890,45 @@ void cfgfile_backup(const TCHAR *path)
 #endif
 }
 
+// Serialise p into an in-memory zfile. Returns the open zfile owning *data_out
+// (release it with zfile_fclose when done with the buffer), nullptr on failure.
+static struct zfile* cfgfile_serialize_prefs(struct uae_prefs* p, int type, uae_u8** data_out, size_t* len_out)
+{
+	if (!type)
+		type = CONFIG_TYPE_HARDWARE | CONFIG_TYPE_HOST;
+
+	*data_out = nullptr;
+	*len_out = 0;
+	auto* const fh = zfile_fopen_empty(nullptr, _T("cfgfile_save_buffer"), 0);
+	if (! fh) {
+		write_log (_T("cfgfile_save: zfile_fopen_empty failed\n"));
+		return nullptr;
+	}
+	cfgfile_save_options (fh, p, type);
+	*data_out = zfile_get_data_pointer (fh, len_out);
+	if (!*data_out || *len_out == 0) {
+		write_log (_T("cfgfile_save: serialised config is empty, not saving\n"));
+		zfile_fclose (fh);
+		return nullptr;
+	}
+	return fh;
+}
+
+// --dump-config support: write the serialised form of p to stdout. Shares the
+// exact serialisation path used when saving a config file, so a dump can be
+// diffed against a saved .uae byte for byte.
+int cfgfile_dump_config(struct uae_prefs* p, int type)
+{
+	size_t buflen = 0;
+	uae_u8* bufptr = nullptr;
+	auto* const fh = cfgfile_serialize_prefs(p, type, &bufptr, &buflen);
+	if (! fh)
+		return 0;
+	const int ok = fwrite(bufptr, 1, buflen, stdout) == buflen ? 1 : 0;
+	zfile_fclose (fh);
+	return ok;
+}
+
 int cfgfile_save (struct uae_prefs *p, const TCHAR *filename, int type)
 {
 	struct zfile *fh;
@@ -7747,23 +7944,12 @@ int cfgfile_save (struct uae_prefs *p, const TCHAR *filename, int type)
 	 * durably, and atomically renames it into place. On any failure the live
 	 * file is left untouched -- it is never truncated or partially written.
 	 */
-	if (!type)
-		type = CONFIG_TYPE_HARDWARE | CONFIG_TYPE_HOST;
-
-	fh = zfile_fopen_empty (NULL, _T("cfgfile_save_buffer"), 0);
-	if (! fh) {
-		write_log (_T("cfgfile_save: zfile_fopen_empty failed\n"));
-		return 0;
-	}
-	cfgfile_save_options (fh, p, type);
-
 	size_t buflen = 0;
-	uae_u8 *bufptr = zfile_get_data_pointer (fh, &buflen);
-	if (!bufptr || buflen == 0) {
-		write_log (_T("cfgfile_save: serialised config is empty, not saving\n"));
-		zfile_fclose (fh);
+	uae_u8* bufptr = nullptr;
+	fh = cfgfile_serialize_prefs(p, type, &bufptr, &buflen);
+	if (! fh)
 		return 0;
-	}
+
 
 	cfgfile_backup (filename);
 	const int ok = my_save_file_atomic (filename, bufptr, buflen) ? 1 : 0;
@@ -8107,6 +8293,9 @@ static void cmdpath (TCHAR *dst, const TCHAR *src, int maxsz)
 	TCHAR *s = target_expand_environment (src, nullptr, 0);
 	_tcsncpy (dst, s, maxsz);
 	dst[maxsz] = 0;
+#ifdef AMIBERRY
+	target_resolve_relative_path (dst, maxsz + 1);
+#endif
 	xfree (s);
 }
 
@@ -8518,8 +8707,16 @@ static int execcmdline(struct uae_prefs *prefs, int argv, TCHAR **argc, TCHAR *o
 {
 	int ret = 0;
 	bool changed = false;
+#if defined(AMIBERRY) && defined(USE_JIT_FPU)
+	const int old_cachesize = prefs->cachesize;
+	bool compfpu_given = false;
+#endif
 	for (int i = 0; i < argv; i++) {
 		if (i + 2 <= argv) {
+#if defined(AMIBERRY) && defined(USE_JIT_FPU)
+			if (!_tcsicmp(argc[i], _T("compfpu")))
+				compfpu_given = true;
+#endif
 			if (!confonly) {
 				if (!_tcsicmp(argc[i], _T("shellexec"))) {
 					TCHAR *cmd = argc[i + 1];
@@ -8561,6 +8758,14 @@ static int execcmdline(struct uae_prefs *prefs, int argv, TCHAR **argc, TCHAR *o
 		}
 	}
 	if (changed) {
+#if defined(AMIBERRY) && defined(USE_JIT_FPU)
+		// Switching JIT on (e.g. uae-configuration cachesize) enables the
+		// JIT FPU as the GUI does, unless softfloat is selected or the same
+		// command sets compfpu. Configurations saved by older builds with
+		// JIT off can carry compfpu=false that the user never chose.
+		if (!old_cachesize && prefs->cachesize && !compfpu_given)
+			prefs->compfpu = prefs->fpu_mode <= 0;
+#endif
 		inputdevice_fix_prefs(prefs, false);
 		set_config_changed();
 		set_special(SPCFLAG_MODE_CHANGE);
@@ -8760,6 +8965,9 @@ uae_u8 *restore_configuration (uae_u8 *src)
 					_sntprintf(tmp, sizeof tmp, _T("diskimage%d"), i);
 					if (!_tcscmp(option, tmp)) {
 						cfgfile_string(option, value, tmp, p->dfxlist[i], sizeof p->dfxlist[i] / sizeof(TCHAR));
+#ifdef AMIBERRY
+						target_resolve_relative_path(p->dfxlist[i], sizeof p->dfxlist[i] / sizeof(TCHAR));
+#endif
 						break;
 					}
 				}
@@ -9052,6 +9260,7 @@ void default_prefs (struct uae_prefs *p, bool reset, int type)
 	p->sana2 = false;
 	p->clipboard_sharing = false;
 	p->native_code = false;
+	p->minigl_zerocopy = true;  // zero-copy MiniGL display: capability-gated at runtime
 	p->lightpen_crosshair = true;
 	p->gfx_monitorblankdelay = 0;
 
@@ -9109,10 +9318,12 @@ void default_prefs (struct uae_prefs *p, bool reset, int type)
 		f->gfx_filteroverlay_overscan = 0;
 		f->gfx_filter_left_border = -1;
 		f->gfx_filter_top_border = -1;
+		f->gfx_filter_blanking = 0;
 		f->enable = true;
 	}
 	p->gf[2].enable = false;
-	p->gfx_ntscpixels = 1;
+	p->gfx_ntscpixels = true;
+	p->gfx_ntscpixelspal = false;
 
 	p->rtg_horiz_zoom_mult = 1.0;
 	p->rtg_vert_zoom_mult = 1.0;
@@ -9344,6 +9555,12 @@ static void buildin_default_prefs (struct uae_prefs *p)
 	p->tod_hack = false;
 	p->maprom = 0;
 	p->cachesize = 0;
+#if defined(AMIBERRY) && defined(USE_JIT_FPU)
+	// Presets that switch JIT on (quickstart, WHDLoad) get the JIT FPU by
+	// default unless softfloat is selected; it has no effect without JIT
+	// or an FPU.
+	p->compfpu = p->fpu_mode <= 0;
+#endif
 	p->socket_emu = false;
 	p->clipboard_sharing = false;
 	p->ppc_mode = 0;
@@ -9405,6 +9622,10 @@ static void buildin_default_prefs (struct uae_prefs *p)
 	p->ne2000pciname[0] = 0;
 	p->ne2000pcmcianame[0] = 0;
 	p->a2065name[0] = 0;
+#ifdef AMIBERRY
+	_tcscpy(p->zz9000net_name, _T("slirp"));
+	p->zz9000_int2 = false;
+#endif
 
 	p->prtname[0] = 0;
 	p->sername[0] = 0;
@@ -9412,6 +9633,9 @@ static void buildin_default_prefs (struct uae_prefs *p)
 	p->mountitems = 0;
 
 	p->debug_mem = false;
+#ifdef GDBSERVER
+	p->gdb_port = 2345;
+#endif
 
 	target_default_options (p, 1);
 	cfgfile_compatibility_romtype(p);

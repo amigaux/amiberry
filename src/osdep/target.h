@@ -71,9 +71,14 @@ extern int minimized;
 extern int monitor_off;
 extern bool joystick_refresh_needed;
 extern void handle_joy_device_event(unsigned int which, bool removed);
+extern bool install_fault_signal_handlers();
 extern std::string screenshot_filename;
 
 extern void logging_init();
+// Startup log capture: messages logged between write_log_begin_startup_capture()
+// and logging_init() are replayed into the log file once it opens.
+extern void write_log_begin_startup_capture();
+extern void write_log_end_startup_capture();
 
 extern bool my_kbd_handler(int, int, int, bool);
 extern bool my_kbd_host_hotkey_handler(int, int, bool, bool, bool, bool);
@@ -159,7 +164,10 @@ extern void create_missing_directories_for_base_content_path(const std::string& 
 extern void set_configuration_path(const std::string& newpath);
 extern std::string get_nvram_path();
 extern void set_nvram_path(const std::string& newpath);
-extern std::string get_plugins_path();
+extern std::string get_plugins_override_path();
+extern bool user_plugins_supported();
+extern std::string get_user_plugins_path();
+extern std::vector<std::string> get_plugin_search_paths();
 extern void set_plugins_path(const std::string& newpath);
 extern std::string get_floppy_sounds_path();
 extern void set_floppy_sounds_path(const std::string& newpath);
@@ -217,6 +225,8 @@ extern bool get_portable_mode();
 extern bool can_toggle_portable_mode(std::string* reason_out);
 extern bool set_portable_mode(bool enable);
 #endif
+extern int relativepaths;
+extern std::string get_relative_path_base();
 extern bool should_show_legacy_cleanup_prompt();
 extern std::vector<std::string> get_legacy_cleanup_prompt_items();
 extern bool legacy_cleanup_uses_trash();
@@ -322,7 +332,7 @@ typedef long GUID;
 #define SOUND_DEVICE_WASAPI 4
 #define SOUND_DEVICE_WASAPI_EXCLUSIVE 5
 #define SOUND_DEVICE_XAUDIO2 6
-#define SOUND_DEVICE_SDL2 7
+#define SOUND_DEVICE_SDL 7
 
 struct sound_device
 {

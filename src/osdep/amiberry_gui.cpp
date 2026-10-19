@@ -33,6 +33,7 @@
 #include "memory.h"
 #include "amiberry_gfx.h"
 #include "expansion_display_name.h"
+#include "amiberry_reset_chipset_prefs.h"
 #include "irenderer.h"
 #ifdef ARCADIA
 #include "arcadia.h"
@@ -48,6 +49,9 @@
 #include "scsi.h"
 #include "target.h"
 #include "macos_bookmarks.h"
+#ifdef USE_IMGUI
+#include "imgui/imgui_panels.h"
+#endif
 
 #ifdef AMIBERRY
 #if defined(__linux__)
@@ -169,7 +173,7 @@ static int addrom(UAEREG* fkey, struct romdata* rd, const TCHAR* name)
 		TCHAR* p = tmp1 + _tcslen(tmp1);
 		_sntprintf(p, sizeof tmp1 / sizeof(TCHAR) - (p - tmp1), _T("_%02d_%02d"), rd->group >> 16, rd->group & 65535);
 	}
-	getromname(rd, tmp2);
+	getromname(rd, tmp2, sizeof tmp2 / sizeof *tmp2);
 	pathname[0] = 0;
 
 	if (name) {
@@ -281,7 +285,7 @@ static int scan_rom_2(struct zfile* f, void* vrsd)
 	if (rd)
 	{
 		TCHAR name[MAX_DPATH];
-		getromname(rd, name);
+		getromname(rd, name, sizeof name / sizeof *name);
 		addrom(rsd->fkey, rd, path);
 		if (rd->type & ROMTYPE_KEY)
 			addkeyfile(path);
@@ -731,12 +735,36 @@ void disk_selection(const int shortcut, uae_prefs* prefs)
 	}
 }
 
-bool gui_ask_disk(int drv, TCHAR *name)
+bool gui_ask_disk(const int drv, TCHAR* name, const int name_len)
 {
-	_tcscpy(changed_prefs.floppyslots[drv].df, name);
-	disk_selection(drv, &changed_prefs);
-	_tcscpy(name, changed_prefs.floppyslots[drv].df);
+	if (drv < 0 || drv >= 4 || !name || name_len <= 0)
+		return false;
+
+#ifdef USE_IMGUI
+	static bool active;
+	if (active)
+		return false;
+
+	active = true;
+	FloppyRecoveryDialog_Open(drv, name);
+	gui_display(-1);
+
+	std::string selected_path;
+	const bool selected = FloppyRecoveryDialog_ConsumeResult(selected_path);
+	active = false;
+	if (!selected)
+		return false;
+
+	if (selected_path.length() >= static_cast<size_t>(name_len)) {
+		write_log(_T("Replacement disk path is too long.\n"));
+		return false;
+	}
+
+	_tcscpy(name, selected_path.c_str());
 	return true;
+#else
+	return false;
+#endif
 }
 
 static void prefs_to_gui()
@@ -749,7 +777,11 @@ static void prefs_to_gui()
 	else
 		load_default_theme();
 	
+	// Hard-reset-only chipset settings would otherwise snap back to the
+	// running machine's values here, hiding a pending change (#2459).
+	const auto pending_chipset = get_reset_only_chipset_prefs(changed_prefs);
 	copy_prefs(&currprefs, &changed_prefs);
+	set_reset_only_chipset_prefs(changed_prefs, pending_chipset);
 
 	/* filesys hack */
 	changed_prefs.mountitems = currprefs.mountitems;
@@ -940,6 +972,9 @@ void gui_display(int shortcut)
 	if (mon->amiga_window) {
 		SDL_RaiseWindow(mon->amiga_window);
 	}
+	// The GUI may have loaded another config; the emulation window can be
+	// reused without recreation, and shared-window setups still show the GUI title.
+	refreshtitle();
 
 	if (resumepaused_without_mouse_capture(7)) {
 		const bool restore_capture_allowed = restore_capture && (!restore_capture_was_automatic || currprefs.capture_always);

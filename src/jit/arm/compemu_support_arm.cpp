@@ -60,6 +60,7 @@
 #include "newcpu.h"
 #include "comptbl_arm.h"
 #include "compemu_arm.h"
+#include "jit/jit_trap_policy.h"
 #include <SDL3/SDL.h>
 
 /* ARM64 JIT is PIE-compatible: it uses register-indirect addressing
@@ -271,7 +272,7 @@ uae_u8* comp_pc_p;
 static uae_u32 cache_size = 0;            // Size of total cache allocated for compiled blocks
 static uae_u32 current_cache_size   = 0;  // Cache grows upwards: how much has been consumed already
 #ifdef USE_JIT_FPU
-#define avoid_fpu (!currprefs.compfpu)
+#define avoid_fpu (!currprefs.compfpu || !currprefs.fpu_model)
 #define lazy_flush (!currprefs.comp_hardflush)
 #else
 #define avoid_fpu (true)
@@ -673,6 +674,13 @@ static void jit_dbg_vec2_sigsegv_handler(int sig, siginfo_t *si, void *ctx_raw)
     // The faulting store will re-execute successfully, then hit BRK → SIGTRAP.
     jit_dbg_vec2_page_protected = 0;
     // Return — store executes, then BRK fires SIGTRAP → handler re-protects page
+}
+
+// The page guard's SIGSEGV handler chains to Amiberry's own; signal-handler
+// reclaim (install_fault_signal_handlers) must leave it installed.
+bool jit_dbg_is_sigsegv_handler(void (*handler)(int, siginfo_t*, void*))
+{
+    return handler == jit_dbg_vec2_sigsegv_handler;
 }
 
 // v34: Vec2 check function callable from ALL C dispatch functions.
@@ -3499,61 +3507,15 @@ static inline unsigned int get_opcode_cft_map(unsigned int f)
 #define DO_GET_OPCODE(a) (get_opcode_cft_map((uae_u16)*(a)))
 
 #if defined(CPU_AARCH64)
-/* Which fl_trap opcodes force whole-block interpretation.
- *
- * Structural/supervisor trap opcodes (illegal sentinels, RTE/STOP, SR and
- * system control moves, MMU/cache control, TRAPcc) only appear in cold
- * exception/supervisor/tester code; interpreting those blocks is cheap and
- * keeps mixed interpreted/compiled flag and PC state maximally safe. The CPU
- * tester drives exactly this shape: every test block ends in an ILLEGAL
- * sentinel, so the suite stays interpreted like 8.3.0.
- *
- * Arithmetic trap opcodes that are hot in user code (integer division, CHK)
- * do NOT demote: the block compiles at full JIT speed and the opcode itself
- * runs through the per-opcode fallback, which syncs the 68k PC before the
- * interpreter handler call. */
+/* Which fl_trap opcodes force whole-block interpretation. The policy itself
+ * lives in src/jit/jit_trap_policy.h, where tests/jit_trap_policy_test.cpp can
+ * assert it without building the emulator; that header documents why each
+ * group demotes or does not. */
 static bool jit_trap_demote_opcode(uae_u32 op)
 {
-    switch (table68k[get_opcode_cft_map(op)].mnemo) {
-    case i_ILLG:
-    case i_RTE:
-    case i_STOP:
-    case i_RESET:
-    case i_MOVEC2:
-    case i_MOVE2C:
-    case i_MOVES:
-    case i_MV2SR:
-    case i_MVSR2:
-    case i_MVR2USP:
-    case i_MVUSP2R:
-    case i_ANDSR:
-    case i_ORSR:
-    case i_EORSR:
-    case i_TRAPcc:
-    case i_FTRAPcc:
-    case i_TRAPV:
-    case i_BKPT:
-    case i_LPSTOP:
-    case i_MMUOP030:
-    case i_PFLUSHN:
-    case i_PFLUSH:
-    case i_PFLUSHAN:
-    case i_PFLUSHA:
-    case i_PLPAR:
-    case i_PLPAW:
-    case i_PTESTR:
-    case i_PTESTW:
-    case i_CINVL:
-    case i_CINVP:
-    case i_CINVA:
-    case i_CPUSHL:
-    case i_CPUSHP:
-    case i_CPUSHA:
-        return true;
-    default:
-        /* i_DIVU, i_DIVS, i_DIVL, i_CHK, i_CHK2 and friends stay compiled */
-        return false;
-    }
+    /* op is already the true opcode (DO_GET_OPCODE mapped it once); a
+     * second get_opcode_cft_map() would index junk. See #2315. */
+    return jit_trap_demote_mnemo(table68k[op].mnemo);
 }
 #endif
 

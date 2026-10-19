@@ -3,6 +3,7 @@ package com.blitterstudio.amiberry.data
 import android.util.Log
 import com.blitterstudio.amiberry.data.model.AmigaModel
 import com.blitterstudio.amiberry.data.model.EmulatorSettings
+import com.blitterstudio.amiberry.data.model.EmulatorSettingsConstraints
 import com.blitterstudio.amiberry.data.model.HardDrive
 import java.io.File
 import java.io.IOException
@@ -30,13 +31,14 @@ object ConfigParser {
 		"floppy0", "floppy0type", "floppy1", "floppy1type",
 		"floppy2", "floppy2type", "floppy3", "floppy3type",
 		"cdimage0",
-		"sound_output", "sound_frequency", "sound_channels",
+		"sound_output", "sound_frequency", "sound_max_buff", "sound_channels",
 		"gfx_width", "gfx_height", "gfx_correct_aspect", "gfx_auto_crop",
 		"amiberry.gfx_correct_aspect", "amiberry.gfx_auto_crop",
 		"scaling_method", "amiberry.scaling_method", "gfx_autoresolution", "amiberry.shader",
 		"joyport0", "joyport1",
 		"joyport0mousemap", "joyport1mousemap",
-		"amiberry.onscreen_joystick", "amiberry.vkbd_enabled", "amiberry.vkbd_numpad", "amiberry.vkbd_toggle", "input.default_osk",
+		"input.joymouse_speed_analog",
+		"amiberry.onscreen_joystick", "amiberry.vkbd_enabled", "amiberry.vkbd_touch_button", "amiberry.vkbd_numpad", "amiberry.vkbd_toggle", "input.default_osk",
 		"amiberry.android_joyport1",
 		"use_gui", "config_description", "config_hardware_path"
 	)
@@ -105,6 +107,9 @@ object ConfigParser {
 	}
 
 	private fun buildSettings(kv: Map<String, String>, hardDrives: List<HardDrive>): EmulatorSettings {
+		// vkbd_enabled is the native master switch; the KB touch button and the
+		// gamepad toggle are only reachable while it is on (see ConfigGenerator).
+		val keyboardAvailable = kv["amiberry.vkbd_enabled"]?.toBool(true) ?: kv["input.default_osk"].toBool(true)
 		return EmulatorSettings(
 			baseModel = guessModel(kv),
 			cpuModel = kv["cpu_model"]?.toIntOrNull() ?: 68000,
@@ -117,7 +122,7 @@ object ConfigParser {
 
 			chipset = kv["chipset"] ?: "ocs",
 			immediateBlits = kv["immediate_blits"].toBool(false),
-			collisionLevel = kv["collision_level"] ?: "playfields",
+			collisionLevel = kv["collision_level"] ?: "full",
 			cycleExact = kv["cycle_exact"].toBool(false),
 			ntsc = kv["ntsc"].toBool(false),
 
@@ -142,7 +147,10 @@ object ConfigParser {
 			hardDrives = hardDrives,
 
 			soundOutput = kv["sound_output"] ?: "exact",
-			soundFreq = kv["sound_frequency"]?.toIntOrNull() ?: 44100,
+			soundFreq = kv["sound_frequency"]?.toIntOrNull()
+				?: EmulatorSettingsConstraints.DEFAULT_SOUND_FREQUENCY,
+			soundBuffer = kv["sound_max_buff"]?.toIntOrNull()
+				?: EmulatorSettingsConstraints.DEFAULT_SOUND_BUFFER,
 			soundChannels = kv["sound_channels"] ?: "stereo",
 
 			gfxWidth = kv["gfx_width"]?.toIntOrNull() ?: 720,
@@ -165,15 +173,22 @@ object ConfigParser {
 				}
 			},
 			onScreenJoystick = kv["amiberry.onscreen_joystick"].toBool(true),
-			onScreenKeyboard = kv["amiberry.vkbd_enabled"]?.toBool(true) ?: kv["input.default_osk"].toBool(true),
+			onScreenKeyboardButton = keyboardAvailable && kv["amiberry.vkbd_touch_button"].toBool(true),
 			onScreenKeyboardNumpad = kv["amiberry.vkbd_numpad"].toBool(false),
 			// "default" is the explicit reset sentinel (see ConfigGenerator): parse it
 			// back to the emulator default (null) while the key stays explicit, so the
 			// remembered-control fallback cannot override a saved Default choice.
-			// "" (explicitly disabled) and button names round-trip unchanged.
-			onScreenKeyboardToggle = kv["amiberry.vkbd_toggle"]?.takeIf { it != "default" },
+			// "" (explicitly disabled) and button names round-trip unchanged. With the
+			// keyboard switched off the toggle is inert, so it reads as disabled.
+			onScreenKeyboardToggle = if (keyboardAvailable) {
+				kv["amiberry.vkbd_toggle"]?.takeIf { it != "default" }
+			} else {
+				""
+			},
 			joyport0MouseMap = (kv["joyport0mousemap"]?.toIntOrNull() ?: 0) > 0,
-			joyport1MouseMap = (kv["joyport1mousemap"]?.toIntOrNull() ?: 0) > 0
+			joyport1MouseMap = (kv["joyport1mousemap"]?.toIntOrNull() ?: 0) > 0,
+			analogMouseSpeed = kv["input.joymouse_speed_analog"]?.toIntOrNull()
+				?: EmulatorSettingsConstraints.DEFAULT_ANALOG_MOUSE_SPEED
 		)
 	}
 

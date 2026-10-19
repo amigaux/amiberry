@@ -33,6 +33,7 @@
 #include <vector>
 #include <unordered_map>
 #include <functional>
+#include <nlohmann/json.hpp>
 
 #include "sysdeps.h"
 #include "options.h"
@@ -45,6 +46,7 @@
 #include "newcpu.h"
 #include "traps.h"
 #include "xwin.h"
+#include "gdb_server.h"
 #include "keyboard.h"
 #include "inputdevice.h"
 #include "drawing.h"
@@ -66,7 +68,10 @@
 #include "amiberry_input.h"
 #include "amiberry_adpf.h"
 #include "amiberry_rp9.h"
+#include "amiberry_reset_chipset_prefs.h"
 #include "amiberry_update.h"
+#include "amiberry_curl.h"
+#include "amiberry_update_asset_policy.h"
 #include "clipboard.h"
 #include "dpi_handler.hpp"
 #include "gui_layout_scale.h"
@@ -575,6 +580,7 @@ int pissoff_value = 15000 * CYCLE_UNIT;
 int pissoff_nojit_value = 160 * CYCLE_UNIT;
 int multithread_enabled = 1;
 
+bool amiberry_dump_config_mode = false;
 static TCHAR* inipath = nullptr;
 extern FILE* debugfile;
 static int forceroms;
@@ -826,6 +832,57 @@ extern void signal_buserror(int signum, siginfo_t* info, void* ptr);
 extern void signal_term(int signum, siginfo_t* info, void* ptr);
 #endif
 
+#if defined(CPU_arm) && !defined(_WIN32)
+#if defined(JIT) && defined(JIT_DEBUG_MEM_CORRUPTION)
+extern bool jit_dbg_is_sigsegv_handler(void (*handler)(int, siginfo_t*, void*));
+#endif
+
+static bool install_fault_signal_handler(const int signum, const char* name,
+	void (*handler)(int, siginfo_t*, void*))
+{
+	struct sigaction current{};
+	if (sigaction(signum, nullptr, &current) == 0) {
+		if ((current.sa_flags & SA_SIGINFO) && current.sa_sigaction == handler)
+			return true;
+#if defined(JIT) && defined(JIT_DEBUG_MEM_CORRUPTION)
+		// The JIT page guard chains to signal_segv(); keep it in front.
+		if (signum == SIGSEGV && (current.sa_flags & SA_SIGINFO)
+			&& jit_dbg_is_sigsegv_handler(current.sa_sigaction))
+			return true;
+#endif
+		if (current.sa_handler != SIG_DFL && current.sa_handler != SIG_IGN)
+			write_log("Reclaiming %s handler installed by another component.\n", name);
+	}
+
+	struct sigaction action{};
+	action.sa_sigaction = handler;
+	action.sa_flags = SA_SIGINFO;
+	if (sigaction(signum, &action, nullptr) < 0) {
+		write_log("Failed to set signal handler (%s).\n", name);
+		return false;
+	}
+	return true;
+}
+#endif
+
+// JIT direct memory access depends on our fault handlers seeing the original
+// faulting context (e.g. Kickstart probing past the RAMSEY banks). SDL's evdev
+// console keyboard code (KMSDRM) installs its own SIGSEGV/SIGILL/SIGBUS handlers
+// whenever it mutes a keyboard: they restore the console, reinstate the previous
+// handler and re-raise with raise(), so ours only sees the raise() context and
+// JIT recovery fails. Reinstall ours on top after SDL init and keyboard hotplug.
+// Unhandled faults still restore the console: signal_segv() calls SDL_Quit().
+bool install_fault_signal_handlers()
+{
+#if defined(CPU_arm) && !defined(_WIN32)
+	return install_fault_signal_handler(SIGSEGV, "SIGSEGV", signal_segv)
+		&& install_fault_signal_handler(SIGILL, "SIGILL", signal_segv)
+		&& install_fault_signal_handler(SIGBUS, "SIGBUS", signal_buserror);
+#else
+	return true;
+#endif
+}
+
 extern void set_last_active_config(const char* filename);
 
 std::string home_dir;
@@ -1011,6 +1068,7 @@ std::string harddrive_path;
 std::string cdrom_path;
 std::string logfile_path;
 std::string floppy_sounds_dir;
+static bool floppy_sounds_dir_is_default = true;
 std::string data_dir;
 std::string saveimage_dir;
 std::string savestate_dir;
@@ -1102,6 +1160,7 @@ int max_uae_height;
 
 int main(int argc, char* argv[]);
 static void init_amiberry_dirs(bool portable_mode, bool materialize_host_roots = true);
+static bool is_valid_plugins_override(const std::string& path);
 void save_amiberry_settings();
 
 static const char* get_settings_resolution_source_name(const settings_resolution_source source)
@@ -1522,16 +1581,6 @@ void unsetminimized(const int monid)
 	else if (minimized > 0)
 		full_redraw_all();
 	minimized = 0;
-}
-
-void refreshtitle()
-{
-	//for (int i = 0; i < MAX_AMIGAMONITORS; i++) {
-	//	struct AmigaMonitor* mon = &AMonitors[i];
-	//	if (mon->sdl_window && isfullscreen() == 0) {
-	//		setmaintitle(mon->monitor_id);
-	//	}
-	//}
 }
 
 void setpriority(const int prio)
@@ -2558,8 +2607,15 @@ static int setsizemove(AmigaMonitor* mon, SDL_Window* hWnd)
 			if (canstretch(mon)) {
 				int w = mon->mainwin_rect.w;
 				int h = mon->mainwin_rect.h;
+#ifdef __ANDROID__
+				// Android's activity surface is already the client area. Desktop frame
+				// deltas are invalid while the surface changes orientation.
+				const int content_w = w;
+				const int content_h = h;
+#else
 				const int content_w = w - mon->window_extra_width;
 				const int content_h = h - mon->window_extra_height;
+#endif
 				if (content_w != changed_prefs.gfx_monitor[mon->monitor_id].gfx_size_win.width ||
 					content_h != changed_prefs.gfx_monitor[mon->monitor_id].gfx_size_win.height) {
 					changed_prefs.gfx_monitor[mon->monitor_id].gfx_size_win.width = content_w;
@@ -2902,7 +2958,7 @@ void handle_joy_device_event(const SDL_JoystickID which, const bool removed)
 	if (removed) {
 		osk_controllers.erase(which);
 		for (auto it = osk_hats.begin(); it != osk_hats.end();) {
-			if ((it->first >> 8) == which)
+			if ((it->first >> 8) == static_cast<Uint64>(which))
 				it = osk_hats.erase(it);
 			else
 				++it;
@@ -4181,6 +4237,12 @@ static void process_event(const SDL_Event& event)
 			handle_joy_device_event(event.jdevice.which, false);
 			break;
 
+#ifndef LIBRETRO
+		case SDL_EVENT_KEYBOARD_ADDED:
+			install_fault_signal_handlers();
+			break;
+#endif
+
 		case SDL_EVENT_JOYSTICK_REMOVED:
 			handle_joy_device_event(event.jdevice.which, true);
 			break;
@@ -4407,6 +4469,16 @@ int handle_msgpump(bool vblank)
 	 * every frame, so skipping it on any other thread is safe. */
 	if (!is_mainthread())
 		return 0;
+	if (vblank) {
+		// inputdevice_read_msg() calls this repeatedly in one vblank until the
+		// event queue is drained; advance the latch clock once per frame so a
+		// release deferred by the first call is not delivered by the next one.
+		static uae_u32 osj_latch_vsync = ~0u;
+		if (vsync_counter != osj_latch_vsync) {
+			osj_latch_vsync = vsync_counter;
+			on_screen_joystick_advance_frame();
+		}
+	}
 #if defined(AMIBERRY_MACOS) && !defined(LIBRETRO)
 	flush_macos_synthetic_mouse_releases();
 #endif
@@ -4436,6 +4508,7 @@ int handle_msgpump(bool vblank)
 
 bool handle_events()
 {
+	gdb_server_poll();
 	const AmigaMonitor* mon = &AMonitors[0];
 	static auto was_paused = 0;
 
@@ -4497,9 +4570,12 @@ void logging_init()
 	if (amiberry_options.write_logfile)
 	{
 		static int first = 0;
-		if (first > 1)
+		// A later amiberry_main() run (libretro reload) arrives here after
+		// logging_cleanup() closed the file, so only skip reopening while it is open.
+		if (first > 1 && debugfile)
 		{
 			write_log("***** RESTART *****\n");
+			write_log_end_startup_capture();
 			return;
 		}
 		if (first == 1)
@@ -4516,7 +4592,12 @@ void logging_init()
 		first++;
 		write_log("%s Logfile\n\n", VersionStr);
 		write_log("%s\n", get_sdl_version_string().c_str());
+		write_log_end_startup_capture();
 		regstatus();
+	}
+	else
+	{
+		write_log_end_startup_capture();
 	}
 }
 
@@ -5007,6 +5088,51 @@ static bool path_strings_match(const std::string& lhs, const std::string& rhs)
 	return normalize_path_for_compare(lhs) == normalize_path_for_compare(rhs);
 }
 
+static const char* get_configured_install_datadir();
+#if !defined(LIBRETRO) && !defined(AMIBERRY_IOS) && !defined(AMIBERRY_MACOS) && !defined(__ANDROID__) && !defined(_WIN32)
+static std::string get_relocated_installed_data_root();
+#endif
+
+// Earlier versions persisted the derived floppy-sound location. A saved value
+// is a stale default only where Amiberry itself computed it: a known
+// installation root or an AppImage runtime directory. Any other directory is a
+// user choice, even when it is temporarily unavailable.
+static bool is_computed_floppy_sounds_dir(const std::string& path)
+{
+#if !defined(LIBRETRO) && !defined(AMIBERRY_IOS) && !defined(AMIBERRY_MACOS) && !defined(__ANDROID__) && !defined(_WIN32)
+	if (path.empty())
+		return false;
+
+	const auto normalized = normalize_path_for_compare(path);
+	const auto is_floppy_sounds_of = [&](const std::string& root)
+	{
+		return !root.empty()
+			&& path_strings_match(normalized, join_path(join_path(root, "data"), "floppy_sounds"));
+	};
+	if (is_floppy_sounds_of(AMIBERRY_DATADIR)
+		|| is_floppy_sounds_of(get_relocated_installed_data_root())
+		|| is_floppy_sounds_of("/usr/share/amiberry")
+		|| is_floppy_sounds_of("/usr/local/share/amiberry"))
+		return true;
+
+	// The AppImage runtime mounts or extracts the image to a fresh
+	// <tmp>/.mount_*/usr/<datadir>/amiberry directory on every launch.
+	const std::filesystem::path normalized_path(normalized);
+	const auto appdir_suffix = (std::filesystem::path("usr") / get_configured_install_datadir()
+		/ "amiberry" / "data" / "floppy_sounds").lexically_normal();
+	const std::vector<std::filesystem::path> path_components(normalized_path.begin(), normalized_path.end());
+	const std::vector<std::filesystem::path> suffix_components(appdir_suffix.begin(), appdir_suffix.end());
+	if (suffix_components.size() >= path_components.size()
+		|| !std::equal(suffix_components.rbegin(), suffix_components.rend(), path_components.rbegin()))
+		return false;
+	const auto appdir_name = path_components[path_components.size() - suffix_components.size() - 1].string();
+	return appdir_name.rfind(".mount_", 0) == 0 || appdir_name.rfind("appimage_extracted_", 0) == 0;
+#else
+	(void)path;
+	return false;
+#endif
+}
+
 static std::string lowercase_path_for_compare(const std::string& path)
 {
 	auto normalized = normalize_path_for_compare(path);
@@ -5303,6 +5429,7 @@ static void clear_base_content_path_preserving_overrides()
 
 	const auto previous_retroarch_file = retroarch_file;
 	const auto previous_floppy_sounds_dir = floppy_sounds_dir;
+	const auto previous_floppy_sounds_dir_is_default = floppy_sounds_dir_is_default;
 	const auto previous_plugins_dir = plugins_dir;
 
 	base_content_path.clear();
@@ -5310,41 +5437,255 @@ static void clear_base_content_path_preserving_overrides()
 
 	retroarch_file = previous_retroarch_file;
 	floppy_sounds_dir = previous_floppy_sounds_dir;
+	floppy_sounds_dir_is_default = previous_floppy_sounds_dir_is_default;
 	plugins_dir = previous_plugins_dir;
 	apply_base_content_path_set(merge_base_content_path_overrides(get_current_base_content_path_set(),
 		previous_paths, previous_baseline_paths));
 }
 
-// convert path to absolute
-void fullpath(TCHAR* path, int size, bool userelative)
+static std::string get_portable_root_directory();
+
+static bool is_path_separator(const TCHAR c)
 {
-	// Resolve absolute path
-	TCHAR tmp1[MAX_DPATH];
-	tmp1[0] = 0;
-#ifdef _WIN32
-	if (_fullpath(tmp1, path, MAX_DPATH) != nullptr)
-#else
-	if (realpath(path, tmp1) != nullptr)
-#endif
-	{
-		if (_tcsnicmp(path, tmp1, _tcslen(tmp1)) != 0)
-			_tcscpy(path, tmp1);
-	}
-	else if (path[0] != 0)
-	{
-		const auto path_len = _tcslen(path);
-		const bool pseudo_path = path[0] == ':';
-		const bool optional_geometry_file = errno == ENOENT && path_len >= 4
-			&& _tcsicmp(path + path_len - 4, _T(".geo")) == 0;
-		if (!pseudo_path && !optional_geometry_file)
-			write_log("fullpath: realpath() failed for '%s' (errno=%d), using path as-is.\n", path, errno);
-	}
+	return c == '/' || c == '\\';
 }
 
-// convert path to absolute
+// "./", ".\", "../" and "..\" prefixes mark paths relative to the relative path base.
+static bool is_base_relative_path(const TCHAR* path)
+{
+	if (path[0] != '.')
+		return false;
+	const int dots = path[1] == '.' ? 2 : 1;
+	return is_path_separator(path[dots]);
+}
+
+static bool get_absolute_path(const TCHAR* path, TCHAR* out)
+{
+#ifdef _WIN32
+	return _fullpath(out, path, MAX_DPATH) != nullptr;
+#else
+	return realpath(path, out) != nullptr;
+#endif
+}
+
+static bool host_path_exists(const std::string& path)
+{
+	std::error_code ec;
+	return std::filesystem::exists(path, ec);
+}
+
+// While command-line arguments are parsed, "./" paths mean what the user typed: relative
+// to the working directory. Configuration files switch this off while they load.
+static bool cmdline_path_mode = false;
+
+bool target_set_cmdline_path_mode(const bool enable)
+{
+	const bool previous = cmdline_path_mode;
+	cmdline_path_mode = enable;
+	return previous;
+}
+
+// Existing paths become absolute now, so later loads cannot re-resolve them against the
+// relative path base. Missing paths keep the pre-relative-paths handling of their option.
+static bool resolve_path_from_working_directory(TCHAR* path, const int size)
+{
+	TCHAR absolute[MAX_DPATH];
+	if (!host_path_exists(path) || !get_absolute_path(path, absolute)
+		|| _tcslen(absolute) >= static_cast<size_t>(size))
+		return false;
+	_tcscpy(path, absolute);
+	return true;
+}
+
+// Portable installs anchor relative paths to the executable directory, so they survive
+// drive letter and mount point changes. Other installs anchor them to the content home.
+std::string get_relative_path_base()
+{
+	if (g_portable_mode)
+	{
+		static const std::string portable_root = get_portable_root_directory();
+		if (!portable_root.empty())
+			return portable_root;
+	}
+	return home_dir;
+}
+
+#ifdef _WIN32
+static constexpr char native_path_separator = '\\';
+#else
+static constexpr char native_path_separator = '/';
+#endif
+
+static std::string strip_trailing_separators(std::string path)
+{
+	while (!path.empty() && is_path_separator(path.back()))
+		path.pop_back();
+	return path;
+}
+
+// The relative path base without trailing separators, as configured and in canonical form.
+// The spellings differ when the base is reached through a symlink.
+struct relative_path_base_spellings
+{
+	bool available = false;
+	std::string configured;
+	std::string canonical;
+};
+
+static relative_path_base_spellings get_relative_path_base_spellings()
+{
+	relative_path_base_spellings base;
+	const auto configured = get_relative_path_base();
+	if (configured.empty())
+		return base;
+	base.available = true;
+	base.configured = strip_trailing_separators(configured);
+	TCHAR absolute[MAX_DPATH];
+	base.canonical = strip_trailing_separators(
+		get_absolute_path(configured.c_str(), absolute) ? std::string(absolute) : configured);
+	return base;
+}
+
+// Roots keep their separator: "E:" alone names the drive's current directory, not its root.
+static std::string get_base_directory_path(const std::string& stripped_base)
+{
+	if (stripped_base.empty() || (stripped_base.size() == 2 && stripped_base[1] == ':'))
+		return stripped_base + native_path_separator;
+	return stripped_base;
+}
+
+static bool path_chars_match(const TCHAR a, const TCHAR b)
+{
+	if (is_path_separator(a) && is_path_separator(b))
+		return true;
+#if defined(_WIN32) || defined(__APPLE__)
+	return _totlower(a) == _totlower(b);
+#else
+	return a == b;
+#endif
+}
+
+bool target_resolve_relative_path(TCHAR* path, const int size)
+{
+	if (!is_base_relative_path(path))
+		return false;
+	if (cmdline_path_mode)
+		return resolve_path_from_working_directory(path, size);
+	const auto base = get_relative_path_base_spellings();
+	if (!base.available)
+		return false;
+
+	// "./" alone names the base itself.
+	const TCHAR* rest = path[1] == '.' ? path : path + 2;
+	if (!rest[0])
+	{
+		const auto directory = get_base_directory_path(base.canonical);
+		if (directory.size() >= static_cast<size_t>(size))
+			return false;
+		_tcscpy(path, directory.c_str());
+		return true;
+	}
+
+	std::string candidate = base.canonical + native_path_separator + rest;
+	// A path typed relative to the working directory (command line, launcher) still wins
+	// when it only exists there.
+	if (!host_path_exists(candidate) && host_path_exists(path))
+		return false;
+
+	TCHAR absolute[MAX_DPATH];
+	if (get_absolute_path(candidate.c_str(), absolute))
+	{
+		candidate = absolute;
+		// Directory entries keep their trailing separator, as callers append file names.
+		if (is_path_separator(path[_tcslen(path) - 1]) && !is_path_separator(candidate.back()))
+			candidate += native_path_separator;
+	}
+	if (candidate.size() >= static_cast<size_t>(size))
+		return false;
+	_tcscpy(path, candidate.c_str());
+	return true;
+}
+
+static bool make_path_relative_to(const TCHAR* path, const std::string& stripped_base, std::string& relative)
+{
+	const size_t path_len = _tcslen(path);
+	if (path_len < stripped_base.size())
+		return false;
+	for (size_t i = 0; i < stripped_base.size(); i++)
+	{
+		if (!path_chars_match(path[i], stripped_base[i]))
+			return false;
+	}
+	if (path_len > stripped_base.size() && !is_path_separator(path[stripped_base.size()]))
+		return false;
+
+	// Forward slashes keep the stored path usable on every host.
+	relative = "./";
+	const TCHAR* rest = path + stripped_base.size();
+	while (is_path_separator(*rest))
+		rest++;
+	for (; *rest; rest++)
+		relative += is_path_separator(*rest) ? '/' : *rest;
+	return true;
+}
+
+bool target_make_relative_path(TCHAR* path, const int size)
+{
+	if (!path[0] || is_base_relative_path(path))
+		return false;
+	const auto base = get_relative_path_base_spellings();
+	if (!base.available)
+		return false;
+
+	// Paths derived from the configured base keep its spelling; resolved paths are canonical.
+	std::string relative;
+	if (!make_path_relative_to(path, base.configured, relative)
+		&& !make_path_relative_to(path, base.canonical, relative))
+	{
+		TCHAR canonical[MAX_DPATH];
+		if (!get_absolute_path(path, canonical) || !make_path_relative_to(canonical, base.canonical, relative))
+			return false;
+	}
+	if (relative.size() >= static_cast<size_t>(size))
+		return false;
+	_tcscpy(path, relative.c_str());
+	return true;
+}
+
+// convert path to absolute, or to base-relative when userelative is set
+void fullpath(TCHAR* path, int size, bool userelative)
+{
+	// Empty means unset; _fullpath() would turn it into the working directory.
+	if (!path[0])
+		return;
+	if (!target_resolve_relative_path(path, size))
+	{
+		TCHAR tmp1[MAX_DPATH];
+		tmp1[0] = 0;
+		if (get_absolute_path(path, tmp1))
+		{
+			if (_tcsnicmp(path, tmp1, _tcslen(tmp1)) != 0)
+				_tcscpy(path, tmp1);
+		}
+		else
+		{
+			const auto path_len = _tcslen(path);
+			const bool pseudo_path = path[0] == ':';
+			const bool optional_geometry_file = errno == ENOENT && path_len >= 4
+				&& _tcsicmp(path + path_len - 4, _T(".geo")) == 0;
+			if (!pseudo_path && !optional_geometry_file)
+				write_log("fullpath: realpath() failed for '%s' (errno=%d), using path as-is.\n", path, errno);
+		}
+	}
+	if (userelative)
+		target_make_relative_path(path, size);
+}
+
+// Amiberry never changes into the relative path base, so paths used at runtime stay
+// absolute. The relative form is produced only when configurations are written.
 void fullpath(TCHAR* path, const int size)
 {
-	fullpath(path, size, relativepaths);
+	fullpath(path, size, false);
 }
 
 bool target_isrelativemode()
@@ -5704,7 +6045,8 @@ void target_fixup_options(uae_prefs* p)
 	}
 
 	if ((p->gfx_apmode[0].gfx_vsyncmode || p->gfx_apmode[1].gfx_vsyncmode)) {
-		if (p->produce_sound && sound_devices[p->soundcard]->type == SOUND_DEVICE_SDL2) {
+		if (p->produce_sound && sound_devices[p->soundcard]
+			&& sound_devices[p->soundcard]->type == SOUND_DEVICE_SDL) {
 			p->soundcard = 0;
 		}
 	}
@@ -5763,7 +6105,13 @@ void target_default_options(uae_prefs* p, const int type)
 		p->rtgallowscaling = false;
 		p->rtgscaleaspectratio = -1;
 		p->rtgvblankrate = 0;
+#ifdef LIBRETRO
+		// libretro presents the raw surface without the RTG cursor overlay,
+		// so Picasso96 must keep drawing the pointer into video memory.
 		p->rtg_hardwaresprite = false;
+#else
+		p->rtg_hardwaresprite = true;
+#endif
 		p->rtg_overlay = true;
 		p->rtg_vgascreensplit = true;
 		p->rtg_paletteswitch = true;
@@ -5793,6 +6141,8 @@ void target_default_options(uae_prefs* p, const int type)
 		//	_sntprintf(p->input_config_name[i], sizeof p->input_config_name[i] / sizeof(TCHAR), buf, i + 1);
 		//p->aviout_xoffset = -1;
 		//p->aviout_yoffset = -1;
+
+		p->ipc_disable_logging=false;
 	}
 	if (type == 1 || type == 0 || type == 3) {
 		p->uaescsimode = UAESCSI_CDEMU;
@@ -5891,9 +6241,6 @@ void target_default_options(uae_prefs* p, const int type)
 	if (amiberry_options.default_vertical_centering)
 		p->gfx_ycenter = 2;
 
-	if (amiberry_options.default_frameskip)
-		p->gfx_framerate = 2;
-
 	p->soundcard_default = true;
 
 	if (amiberry_options.default_stereo_separation >= 0 && amiberry_options.default_stereo_separation <= 10)
@@ -5974,16 +6321,18 @@ void target_default_options(uae_prefs* p, const int type)
 
 	// On-screen keyboard default options
 	p->vkbd_enabled = amiberry_options.default_vkbd_enabled;
+	p->vkbd_touch_button = true;
 	p->vkbd_numpad = false;
 
 #ifdef __ANDROID__
 	// Touch-only Android: enable on-screen controls by default. If a physical
-	// gamepad is already connected at startup, disable them so they don't
-	// obscure the emulation for users who have real hardware. User overrides
-	// from a loaded .uae config still take precedence (applied after defaults).
+	// gamepad is already connected at startup, hide the touch joystick so it
+	// doesn't obscure the emulation for users who have real hardware. The
+	// on-screen keyboard stays available: a gamepad-only device (e.g. Android
+	// TV) has no other way to type. User overrides from a loaded .uae config
+	// still take precedence (applied after defaults).
 	if (SDL_HasJoystick()) {
 		p->onscreen_joystick = false;
-		p->vkbd_enabled = false;
 	}
 #endif
 	if (amiberry_options.default_vkbd_language[0])
@@ -6055,6 +6404,8 @@ void target_save_options(zfile* f, uae_prefs* p)
 	cfgfile_target_dwrite_str_escape(f, _T("parallel_port"), p->prtname[0] ? p->prtname : _T("none"));
 	cfgfile_target_dwrite_str_escape(f, _T("midiout_device_name"), p->midioutdev[0] ? p->midioutdev : _T("none"));
 	cfgfile_target_dwrite_str_escape(f, _T("midiin_device_name"), p->midiindev[0] ? p->midiindev : _T("none"));
+
+	cfgfile_target_dwrite_bool(f, _T("ipc_disable_logging"), p->ipc_disable_logging);
 #else
 	cfgfile_target_dwrite (f, _T("midiout_device"), _T("%d"), p->midioutdev);
 	cfgfile_target_dwrite (f, _T("midiin_device"), _T("%d"), p->midiindev);
@@ -6158,6 +6509,7 @@ void target_save_options(zfile* f, uae_prefs* p)
 
 	cfgfile_target_dwrite_bool(f, _T("onscreen_joystick"), p->onscreen_joystick);
 	cfgfile_target_dwrite_bool(f, _T("vkbd_enabled"), p->vkbd_enabled);
+	cfgfile_target_dwrite_bool(f, _T("vkbd_touch_button"), p->vkbd_touch_button);
 	cfgfile_target_dwrite_bool(f, _T("vkbd_numpad"), p->vkbd_numpad);
 	cfgfile_target_dwrite(f, _T("vkbd_transparency"), "%d", p->vkbd_transparency);
 	cfgfile_target_dwrite_str(f, _T("vkbd_language"), p->vkbd_language);
@@ -6318,6 +6670,7 @@ static int target_parse_option_host(uae_prefs *p, const TCHAR *option, const TCH
 		return 1;
 
 	if (cfgfile_yesno(option, value, _T("vkbd_enabled"), &p->vkbd_enabled)
+		|| cfgfile_yesno(option, value, _T("vkbd_touch_button"), &p->vkbd_touch_button)
 		|| cfgfile_yesno(option, value, _T("vkbd_numpad"), &p->vkbd_numpad)
 		|| cfgfile_yesno(option, value, _T("vkbd_hires"), &p->vkbd_hires)
 		|| cfgfile_yesno(option, value, _T("vkbd_exit"), &p->vkbd_exit)
@@ -6487,6 +6840,9 @@ static int target_parse_option_host(uae_prefs *p, const TCHAR *option, const TCH
 		return 1;
 	}
 
+	if (cfgfile_yesno(option, value, _T("ipc_disable_logging"), &p->ipc_disable_logging))
+		return 1;
+
 	return 0;
 }
 
@@ -6590,8 +6946,12 @@ void set_nvram_path(const std::string& newpath)
 
 void set_plugins_path(const std::string& newpath)
 {
-	plugins_dir = newpath;
-	macos_bookmark_store(newpath);
+	if (is_valid_plugins_override(newpath)) {
+		plugins_dir = normalize_path_string(newpath);
+		macos_bookmark_store(plugins_dir);
+	} else {
+		plugins_dir.clear();
+	}
 }
 
 void set_video_path(const std::string& newpath)
@@ -6908,16 +7268,9 @@ std::string get_nvram_path()
 	return fix_trailing(nvram_dir);
 }
 
-std::string get_plugins_path()
+std::string get_plugins_override_path()
 {
-	const auto env_plugins_dir = getenv("AMIBERRY_PLUGINS_DIR");
-	if (env_plugins_dir != nullptr && env_plugins_dir[0] != '\0')
-	{
-		std::string path = env_plugins_dir;
-		return fix_trailing(path);
-	}
-
-	return fix_trailing(plugins_dir);
+	return plugins_dir;
 }
 
 std::string get_screenshot_path()
@@ -6968,6 +7321,7 @@ std::string get_floppy_sounds_path()
 void set_floppy_sounds_path(const std::string& newpath)
 {
 	floppy_sounds_dir = newpath;
+	floppy_sounds_dir_is_default = false;
 	macos_bookmark_store(newpath);
 }
 
@@ -7203,6 +7557,18 @@ void read_directory(const std::string& path, std::vector<std::string>* dirs, std
 		sort(files->begin(), files->end());
 }
 
+// Portable installs store amiberry.conf paths relative to the executable directory when
+// relative paths are enabled, so the whole folder can move to another drive or mount point.
+static std::string get_settings_path_for_save(const std::string& value)
+{
+	if (!g_portable_mode || !relativepaths || value.empty() || value.size() >= MAX_DPATH)
+		return value;
+	TCHAR path[MAX_DPATH];
+	_tcscpy(path, value.c_str());
+	target_make_relative_path(path, MAX_DPATH);
+	return path;
+}
+
 bool save_amiberry_settings_with_result()
 {
 	ensure_parent_directory_exists(amiberry_conf_file);
@@ -7225,6 +7591,10 @@ bool save_amiberry_settings_with_result()
 	auto write_string_option = [&](const char* name, const std::string& value) {
 		_sntprintf(buffer, MAX_DPATH, "%s=%s\n", name, value.c_str());
 		fputs(buffer, f);
+		};
+
+	auto write_path_option = [&](const char* name, const std::string& value) {
+		write_string_option(name, get_settings_path_for_save(value));
 		};
 
 	auto write_float_option = [&](const char* name, const float value) {
@@ -7290,8 +7660,6 @@ bool save_amiberry_settings_with_result()
 	// Enable Auto Resolution Switching by default?
 	write_int_option("default_gfx_autoresolution", amiberry_options.default_gfx_autoresolution);
 
-	// Enable frameskip by default?
-	write_bool_option("default_frameskip", amiberry_options.default_frameskip);
 	write_bool_option("perf_log", amiberry_options.perf_log);
 	write_bool_option("slow_host_warning", amiberry_options.slow_host_warning);
 	write_bool_option("use_adpf", amiberry_options.use_adpf);
@@ -7432,13 +7800,16 @@ bool save_amiberry_settings_with_result()
 		: get_base_content_path_set(base_content_path);
 	auto write_managed_path_option = [&](const managed_path_option_descriptor& descriptor, const std::string& value) {
 		if (base_content_path.empty() || !path_strings_match(value, derived_base_paths.*(descriptor.member)))
-			write_string_option(descriptor.name, value);
+			write_path_option(descriptor.name, value);
 	};
 
-	write_string_option("base_content_path", base_content_path);
-	write_string_option("retroarch_config", retroarch_file);
-	write_string_option("floppy_sounds_dir", floppy_sounds_dir);
-	write_string_option("plugins_dir", plugins_dir);
+	write_bool_option("relative_paths", relativepaths != 0);
+	write_path_option("base_content_path", base_content_path);
+	write_path_option("retroarch_config", retroarch_file);
+	if (!floppy_sounds_dir_is_default)
+		write_path_option("floppy_sounds_dir", floppy_sounds_dir);
+	if (!plugins_dir.empty())
+		write_path_option("plugins_dir", plugins_dir);
 	write_managed_path_option(base_content_managed_path_options[0], config_path);
 	write_managed_path_option(base_content_managed_path_options[1], controllers_path);
 	write_managed_path_option(base_content_managed_path_options[2], whdboot_path);
@@ -7465,7 +7836,7 @@ bool save_amiberry_settings_with_result()
 	fputs(buffer, f);
 	for (auto& i : lstMRUDiskList)
 	{
-		write_string_option("Diskfile", i);
+		write_path_option("Diskfile", i);
 	}
 
 	// Recent CD entries (these are used in the dropdown controls)
@@ -7473,7 +7844,7 @@ bool save_amiberry_settings_with_result()
 	fputs(buffer, f);
 	for (auto& i : lstMRUCDList)
 	{
-		write_string_option("CDfile", i);
+		write_path_option("CDfile", i);
 	}
 
 	// Recent WHDLoad entries (these are used in the dropdown controls)
@@ -7482,7 +7853,7 @@ bool save_amiberry_settings_with_result()
 	fputs(buffer, f);
 	for (auto& i : lstMRUWhdloadList)
 	{
-		write_string_option("WHDLoadfile", i);
+		write_path_option("WHDLoadfile", i);
 	}
 	
 	const bool write_ok = ferror(f) == 0;
@@ -7580,6 +7951,7 @@ static bool parse_base_content_path_line(const char* path, char* linea, std::str
 	if (!cfgfile_string(option, value, "base_content_path", configured_base_path, sizeof configured_base_path))
 		return false;
 
+	target_resolve_relative_path(configured_base_path, sizeof configured_base_path);
 	value_out = normalize_path_string(configured_base_path);
 	return true;
 }
@@ -7605,8 +7977,23 @@ static bool parse_managed_path_option_line(const char* path, char* linea, manage
 		return false;
 
 	line_out.descriptor = descriptor;
+	target_resolve_relative_path(configured_path, sizeof configured_path);
 	line_out.value = normalize_path_string(configured_path);
 	return true;
+}
+
+static bool is_settings_path_option(const TCHAR* option)
+{
+	static const TCHAR* const path_options[] = {
+		_T("retroarch_config"), _T("floppy_sounds_dir"), _T("plugins_dir"), _T("cd_path"),
+		_T("Diskfile"), _T("CDfile"), _T("WHDLoadfile"),
+	};
+	for (const auto* path_option : path_options)
+	{
+		if (_tcscmp(option, path_option) == 0)
+			return true;
+	}
+	return find_base_content_managed_path_option(option) != nullptr;
 }
 
 static int parse_amiberry_settings_line(const char *path, char *linea)
@@ -7635,6 +8022,8 @@ static int parse_amiberry_settings_line(const char *path, char *linea)
 
 	if (!cfgfile_separate_linea(path, linea, option, value))
 		return 0;
+	if (is_settings_path_option(option))
+		target_resolve_relative_path(value, CONFIG_BLEN);
 
 	if (cfgfile_string(option, value, "Diskfile", tmpFile, sizeof tmpFile))
 	{
@@ -7710,14 +8099,34 @@ static int parse_amiberry_settings_line(const char *path, char *linea)
 		ret |= cfgfile_string(option, value, "logfile_path", logfile_path);
 		ret |= cfgfile_string(option, value, "rom_path", rom_path);
 		ret |= cfgfile_string(option, value, "rp9_path", rp9_path);
-		ret |= cfgfile_string(option, value, "floppy_sounds_dir", floppy_sounds_dir);
+		std::string configured_floppy_sounds_dir;
+		if (cfgfile_string(option, value, "floppy_sounds_dir", configured_floppy_sounds_dir))
+		{
+			if (is_computed_floppy_sounds_dir(configured_floppy_sounds_dir))
+			{
+				legacy_migration_state.settings_rewrite_needed = true;
+			}
+			else
+			{
+				floppy_sounds_dir = configured_floppy_sounds_dir;
+				floppy_sounds_dir_is_default = false;
+			}
+			ret = 1;
+		}
 		ret |= cfgfile_string(option, value, "saveimage_dir", saveimage_dir);
 		ret |= cfgfile_string(option, value, "savestate_dir", savestate_dir);
 		ret |= cfgfile_string(option, value, "ripper_path", ripper_path);
 		ret |= cfgfile_string(option, value, "inputrecordings_dir", input_dir);
 		ret |= cfgfile_string(option, value, "screenshot_dir", screenshot_dir);
 		ret |= cfgfile_string(option, value, "nvram_dir", nvram_dir);
-		ret |= cfgfile_string(option, value, "plugins_dir", plugins_dir);
+	{
+		std::string loaded_plugins_dir;
+		if (cfgfile_string(option, value, "plugins_dir", loaded_plugins_dir)) {
+			plugins_dir = is_valid_plugins_override(loaded_plugins_dir)
+				? normalize_path_string(loaded_plugins_dir) : std::string{};
+			ret = 1;
+		}
+	}
 		ret |= cfgfile_string(option, value, "video_dir", video_dir);
 		ret |= cfgfile_string(option, value, "themes_path", themes_path);
 		ret |= cfgfile_string(option, value, "shaders_path", shaders_path);
@@ -7726,6 +8135,12 @@ static int parse_amiberry_settings_line(const char *path, char *linea)
 		// save_amiberry_settings(). It's purpose is to provide -o amiberry_config=path
 		// command line option.
 		ret |= cfgfile_string(option, value, "amiberry_config", amiberry_conf_file);
+		bool relative_paths_enabled = relativepaths != 0;
+		if (cfgfile_yesno(option, value, "relative_paths", &relative_paths_enabled))
+		{
+			relativepaths = relative_paths_enabled ? 1 : 0;
+			ret = 1;
+		}
 		ret |= cfgfile_intval(option, value, "ROMs", &numROMs, 1);
 		ret |= cfgfile_intval(option, value, "MRUDiskList", &numDisks, 1);
 		ret |= cfgfile_intval(option, value, "MRUCDList", &numCDs, 1);
@@ -7753,7 +8168,6 @@ static int parse_amiberry_settings_line(const char *path, char *linea)
 		ret |= cfgfile_yesno(option, value, "default_vertical_centering", &amiberry_options.default_vertical_centering);
 		ret |= cfgfile_intval(option, value, "default_scaling_method", &amiberry_options.default_scaling_method, 1);
 		ret |= cfgfile_intval(option, value, "default_gfx_autoresolution", &amiberry_options.default_gfx_autoresolution, 1);
-		ret |= cfgfile_yesno(option, value, "default_frameskip", &amiberry_options.default_frameskip);
 		ret |= cfgfile_yesno(option, value, "perf_log", &amiberry_options.perf_log);
 		ret |= cfgfile_yesno(option, value, "slow_host_warning", &amiberry_options.slow_host_warning);
 		ret |= cfgfile_yesno(option, value, "use_adpf", &amiberry_options.use_adpf);
@@ -7978,6 +8392,86 @@ static std::string get_desktop_executable_directory()
 #endif
 }
 
+struct installed_resource_roots
+{
+	std::string prefix;
+	std::string data;
+	std::string plugins;
+};
+
+static const char* get_configured_install_bindir()
+{
+#if !defined(LIBRETRO) && !defined(AMIBERRY_IOS) && !defined(AMIBERRY_MACOS) && !defined(__ANDROID__) && !defined(_WIN32)
+	return AMIBERRY_INSTALL_BINDIR;
+#else
+	return "";
+#endif
+}
+
+static const char* get_configured_install_datadir()
+{
+#if !defined(LIBRETRO) && !defined(AMIBERRY_IOS) && !defined(AMIBERRY_MACOS) && !defined(__ANDROID__) && !defined(_WIN32)
+	return AMIBERRY_INSTALL_DATADIR;
+#else
+	return "";
+#endif
+}
+
+static const char* get_configured_install_libdir()
+{
+#if !defined(LIBRETRO) && !defined(AMIBERRY_IOS) && !defined(AMIBERRY_MACOS) && !defined(__ANDROID__) && !defined(_WIN32)
+	return AMIBERRY_INSTALL_LIBDIR;
+#else
+	return "";
+#endif
+}
+
+static const installed_resource_roots& get_relocated_installed_resource_roots()
+{
+	static const installed_resource_roots roots = []
+	{
+		installed_resource_roots result;
+#if !defined(LIBRETRO) && !defined(AMIBERRY_IOS) && !defined(AMIBERRY_MACOS) && !defined(__ANDROID__) && !defined(_WIN32)
+		auto executable_directory = std::filesystem::path(get_desktop_executable_directory()).lexically_normal();
+		if (executable_directory.filename().empty())
+			executable_directory = executable_directory.parent_path();
+		const auto configured_bindir = std::filesystem::path(AMIBERRY_INSTALL_BINDIR).lexically_normal();
+		if (executable_directory.empty() || configured_bindir.empty() || configured_bindir.is_absolute())
+			return result;
+
+		for (auto component = configured_bindir.end(); component != configured_bindir.begin();)
+		{
+			--component;
+			if (*component == "." || component->empty())
+				continue;
+			if (*component == ".." || executable_directory.empty()
+				|| executable_directory.filename() != *component)
+				return result;
+			executable_directory = executable_directory.parent_path();
+		}
+		if (executable_directory.empty())
+			return result;
+
+		result.prefix = normalize_path_string(executable_directory.string());
+		const auto data_root = (executable_directory / AMIBERRY_INSTALL_DATADIR / "amiberry").lexically_normal();
+		if (my_existsdir(data_root.string().c_str()))
+			result.data = normalize_path_string(data_root.string());
+		const auto plugins_root = (executable_directory / AMIBERRY_INSTALL_LIBDIR / "amiberry").lexically_normal();
+		if (my_existsdir(plugins_root.string().c_str()))
+			result.plugins = normalize_path_string(plugins_root.string());
+#endif
+		return result;
+	}();
+	return roots;
+}
+
+#if !defined(LIBRETRO) && !defined(AMIBERRY_IOS) && !defined(AMIBERRY_MACOS) && !defined(__ANDROID__) && !defined(_WIN32)
+static std::string get_relocated_installed_data_root()
+{
+	return get_relocated_installed_resource_roots().data;
+}
+#endif
+
 static std::string get_portable_root_directory()
 {
 	const auto executable_directory = get_desktop_executable_directory();
@@ -7998,6 +8492,10 @@ static std::string get_portable_mode_marker_path()
 
 static bool is_portable_mode_enabled()
 {
+#if defined(__linux__) && !defined(LIBRETRO)
+	if (get_linux_installation_kind() == linux_installation_kind::appimage)
+		return false;
+#endif
 	const auto portable_marker = get_portable_mode_marker_path();
 	if (portable_marker.empty())
 		return false;
@@ -8013,6 +8511,14 @@ bool get_portable_mode()
 #if !defined(__MACH__) && !defined(__ANDROID__)
 bool can_toggle_portable_mode(std::string* reason_out)
 {
+#if defined(__linux__) && !defined(LIBRETRO)
+	if (get_linux_installation_kind() == linux_installation_kind::appimage)
+	{
+		if (reason_out != nullptr)
+			*reason_out = "AppImage mounts are read-only. Create a sibling '<AppImage>.home' directory before launch to keep Amiberry data beside the image.";
+		return false;
+	}
+#endif
 	const auto portable_root = get_portable_root_directory();
 	if (portable_root.empty())
 	{
@@ -8069,6 +8575,28 @@ bool set_portable_mode(bool enable)
 }
 #endif
 
+static bool backup_file(const std::string& destination)
+{
+	if (!file_exists(destination))
+		return false;
+
+	write_log("Backup requested, renaming destination file %s to .bak\n", destination.c_str());
+	const auto dot_pos = destination.find_last_of('.');
+	const std::string new_filename = (dot_pos != std::string::npos)
+		? destination.substr(0, dot_pos).append(".bak")
+		: destination + ".bak";
+
+	if (file_exists(new_filename))
+		std::remove(new_filename.c_str());
+
+	if (std::rename(destination.c_str(), new_filename.c_str()) < 0)
+	{
+		write_log("%s\n", strerror(errno));
+		return false;
+	}
+	return true;
+}
+
 #ifndef LIBRETRO
 #ifdef AMIBERRY_HAS_CURL
 static size_t curl_write_file_cb(void* ptr, size_t size, size_t nmemb, void* userdata)
@@ -8117,6 +8645,16 @@ bool download_file(const std::string& source, const std::string& destination, bo
 		return false;
 	}
 
+	std::string ca_error;
+	if (!apply_effective_ca_bundle_to_curl(curl, &ca_error))
+	{
+		write_log("Failed to configure libcurl CA bundle: %s\n", ca_error.c_str());
+		curl_easy_cleanup(curl);
+		fclose(fp);
+		std::remove(tmp.c_str());
+		return false;
+	}
+
 	curl_easy_setopt(curl, CURLOPT_URL, source.c_str());
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_file_cb);
 	curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
@@ -8144,13 +8682,7 @@ bool download_file(const std::string& source, const std::string& destination, bo
 	{
 		if (file_exists(destination) && keep_backup)
 		{
-			write_log("Backup requested, renaming destination file %s to .bak\n", destination.c_str());
-			const std::string new_filename = destination.substr(0, destination.find_last_of('.')).append(".bak");
-			if (std::rename(destination.c_str(), new_filename.c_str()) < 0)
-			{
-				write_log(strerror(errno));
-				write_log("\n");
-			}
+			backup_file(destination);
 		}
 
 		write_log("Renaming downloaded temporary file %s to final destination\n", tmp.c_str());
@@ -8220,6 +8752,16 @@ bool download_file(const std::string& source, const std::string& destination, bo
 		return false;
 	}
 
+	std::string ca_error;
+	if (!apply_effective_ca_bundle_to_curl(curl, &ca_error))
+	{
+		write_log("Failed to configure libcurl CA bundle: %s\n", ca_error.c_str());
+		curl_easy_cleanup(curl);
+		fclose(fp);
+		std::remove(tmp.c_str());
+		return false;
+	}
+
 	download_progress_ctx pctx;
 	pctx.progress_cb = progress_cb;
 	pctx.cancel_flag = cancel_flag;
@@ -8254,13 +8796,7 @@ bool download_file(const std::string& source, const std::string& destination, bo
 	{
 		if (file_exists(destination) && keep_backup)
 		{
-			write_log("Backup requested, renaming destination file %s to .bak\n", destination.c_str());
-			const std::string new_filename = destination.substr(0, destination.find_last_of('.')).append(".bak");
-			if (std::rename(destination.c_str(), new_filename.c_str()) < 0)
-			{
-				write_log(strerror(errno));
-				write_log("\n");
-			}
+			backup_file(destination);
 		}
 
 		write_log("Renaming downloaded temporary file %s to final destination\n", tmp.c_str());
@@ -8381,25 +8917,26 @@ std::string get_data_directory(bool portable_mode)
 	}
 
 	const auto env_data_dir = getenv("AMIBERRY_DATA_DIR");
-	const auto xdg_data_home = get_xdg_data_home();
 
-	// 1: Check if the $AMIBERRY_DATA_DIR ENV variable is set
 	if (env_data_dir != nullptr && my_existsdir(env_data_dir))
 	{
-		// If the ENV variable is set, and it actually contains our data dir, use it
 		write_log("Using data directory from AMIBERRY_DATA_DIR: %s\n", env_data_dir);
 		return {env_data_dir};
 	}
-	// 2: Check for system-wide installation (e.g. from a .deb package)
+
+	const auto& installed_roots = get_relocated_installed_resource_roots();
+	if (!installed_roots.data.empty() && directory_exists(installed_roots.data, "/data"))
+	{
+		write_log("Using relocated data directory from %s\n", installed_roots.data.c_str());
+		return join_path(installed_roots.data, "data");
+	}
+
 	if (directory_exists(AMIBERRY_DATADIR, "/data"))
 	{
-		// If the data directory exists in AMIBERRY_DATADIR, use it
-		// This would be the default location after an installation with the .deb package
 		write_log("Using data directory from " AMIBERRY_DATADIR "\n");
 		return std::string(AMIBERRY_DATADIR) + "/data/";
 	}
 
-	// 3: Check for a local executable-relative data dir (e.g. local build or unpacked tree)
 	const auto executable_directory = get_desktop_executable_directory();
 	if (directory_exists(executable_directory, "/data"))
 	{
@@ -8635,94 +9172,171 @@ std::string get_config_directory(bool portable_mode)
 #endif
 }
 
-// Plugins that Amiberry can use, usually in the form of shared libraries
-std::string get_plugins_directory(bool portable_mode)
+// Plugin locations are searched in get_plugin_search_paths(). The bundled or
+// system directory remains separate from the writable per-user directory.
+static std::string get_compiled_system_plugins_directory()
+{
+#if !defined(LIBRETRO) && !defined(AMIBERRY_IOS) && !defined(AMIBERRY_MACOS) && !defined(__ANDROID__) && !defined(_WIN32)
+	return my_existsdir(AMIBERRY_LIBDIR) ? AMIBERRY_LIBDIR : std::string{};
+#else
+	return {};
+#endif
+}
+
+#if defined(LIBRETRO) || defined(AMIBERRY_IOS) || defined(AMIBERRY_MACOS) || defined(__ANDROID__) || defined(_WIN32)
+static std::string get_system_plugins_directory()
 {
 #ifdef LIBRETRO
-	// libretro: standard standalone fallbacks (executable dir / app bundle Resources)
-	// don't apply because the libretro core is loaded as a shared object inside the
-	// frontend's process — the executable is the frontend, not amiberry. Resolve only
-	// from explicit env vars; otherwise return empty (no plugins). Never fall back
-	// to a host home dir. See get_home_directory() for rationale.
-	{
-		const auto env_plugins_dir = getenv("AMIBERRY_PLUGINS_DIR");
-		if (env_plugins_dir != nullptr && env_plugins_dir[0] != '\0')
-			return { env_plugins_dir };
-		const auto env_home_dir = getenv("AMIBERRY_HOME_DIR");
-		if (env_home_dir != nullptr && env_home_dir[0] != '\0')
-			return { std::string(env_home_dir) + "/plugins" };
-		return {};
-	}
-#endif
-#ifdef AMIBERRY_IOS
-	// iOS: no plugins directory (no dynamic loading on iOS)
+	const auto env_plugins_dir = getenv("AMIBERRY_PLUGINS_DIR");
+	if (env_plugins_dir != nullptr && env_plugins_dir[0] != '\0')
+		return { env_plugins_dir };
+	const auto env_home_dir = getenv("AMIBERRY_HOME_DIR");
+	return env_home_dir != nullptr && env_home_dir[0] != '\0'
+		? join_path(env_home_dir, "plugins") : std::string{};
+#elif defined(AMIBERRY_IOS)
 	return {};
 #elif defined(AMIBERRY_MACOS)
 	char exepath[MAX_DPATH];
 	uint32_t size = sizeof exepath;
-	std::string directory;
-	if (_NSGetExecutablePath(exepath, &size) == 0)
-	{
-		size_t last_slash_idx = string(exepath).rfind('/');
-		if (std::string::npos != last_slash_idx)
-		{
-			directory = string(exepath).substr(0, last_slash_idx);
-		}
-		last_slash_idx = directory.rfind('/');
-		if (std::string::npos != last_slash_idx)
-		{
-
-			directory = directory.substr(0, last_slash_idx);
-		}
-	}
-	return directory + "/Resources/plugins/";
+	if (_NSGetExecutablePath(exepath, &size) != 0)
+		return {};
+	return join_path(std::filesystem::path(exepath).parent_path().parent_path().string(), "Resources/plugins");
 #elif defined(__ANDROID__)
 	return prefix_with_application_directory_path("plugins/");
 #elif defined(_WIN32)
-	{
-		return get_windows_executable_directory() + "\\plugins";
-	}
-#else
-	if (portable_mode)
-	{
-		write_log("Portable mode: Setting plugins directory to executable path\n");
-		return join_path(get_portable_root_directory(), "plugins");
-	}
+	return get_windows_executable_directory() + "\\plugins";
+#endif
+}
+#endif
 
-	// 1: Check if the $AMIBERRY_PLUGINS_DIR ENV variable is set
-	const auto env_plugins_dir = getenv("AMIBERRY_PLUGINS_DIR");
-	if (env_plugins_dir != nullptr && env_plugins_dir[0] != '\0')
-	{
-		// If the ENV variable is set, use it
-		write_log("Using config directory from AMIBERRY_PLUGINS_DIR: %s\n", env_plugins_dir);
-		return { env_plugins_dir };
-	}
-	// 2: Check system-wide location (e.g. installed from a .deb package)
-	if (my_existsdir(AMIBERRY_LIBDIR))
-	{
-		write_log("Using plugins directory from " AMIBERRY_LIBDIR "\n");
-		return AMIBERRY_LIBDIR;
-	}
-	// 3: Check for $AMIBERRY_HOME_DIR/plugins
+static std::string get_legacy_system_plugins_directory()
+{
+	if (g_portable_mode)
+		return {};
+
+#if !defined(LIBRETRO) && !defined(AMIBERRY_IOS) && !defined(AMIBERRY_MACOS) && !defined(__ANDROID__) && !defined(_WIN32)
+	return AMIBERRY_LIBDIR;
+#else
+	return get_system_plugins_directory();
+#endif
+}
+
+bool user_plugins_supported()
+{
+#if defined(MACOS_APP_STORE) || defined(AMIBERRY_IOS) || defined(__ANDROID__)
+	return false;
+#else
+	return true;
+#endif
+}
+
+std::string get_user_plugins_path()
+{
+	if (!user_plugins_supported())
+		return {};
+
+	if (g_portable_mode)
+		return join_path(get_portable_root_directory(), "plugins");
+#ifdef LIBRETRO
+	return get_system_plugins_directory();
+#elif defined(AMIBERRY_MACOS)
+	const auto user_home_dir = getenv("HOME");
+	return user_home_dir != nullptr && user_home_dir[0] != '\0'
+		? normalize_path_string(std::string(user_home_dir) + "/Library/Application Support/Amiberry/Plugins") : std::string{};
+#elif defined(_WIN32)
+	const auto local_app_data = getenv("LOCALAPPDATA");
+	return local_app_data != nullptr && local_app_data[0] != '\0'
+		? normalize_path_string(std::string(local_app_data) + "\\Amiberry\\plugins") : std::string{};
+#else
 	const auto env_home_dir = getenv("AMIBERRY_HOME_DIR");
 	if (env_home_dir != nullptr && env_home_dir[0] != '\0')
-	{
-		write_log("Using plugins directory from AMIBERRY_HOME_DIR/plugins\n");
-		return { std::string(env_home_dir) + "/plugins" };
-	}
-	// 4: Check for ~/Amiberry/plugins.
-	// Keep path discovery side-effect free so migrated/customized setups do not recreate default folders.
-	const auto default_home_dir = get_default_posix_content_root();
-	if (!default_home_dir.empty())
-	{
-		write_log("Using plugins directory from $HOME/Amiberry/plugins\n");
-		return join_path(default_home_dir, "plugins");
-	}
-
-	// 5: Fallback to the executable directory when no other plugin path is available.
-	write_log("Using plugins directory from executable path\n");
-	return join_path(get_portable_root_directory(), "plugins");
+		return join_path(env_home_dir, "plugins");
+	return join_path(get_default_posix_content_root(), "plugins");
 #endif
+}
+
+static bool is_macos_bundled_plugins_path(const std::string& path)
+{
+#ifdef AMIBERRY_MACOS
+	const auto normalized = lowercase_path_for_compare(path);
+	const auto marker = std::string(".app/contents/resources/plugins");
+	return normalized.size() >= marker.size()
+		&& normalized.compare(normalized.size() - marker.size(), marker.size(), marker) == 0;
+#else
+	return false;
+#endif
+}
+
+static bool is_valid_plugins_override(const std::string& path)
+{
+	if (path.empty() || g_portable_mode
+		|| path_strings_match(path, get_user_plugins_path())
+		|| path_strings_match(path, get_relocated_installed_resource_roots().plugins)
+		|| is_macos_bundled_plugins_path(path))
+		return false;
+
+	const auto legacy_system_plugins = get_legacy_system_plugins_directory();
+#ifdef _WIN32
+	// Windows paths are case-insensitive; match only the old computed default,
+	// the executable's sibling plugins folder.
+	if (path_strings_match_case_insensitive(path, legacy_system_plugins))
+		return false;
+#else
+	if (path_strings_match(path, legacy_system_plugins))
+		return false;
+#endif
+	return true;
+}
+
+static void append_unique_path_candidate(std::vector<std::string>& candidates, const std::string& candidate);
+
+#ifdef _WIN32
+// "Install plugin…" moves a loaded DLL aside as <name>.dll.old (a DLL in use
+// cannot be replaced, but it can be renamed). Remove those at the next start,
+// when no process of ours holds them any more.
+static void remove_stale_user_plugin_backups()
+{
+	const auto user_plugins_path = get_user_plugins_path();
+	if (user_plugins_path.empty())
+		return;
+
+	std::error_code ec;
+	for (std::filesystem::directory_iterator it(user_plugins_path, ec), end; !ec && it != end; it.increment(ec))
+	{
+		const auto filename = it->path().filename().string();
+		if (filename.size() > 8 && filename.compare(filename.size() - 8, 8, ".dll.old") == 0)
+		{
+			std::error_code remove_ec;
+			std::filesystem::remove(it->path(), remove_ec);
+		}
+	}
+}
+#endif
+
+std::vector<std::string> get_plugin_search_paths()
+{
+	std::vector<std::string> candidates;
+	if (g_portable_mode) {
+		append_unique_path_candidate(candidates, get_user_plugins_path());
+	} else {
+		const auto env_plugins_dir = getenv("AMIBERRY_PLUGINS_DIR");
+		if (env_plugins_dir != nullptr && env_plugins_dir[0] != '\0')
+			append_unique_path_candidate(candidates, env_plugins_dir);
+		append_unique_path_candidate(candidates, plugins_dir);
+		append_unique_path_candidate(candidates, get_user_plugins_path());
+#if !defined(LIBRETRO) && !defined(AMIBERRY_IOS) && !defined(AMIBERRY_MACOS) && !defined(__ANDROID__) && !defined(_WIN32)
+		append_unique_path_candidate(candidates, get_relocated_installed_resource_roots().plugins);
+		append_unique_path_candidate(candidates, get_compiled_system_plugins_directory());
+#else
+		append_unique_path_candidate(candidates, get_system_plugins_directory());
+#endif
+#if (defined(__linux__) || defined(__FreeBSD__)) && !defined(LIBRETRO)
+		append_unique_path_candidate(candidates, join_path(get_portable_root_directory(), "plugins"));
+#endif
+	}
+	for (auto& candidate : candidates)
+		candidate = fix_trailing(candidate);
+	return candidates;
 }
 
 static void append_unique_path_candidate(std::vector<std::string>& candidates, const std::string& candidate)
@@ -11044,7 +11658,13 @@ bool consume_startup_migration_notice(std::string& title, std::string& message)
 			message += "Conflicting legacy files were preserved under:\n\n  " + backup_root
 				+ "\n\n(or left in their original location if they could not be archived).\n\n";
 		}
-		message += "Files that could not be moved were left in place.\nPlease check the log file for details.";
+		message += "Files that could not be moved were left in place.\n";
+		if (!amiberry_options.write_logfile)
+			message += "Enable logging under Paths and restart Amiberry to record the details.";
+		else if (debugfile == nullptr)
+			message += "The details could not be recorded because the log file could not be opened:\n\n  " + logfile_path;
+		else
+			message += "Details are in the log file:\n\n  " + logfile_path;
 		return true;
 	}
 
@@ -11148,11 +11768,34 @@ static std::vector<std::string> get_seed_source_candidates(const std::string& su
 	if (!app_resources_dir.empty())
 		append_unique_path_candidate(candidates, join_path(app_resources_dir, subdirectory));
 #else
+#if !defined(LIBRETRO) && !defined(__ANDROID__) && !defined(_WIN32)
+	const auto append_existing_seed_directory = [&](const std::string& root)
+	{
+		const auto candidate = join_path(root, subdirectory);
+		if (!candidate.empty() && my_existsdir(candidate.c_str()))
+			append_unique_path_candidate(candidates, candidate);
+	};
+	// Executable-relative resources belong to the binary being run: a portable
+	// copy or a development build. A relocated installation root outranks them
+	// only outside portable mode, and the compiled data directory follows both.
+	if (g_portable_mode)
+		append_existing_seed_directory(get_desktop_executable_directory());
+	append_existing_seed_directory(get_relocated_installed_resource_roots().data);
+	append_existing_seed_directory(get_desktop_executable_directory());
+	append_existing_seed_directory(AMIBERRY_DATADIR);
+	append_existing_seed_directory("/usr/share/amiberry");
+	if (include_usr_local_share)
+		append_existing_seed_directory("/usr/local/share/amiberry");
+#else
+	const auto executable_directory = get_desktop_executable_directory();
+	if (!executable_directory.empty())
+		append_unique_path_candidate(candidates, join_path(executable_directory, subdirectory));
 	append_unique_path_candidate(candidates, join_path(AMIBERRY_DATADIR, subdirectory));
 #if !defined(_WIN32)
 	append_unique_path_candidate(candidates, join_path("/usr/share/amiberry", subdirectory));
 	if (include_usr_local_share)
 		append_unique_path_candidate(candidates, join_path("/usr/local/share/amiberry", subdirectory));
+#endif
 #endif
 #endif
 	return candidates;
@@ -11501,6 +12144,173 @@ static void seed_default_whdboot_files_if_needed()
 	}
 }
 
+static std::string get_whdload_db_generated_timestamp(const std::string& json_path)
+{
+	std::ifstream f(json_path, std::ios::binary);
+	if (!f.is_open())
+		return "";
+
+	std::string buffer;
+	buffer.resize(4096);
+	f.read(&buffer[0], buffer.size());
+	const std::streamsize bytes_read = f.gcount();
+	buffer.resize(static_cast<size_t>(bytes_read));
+
+	const auto key_pos = buffer.find("\"generated\"");
+	if (key_pos != std::string::npos)
+	{
+		const auto colon_pos = buffer.find(':', key_pos + 11);
+		if (colon_pos != std::string::npos)
+		{
+			const auto first_quote = buffer.find('\"', colon_pos + 1);
+			if (first_quote != std::string::npos)
+			{
+				const auto second_quote = buffer.find('\"', first_quote + 1);
+				if (second_quote != std::string::npos)
+				{
+					bool whitespace_only = true;
+					for (size_t i = key_pos + 11; i < colon_pos; ++i)
+					{
+						if (!std::isspace(static_cast<unsigned char>(buffer[i])))
+						{
+							whitespace_only = false;
+							break;
+						}
+					}
+					for (size_t i = colon_pos + 1; whitespace_only && i < first_quote; ++i)
+					{
+						if (!std::isspace(static_cast<unsigned char>(buffer[i])))
+						{
+							whitespace_only = false;
+							break;
+						}
+					}
+					if (whitespace_only)
+					{
+						return buffer.substr(first_quote + 1, second_quote - (first_quote + 1));
+					}
+				}
+			}
+		}
+	}
+
+	// Fallback to full parse for non-standard layout or large header
+	f.clear();
+	f.seekg(0, std::ios::beg);
+	try
+	{
+		nlohmann::json doc = nlohmann::json::parse(f, nullptr, false);
+		if (!doc.is_discarded() && doc.contains("generated") && doc["generated"].is_string())
+		{
+			return doc["generated"].get<std::string>();
+		}
+	}
+	catch (...)
+	{
+	}
+
+	return "";
+}
+
+static void refresh_whdboot_database_if_outdated()
+{
+	if (whdboot_path.empty())
+		return;
+
+	const auto source_candidates = get_seed_source_candidates("whdboot", true);
+	std::string bundled_db_path;
+	for (const auto& candidate : source_candidates)
+	{
+		if (path_strings_match(candidate, whdboot_path))
+			continue;
+		const auto candidate_db = join_path(candidate, "game-data/whdload_db.json");
+		if (file_exists(candidate_db))
+		{
+			bundled_db_path = candidate_db;
+			break;
+		}
+	}
+
+	if (bundled_db_path.empty())
+		return;
+
+	const auto bundled_generated = get_whdload_db_generated_timestamp(bundled_db_path);
+	if (bundled_generated.empty())
+	{
+		// If the bundled file lacks generated, do nothing
+		return;
+	}
+
+	const auto user_db_path = join_path(whdboot_path, "game-data/whdload_db.json");
+	const bool user_db_exists = file_exists(user_db_path);
+
+	if (user_db_exists)
+	{
+		const auto user_generated = get_whdload_db_generated_timestamp(user_db_path);
+		if (!user_generated.empty() && !(user_generated < bundled_generated))
+		{
+			write_log("WHDBooter - User database is current (%s >= %s), keeping existing database\n",
+				user_generated.c_str(), bundled_generated.c_str());
+			return;
+		}
+
+		write_log("WHDBooter - User database is outdated (%s < %s), updating from bundled database\n",
+			user_generated.empty() ? "missing/unparseable" : user_generated.c_str(),
+			bundled_generated.c_str());
+	}
+	else
+	{
+		write_log("WHDBooter - User database is missing, copying bundled database (%s)\n",
+			bundled_generated.c_str());
+	}
+
+	const auto game_data_dir = join_path(whdboot_path, "game-data");
+	ensure_directory_exists(game_data_dir);
+
+	// Copy to a staging file first: the user's database is only touched once a
+	// complete copy exists and the backup has been made.
+	const auto staged_path = user_db_path + ".new";
+	std::error_code ec;
+	std::filesystem::copy_file(bundled_db_path, staged_path,
+		std::filesystem::copy_options::overwrite_existing, ec);
+	bool staged = !ec;
+	if (staged)
+	{
+		const auto source_size = std::filesystem::file_size(bundled_db_path, ec);
+		staged = !ec && std::filesystem::file_size(staged_path, ec) == source_size && !ec;
+	}
+	if (!staged)
+	{
+		write_log("WHDBooter - Failed to copy bundled database %s to %s: %s\n",
+			bundled_db_path.c_str(), staged_path.c_str(), ec ? ec.message().c_str() : "size mismatch");
+		std::filesystem::remove(staged_path, ec);
+		return;
+	}
+
+	if (user_db_exists && !backup_file(user_db_path))
+	{
+		write_log("WHDBooter - Could not back up %s, keeping the existing database\n", user_db_path.c_str());
+		std::filesystem::remove(staged_path, ec);
+		return;
+	}
+
+	std::filesystem::rename(staged_path, user_db_path, ec);
+	if (ec)
+	{
+		write_log("WHDBooter - Failed to replace %s: %s\n", user_db_path.c_str(), ec.message().c_str());
+		std::filesystem::remove(staged_path, ec);
+		if (user_db_exists)
+		{
+			const auto backup_path = join_path(game_data_dir, "whdload_db.bak");
+			std::filesystem::rename(backup_path, user_db_path, ec);
+		}
+		return;
+	}
+
+	write_log("WHDBooter - Bundled database copied successfully to %s\n", user_db_path.c_str());
+}
+
+
 static bool rom_seed_files_missing()
 {
 	if (!file_exists(join_path(rom_path, "aros-ext.bin")))
@@ -11536,6 +12346,7 @@ void create_missing_amiberry_folders()
 	seed_default_controller_files_if_needed();
 	ensure_whdboot_runtime_directories();
 	seed_default_whdboot_files_if_needed();
+	refresh_whdboot_database_if_outdated();
 	seed_default_rom_files_if_needed();
 	refresh_builtin_theme_presets();
 }
@@ -11569,7 +12380,10 @@ static void init_amiberry_dirs(const bool portable_mode, const bool materialize_
 	config_path = get_config_directory(portable_mode);
 	current_dir = home_dir = get_home_directory(portable_mode);
 	data_dir = get_data_directory(portable_mode);
-	plugins_dir = get_plugins_directory(portable_mode);
+	// plugins_dir is only an explicit user override; defaults are resolved by
+	// get_plugin_search_paths() so moving an app bundle cannot stale this setting.
+	if (portable_mode)
+		plugins_dir.clear();
 	const auto visual_content_root = home_dir;
 
 #ifdef LIBRETRO
@@ -11664,6 +12478,7 @@ static void init_amiberry_dirs(const bool portable_mode, const bool materialize_
 			floppy_sounds_dir += '/';
 #endif
 	}
+	floppy_sounds_dir_is_default = true;
 
 	default_base_content_paths = get_current_base_content_path_set();
 }
@@ -11679,6 +12494,16 @@ static void dump_resolved_paths(const bool write_dump_file)
 	output.append("portable_mode=").append(g_portable_mode ? "1" : "0").append("\n");
 	append_line("portable_root", get_portable_root_directory());
 	append_line("portable_marker_file", get_portable_mode_marker_path());
+#if !defined(__MACH__) && !defined(__ANDROID__)
+	std::string portable_toggle_reason;
+	const bool portable_toggle_available = can_toggle_portable_mode(&portable_toggle_reason);
+	std::replace(portable_toggle_reason.begin(), portable_toggle_reason.end(), '\n', ' ');
+	std::replace(portable_toggle_reason.begin(), portable_toggle_reason.end(), '\r', ' ');
+	output.append("portable_toggle_available=").append(portable_toggle_available ? "1" : "0").append("\n");
+	append_line("portable_toggle_unavailable_reason", portable_toggle_reason);
+#endif
+	append_line("relative_paths", relativepaths ? "1" : "0");
+	append_line("relative_path_base", get_relative_path_base());
 	append_line("settings_resolution_source", get_settings_resolution_source_name(resolved_settings_source));
 	append_line("settings_resolution_file", resolved_settings_file);
 	append_line("settings_dir", settings_dir);
@@ -11688,7 +12513,31 @@ static void dump_resolved_paths(const bool write_dump_file)
 	append_line("home_dir", home_dir);
 	append_line("config_path", config_path);
 	append_line("data_dir", data_dir);
+	append_line("floppy_sounds_dir", floppy_sounds_dir);
+	append_line("abr_path", get_data_path() + "abr/");
+	append_line("install_bindir_relative", get_configured_install_bindir());
+	append_line("install_datadir_relative", get_configured_install_datadir());
+	append_line("install_libdir_relative", get_configured_install_libdir());
+	append_line("compiled_data_dir", join_path(AMIBERRY_DATADIR, "data"));
+	append_line("effective_ca_bundle", get_effective_ca_bundle());
+	const auto& installed_roots = get_relocated_installed_resource_roots();
+	append_line("install_prefix", installed_roots.prefix);
+	append_line("relocated_data_root", installed_roots.data);
+	append_line("relocated_plugins_root", installed_roots.plugins);
 	append_line("plugins_dir", plugins_dir);
+	append_line("system_plugins_dir", get_legacy_system_plugins_directory());
+	append_line("user_plugins_dir", get_user_plugins_path());
+	const auto plugin_search_paths = get_plugin_search_paths();
+	for (size_t index = 0; index < plugin_search_paths.size(); ++index)
+		append_line(("plugin_search_path_" + std::to_string(index)).c_str(), plugin_search_paths[index]);
+	const auto append_seed_sources = [&](const char* name, const std::vector<std::string>& candidates)
+	{
+		for (size_t index = 0; index < candidates.size(); ++index)
+			append_line((std::string(name) + "_seed_source_" + std::to_string(index)).c_str(), candidates[index]);
+	};
+	append_seed_sources("controllers", get_seed_source_candidates("controllers", true));
+	append_seed_sources("roms", get_seed_source_candidates("roms", true));
+	append_seed_sources("whdboot", get_seed_source_candidates("whdboot", true));
 	append_line("controllers_path", controllers_path);
 	append_line("whdboot_path", whdboot_path);
 	append_line("whdload_arch_path", whdload_arch_path);
@@ -11730,6 +12579,7 @@ void reset_default_paths()
 {
 	const auto previous_logfile_path = logfile_path;
 	base_content_path.clear();
+	plugins_dir.clear();
 	init_amiberry_dirs(g_portable_mode);
 	create_missing_amiberry_folders();
 	if (!path_strings_match(previous_logfile_path, logfile_path))
@@ -11978,6 +12828,10 @@ void target_addtorecent(const TCHAR* name, int t)
 void target_reset()
 {
 	clipboard_reset();
+	// Runs before devices_reset() -> memory_reset(), so the memory map and
+	// chipset setup see the new values.
+	if (is_hardreset())
+		set_reset_only_chipset_prefs(currprefs, get_reset_only_chipset_prefs(changed_prefs));
 }
 
 bool target_can_autoswitchdevice()
@@ -12013,6 +12867,7 @@ void target_shutdown()
 #endif
 }
 
+namespace {
 struct winuae	//this struct is put in a6 if you call
 	//execute native function
 {
@@ -12020,6 +12875,7 @@ struct winuae	//this struct is put in a6 if you call
 	unsigned int changenum;   //number to detect screen close/open
 	unsigned int z3offset;    //the offset to add to access Z3 mem from Dll side
 };
+}
 
 void* uaenative_get_uaevar()
 {
@@ -12034,24 +12890,16 @@ void* uaenative_get_uaevar()
 
 const TCHAR** uaenative_get_library_dirs()
 {
-	static const TCHAR** nats;
-	static TCHAR* path;
-	static TCHAR* libpath;
-	
-	if (nats == nullptr)
-		nats = xcalloc(const TCHAR*, 4);
-	if (path == nullptr) {
-		path = xcalloc(TCHAR, MAX_DPATH);
-		_tcscpy(path, plugins_dir.c_str());
-	}
-	if (libpath == nullptr)
-	{
-		libpath = strdup(_T(AMIBERRY_LIBDIR));
-	}
-	nats[0] = home_dir.c_str();
-	nats[1] = path;
-	nats[2] = libpath; 
-	return nats;
+	static std::vector<std::string> library_dirs;
+	static std::vector<const TCHAR*> directories;
+	library_dirs = get_plugin_search_paths();
+	directories.clear();
+	directories.reserve(library_dirs.size() + 2);
+	directories.emplace_back(home_dir.c_str());
+	for (const auto& directory : library_dirs)
+		directories.emplace_back(directory.c_str());
+	directories.emplace_back(nullptr);
+	return directories.data();
 }
 
 static int parseversion(TCHAR** vs)
@@ -12147,8 +12995,31 @@ static void makeverstr(TCHAR* s)
 	}
 }
 
+// Resolve and load the bootstrap settings (amiberry.conf) for the early-exit
+// dump modes without creating or migrating anything, so --dump-paths and
+// --dump-config see the same path overrides a normal start would apply.
+static void resolve_and_load_bootstrap_settings_for_dump(const bool portable_mode)
+{
+	resolved_settings_source = amiberry_conf_file_overridden_from_cli
+		? settings_resolution_source::cli_override
+		: settings_resolution_source::default_paths_only;
+	const auto settings_file_for_resolution = get_existing_settings_file_for_resolution(portable_mode);
+	if (!settings_file_for_resolution.empty())
+	{
+		resolved_settings_file = normalize_path_string(settings_file_for_resolution);
+		if (!amiberry_conf_file_overridden_from_cli)
+		{
+			resolved_settings_source = path_strings_match(settings_file_for_resolution, amiberry_conf_file)
+				? settings_resolution_source::settings_dir
+				: settings_resolution_source::legacy_settings;
+		}
+		load_amiberry_settings_from_file(settings_file_for_resolution);
+	}
+}
+
 int amiberry_main(int argc, char* argv[])
 {
+	write_log_begin_startup_capture();
 #ifdef __ANDROID__
 	if (!SDL_Init(0)) {
 		write_log("SDL_Init(0) failed: %s\n", SDL_GetError());
@@ -12172,6 +13043,7 @@ int amiberry_main(int argc, char* argv[])
 	bool run_jit_selftest = false;
 	bool run_path_migration_selftest = false;
 	bool dump_paths = false;
+	bool dump_config = false;
 	bool download_whdboot = false;
 	for (auto i = 1; i < argc; i++) {
 		if (_tcscmp(argv[i], _T("-h")) == 0 || _tcscmp(argv[i], _T("--help")) == 0)
@@ -12186,6 +13058,8 @@ int amiberry_main(int argc, char* argv[])
 			run_path_migration_selftest = true;
 		if (_tcscmp(argv[i], _T("--dump-paths")) == 0)
 			dump_paths = true;
+		if (_tcscmp(argv[i], _T("--dump-config")) == 0)
+			dump_config = true;
 		if (_tcscmp(argv[i], _T("--download-whdboot")) == 0)
 			download_whdboot = true;
 		if (_tcscmp(argv[i], _T("--rescan-roms")) == 0)
@@ -12193,6 +13067,13 @@ int amiberry_main(int argc, char* argv[])
 		if (_tcscmp(argv[i], _T("--perf-log")) == 0)
 			force_perf_log = true;
 	}
+	// write_log() console output goes to stdout, which would interleave with
+	// the serialized configuration; --log is therefore ignored in dump mode
+	// (file logging never initializes this early anyway). Reset it here,
+	// before any code path that can log.
+	if (dump_config)
+		console_logging = 0;
+	amiberry_dump_config_mode = dump_config;
 
 	if (run_jit_selftest)
 		return run_jit_selftest_cli();
@@ -12203,19 +13084,20 @@ int amiberry_main(int argc, char* argv[])
 	struct sigaction action{};
 #endif
 	mainthreadid = uae_thread_get_id(nullptr);
+	const bool early_dump_mode = dump_paths || dump_config;
 
 
 
 #ifdef USE_DBUS
-	if (!dump_paths)
+	if (!early_dump_mode)
 		DBusSetup();
 #endif
 #ifdef USE_IPC_SOCKET
-	if (!dump_paths)
+	if (!early_dump_mode)
 		Amiberry::IPC::IPCSetup();
 #endif
 
-	suppress_runtime_path_side_effects = dump_paths;
+	suppress_runtime_path_side_effects = early_dump_mode;
 
 	// Parse the command line to possibly set amiberry_config.
 	// Do not remove used args yet.
@@ -12236,27 +13118,85 @@ int amiberry_main(int argc, char* argv[])
 	g_portable_mode = false;
 	#endif
 	const bool portable_mode = g_portable_mode;
-	resolve_bootstrap_settings_paths(portable_mode, !dump_paths);
+	// Portable installs default to relative paths; amiberry.conf can override this.
+	relativepaths = portable_mode ? 1 : 0;
+	resolve_bootstrap_settings_paths(portable_mode, !early_dump_mode);
 	if (dump_paths)
 	{
 		init_amiberry_dirs(portable_mode, false);
-		resolved_settings_source = amiberry_conf_file_overridden_from_cli
-			? settings_resolution_source::cli_override
-			: settings_resolution_source::default_paths_only;
-		const auto settings_file_for_resolution = get_existing_settings_file_for_resolution(portable_mode);
-		if (!settings_file_for_resolution.empty())
-		{
-			resolved_settings_file = normalize_path_string(settings_file_for_resolution);
-			if (!amiberry_conf_file_overridden_from_cli)
-			{
-				resolved_settings_source = path_strings_match(settings_file_for_resolution, amiberry_conf_file)
-					? settings_resolution_source::settings_dir
-					: settings_resolution_source::legacy_settings;
-			}
-			load_amiberry_settings_from_file(settings_file_for_resolution);
-		}
+		resolve_and_load_bootstrap_settings_for_dump(portable_mode);
 		dump_resolved_paths(false);
 		return 0;
+	}
+	if (dump_config)
+	{
+		init_amiberry_dirs(portable_mode, false);
+		resolve_and_load_bootstrap_settings_for_dump(portable_mode);
+		// Mirror the first-run slow-host default a normal start applies after
+		// this early exit point: with no amiberry.conf on a known-slow SBC,
+		// resolution autoswitch is enabled before target_default_options()
+		// copies it into currprefs, so the dump must reflect it too.
+		if (!my_existsfile2(amiberry_conf_file.c_str()) && host_detect_slow_sbc())
+			amiberry_options.default_gfx_autoresolution = 1;
+		// default_prefs() dereferences the keyboard translation table that
+		// keyboard_settrans() installs later on a normal start; it has not run
+		// yet at this early exit point.
+		keyboard_settrans();
+		// Populate the ROM inventory from the existing DetectedROMs cache in
+		// amiberry.ini, read-only: --model presets and config loading resolve
+		// Kickstart paths through configure_rom(), which needs the inventory a
+		// normal start builds in initialize_ini(). A missing cache is left
+		// alone -- --dump-config must not write scan results back.
+		bool rom_inventory_available = false;
+		if (my_existsfile2(get_ini_file_path().c_str())) {
+			// recover_by_recreate=false: a malformed ini must be left
+			// untouched -- the normal self-heal deletes and recreates it,
+			// which a diagnostic command must never do.
+			reginitializeinit(&inipath, false);
+			if (regexiststree(nullptr, _T("DetectedROMs"))) {
+				// --rescan-roms asks for a cache refresh, which writes; the
+				// dump resolves against the existing cache instead, so the
+				// inventory is loaded even when a rescan was requested.
+				const int saved_forceroms = forceroms;
+				forceroms = 0;
+				read_rom_list(false);
+				forceroms = saved_forceroms;
+				rom_inventory_available = true;
+			}
+		}
+		if (!rom_inventory_available)
+			fprintf(stderr, "; no ROM inventory: amiberry.ini has no DetectedROMs cache (first run?).\n"
+				"; ROM-dependent settings resolve unselected until a normal launch scans once.\n");
+		// fixup_prefs() resolves gfx options through the enumerated display
+		// list (getdisplay() exits when no display was ever enumerated) and
+		// sound options through the enumerated sound device list. Enumerate
+		// for real when SDL is available; otherwise the synthetic primary
+		// display below lets headless hosts and CI runners resolve offline.
+		if (osdep_platform_init_sdl()) {
+			enumeratedisplays();
+			sortdisplays();
+			enumerate_sound_devices();
+		}
+		install_headless_display_fallback();
+		// Resolving a WHDLoad autoload in dump mode must not prepare the
+		// host for a real boot: no booter temp tree, no save-data links.
+		whdload_set_host_writes_enabled(false);
+		// drawbridge_update_profiles() skips floppybridge_init() while
+		// quitting, which is the code's own lever against probing bridge
+		// hardware; use it so the dump never touches attached devices.
+		quit_program = UAE_QUIT;
+		// RP9 media marked for deployment must not be copied into the
+		// persistent Shared tree by a diagnostic dump.
+		rp9_set_host_writes_enabled(false);
+		// Remove Amiberry's -o options so the core command line parser below
+		// sees the same argv a normal start would.
+		if (!parse_amiberry_cmd_line(&argc, argv, true))
+		{
+			printf("Error in Amiberry command line option parsing.\n");
+			usage();
+			abort();
+		}
+		return dump_config_and_exit(argc, argv);
 	}
 
 	if (!amiberry_conf_file_overridden_from_cli)
@@ -12277,6 +13217,9 @@ int amiberry_main(int argc, char* argv[])
 		// cpu_compatible case and only risks breaking timing-sensitive titles.)
 		amiberry_options.default_gfx_autoresolution = 1;
 	}
+#ifdef _WIN32
+	remove_stale_user_plugin_backups();
+#endif
 
 #ifdef __ANDROID__
 	// First run with no amiberry.conf: nothing legacy to migrate. Marking now
@@ -12354,30 +13297,8 @@ int amiberry_main(int argc, char* argv[])
 	logging_init();
 	rp9_init();
 #if defined (CPU_arm) && !defined (_WIN32)
-	memset(&action, 0, sizeof action);
-	action.sa_sigaction = signal_segv;
-	action.sa_flags = SA_SIGINFO;
-	if (sigaction(SIGSEGV, &action, nullptr) < 0)
+	if (!install_fault_signal_handlers())
 	{
-		write_log("Failed to set signal handler (SIGSEGV).\n");
-#ifndef __ANDROID__
-		abort();
-#endif
-	}
-	if (sigaction(SIGILL, &action, nullptr) < 0)
-	{
-		write_log("Failed to set signal handler (SIGILL).\n");
-#ifndef __ANDROID__
-		abort();
-#endif
-	}
-
-	memset(&action, 0, sizeof action);
-	action.sa_sigaction = signal_buserror;
-	action.sa_flags = SA_SIGINFO;
-	if (sigaction(SIGBUS, &action, nullptr) < 0)
-	{
-		write_log("Failed to set signal handler (SIGBUS).\n");
 #ifndef __ANDROID__
 		abort();
 #endif
@@ -12403,6 +13324,7 @@ int amiberry_main(int argc, char* argv[])
 	
 	if (!osdep_platform_init_sdl())
 		abort();
+	install_fault_signal_handlers();
 
 	initialize_ini();
 	initialize_legacy_cleanup_prompt_state();
@@ -12413,12 +13335,12 @@ int amiberry_main(int argc, char* argv[])
 	enumerate_sound_devices();
 	for (int i = 0; i < MAX_SOUND_DEVICES && sound_devices[i]; i++) {
 		const int type = sound_devices[i]->type;
-		write_log(_T("%d:%s: %s\n"), i, type == SOUND_DEVICE_SDL2 ? _T("SDL") : (type == SOUND_DEVICE_DS ? _T("DS") : (type == SOUND_DEVICE_AL ? _T("AL") : (type == SOUND_DEVICE_WASAPI ? _T("WA") : (type == SOUND_DEVICE_WASAPI_EXCLUSIVE ? _T("WX") : _T("PA"))))), sound_devices[i]->name);
+		write_log(_T("%d:%s: %s\n"), i, type == SOUND_DEVICE_SDL ? _T("SDL") : (type == SOUND_DEVICE_DS ? _T("DS") : (type == SOUND_DEVICE_AL ? _T("AL") : (type == SOUND_DEVICE_WASAPI ? _T("WA") : (type == SOUND_DEVICE_WASAPI_EXCLUSIVE ? _T("WX") : _T("PA"))))), sound_devices[i]->name);
 	}
 	write_log(_T("Enumerating recording devices:\n"));
 	for (int i = 0; i < MAX_SOUND_DEVICES && record_devices[i]; i++) {
 		const int type = record_devices[i]->type;
-		write_log(_T("%d:%s: %s\n"), i, type == SOUND_DEVICE_SDL2 ? _T("SDL") : (type == SOUND_DEVICE_DS ? _T("DS") : (type == SOUND_DEVICE_AL ? _T("AL") : (type == SOUND_DEVICE_WASAPI ? _T("WA") : (type == SOUND_DEVICE_WASAPI_EXCLUSIVE ? _T("WX") : _T("PA"))))), record_devices[i]->name);
+		write_log(_T("%d:%s: %s\n"), i, type == SOUND_DEVICE_SDL ? _T("SDL") : (type == SOUND_DEVICE_DS ? _T("DS") : (type == SOUND_DEVICE_AL ? _T("AL") : (type == SOUND_DEVICE_WASAPI ? _T("WA") : (type == SOUND_DEVICE_WASAPI_EXCLUSIVE ? _T("WX") : _T("PA"))))), record_devices[i]->name);
 	}
 	write_log(_T("Enumeration done\n"));
 
@@ -12531,29 +13453,30 @@ void toggle_mousegrab()
 bool get_plugin_path(TCHAR* out, const int len, const TCHAR* path)
 {
 	if (strcmp(path, "floppysounds") == 0) {
-		if (floppy_sounds_dir[0]) {
+		if (floppy_sounds_dir[0])
 			strncpy(out, floppy_sounds_dir.c_str(), len);
-		}
-		else {
+		else
 			strncpy(out, "floppy_sounds", len);
-		}
-		// make sure out is null-terminated in any case
 		out[len - 1] = '\0';
+		return TRUE;
 	}
-	else if (strcmp(path, "abr") == 0)
-	{
-		strncpy(out, data_dir.c_str(), len - 1);
-		strncat(out, "abr/", len - 1);
+	if (strcmp(path, "abr") == 0) {
+		const auto abr_path = get_data_path() + "abr/";
+		strncpy(out, abr_path.c_str(), len - 1);
 		out[len - 1] = '\0';
+		return TRUE;
 	}
-	else {
-		strncpy(out, plugins_dir.c_str(), len - 1);
-		strncat(out, "/", len - 1);
-		strncat(out, path, len - 1);
-		strncat(out, "/", len - 1);
-		return my_existsfile2(out);
+	for (const auto& plugin_directory : get_plugin_search_paths()) {
+		auto candidate = join_path(plugin_directory, path);
+		candidate = fix_trailing(candidate);
+		if (!my_existsfile2(candidate.c_str()))
+			continue;
+		strncpy(out, candidate.c_str(), len - 1);
+		out[len - 1] = '\0';
+		return true;
 	}
-	return TRUE;
+	out[0] = '\0';
+	return false;
 }
 
 // The serialization logic here is taken from FloppyBridge.cpp -> void BridgeConfig::toString(char** serialisedOptions)
@@ -12601,7 +13524,8 @@ void drawbridge_update_profiles(uae_prefs* p)
 
 bool is_mainthread()
 {
-	return uae_thread_get_id(nullptr) == mainthreadid;
+	static thread_local const SDL_ThreadID tid = uae_thread_get_id(nullptr);
+	return tid == mainthreadid;
 }
 
 void clear_whdload_prefs()

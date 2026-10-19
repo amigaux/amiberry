@@ -34,6 +34,7 @@
 #include "target.h"
 #include "gfx_colors.h"
 #include "gfx_prefs_check.h"
+#include "service_transport.h"
 
 static int display_change_requested;
 
@@ -64,13 +65,21 @@ int check_prefs_changed_gfx()
 
 	const bool native_code_changed = currprefs.native_code != changed_prefs.native_code;
 	if (native_code_changed) {
-		if (currprefs.native_code && !changed_prefs.native_code)
+		const bool disabled = currprefs.native_code && !changed_prefs.native_code;
+		if (disabled)
 			uaelib_host_cleanup();
 		currprefs.native_code = changed_prefs.native_code;
+		// After the flag flips no new plugin dispatch can start; one already in
+		// flight is dropped by the transport's reset generation.
+		if (disabled)
+			service_transport_reset();
 	}
 
 	if (!config_changed && !display_change_requested)
 		return 0;
+
+	// Runtime config loads (IPC, D-Bus) change the active config name.
+	refreshtitle();
 
 	c |= config_changed_flags;
 	config_changed_flags = 0;
@@ -225,6 +234,7 @@ int check_prefs_changed_gfx()
 	c |= currprefs.gfx_threebitcolors != changed_prefs.gfx_threebitcolors ? (256) : 0;
 	c |= currprefs.gfx_grayscale != changed_prefs.gfx_grayscale ? (512) : 0;
 	c |= currprefs.gfx_ntscpixels != changed_prefs.gfx_ntscpixels ? (512) : 0;
+	c |= currprefs.gfx_ntscpixelspal != changed_prefs.gfx_ntscpixelspal ? (512) : 0;
 	c |= currprefs.gfx_monitorblankdelay != changed_prefs.gfx_monitorblankdelay ? (512) : 0;
 
 	c |= currprefs.gfx_display_sections != changed_prefs.gfx_display_sections ? (512) : 0;
@@ -368,6 +378,7 @@ int check_prefs_changed_gfx()
 		currprefs.gfx_threebitcolors = changed_prefs.gfx_threebitcolors;
 		currprefs.gfx_grayscale = changed_prefs.gfx_grayscale;
 		currprefs.gfx_ntscpixels = changed_prefs.gfx_ntscpixels;
+		currprefs.gfx_ntscpixelspal = changed_prefs.gfx_ntscpixelspal;
 		currprefs.gfx_monitorblankdelay = changed_prefs.gfx_monitorblankdelay;
 
 		currprefs.gfx_display_sections = changed_prefs.gfx_display_sections;
@@ -426,12 +437,15 @@ int check_prefs_changed_gfx()
 				}
 			}
 			if (c & 1024) {
+				reset_drawing();
 				target_graphics_buffer_update(mon->monitor_id, true);
 			}
 			if (c & 512) {
+				reset_drawing();
 				reopen_gfx(mon);
 			}
 			if ((c & 16) || ((c & 8) && keepfsmode)) {
+				reset_drawing();
 				if (reopen(mon, c & 2, unacquired == false)) {
 					c |= 2;
 				} else {
@@ -443,6 +457,7 @@ int check_prefs_changed_gfx()
 					inputdevice_unacquire();
 					unacquired = true;
 				}
+				reset_drawing();
 				close_windows(mon, false);
 				if (currprefs.gfx_api != changed_prefs.gfx_api || currprefs.gfx_api_options != changed_prefs.gfx_api_options) {
 					currprefs.gfx_api = changed_prefs.gfx_api;
@@ -518,6 +533,9 @@ int check_prefs_changed_gfx()
 	//currprefs.win32_norecyclebin = changed_prefs.win32_norecyclebin;
 	currprefs.filesys_limit = changed_prefs.filesys_limit;
 	currprefs.harddrive_read_only = changed_prefs.harddrive_read_only;
+	// Every .uaem read/write checks this flag per call, so it is safe to apply live.
+	// filesys_no_uaefsdb is not copied: it changes name translation for mounted volumes.
+	currprefs.filesys_custom_uaefsdb = changed_prefs.filesys_custom_uaefsdb;
 
 	//if (currprefs.win32_logfile != changed_prefs.win32_logfile) {
 	//	currprefs.win32_logfile = changed_prefs.win32_logfile;
@@ -670,12 +688,14 @@ int check_prefs_changed_gfx()
 #ifdef AMIBERRY
 	// On-screen keyboard
 	if (currprefs.vkbd_enabled != changed_prefs.vkbd_enabled ||
+		currprefs.vkbd_touch_button != changed_prefs.vkbd_touch_button ||
 		currprefs.vkbd_numpad != changed_prefs.vkbd_numpad ||
 		currprefs.vkbd_transparency != changed_prefs.vkbd_transparency ||
 		_tcscmp(currprefs.vkbd_language, changed_prefs.vkbd_language) ||
 		_tcscmp(currprefs.vkbd_toggle, changed_prefs.vkbd_toggle))
 	{
 		currprefs.vkbd_enabled = changed_prefs.vkbd_enabled;
+		currprefs.vkbd_touch_button = changed_prefs.vkbd_touch_button;
 		currprefs.vkbd_numpad = changed_prefs.vkbd_numpad;
 		currprefs.vkbd_transparency = changed_prefs.vkbd_transparency;
 		_tcscpy(currprefs.vkbd_language, changed_prefs.vkbd_language);

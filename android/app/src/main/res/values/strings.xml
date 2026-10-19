@@ -78,7 +78,7 @@
     <string name="settings_adjustment_jit_cpu">JIT requires a 68020 or newer CPU.</string>
     <string name="settings_adjustment_jit_32bit">JIT requires 32-bit addressing.</string>
     <string name="settings_adjustment_touch_required">On-screen controls were disabled because this device has no touchscreen.</string>
-    <string name="settings_adjustment_touch_port">On-screen joystick was assigned to port 1.</string>
+	<string name="settings_adjustment_touch_port">On-screen joystick was assigned to Port 2.</string>
     <string name="settings_adjustment_input_reset">Invalid input device selections were reset.</string>
     <string name="dialog_overwrite_config_title">Overwrite configuration?</string>
     <string name="dialog_overwrite_config_message">A configuration named \"%1$s\" already exists. Overwrite it?</string>
@@ -291,6 +291,9 @@
     <string name="settings_sound_output_normal">Normal</string>
     <string name="settings_sound_output_exact">Exact</string>
     <string name="settings_sound_frequency_hz">%1$d Hz</string>
+    <string name="settings_sound_buffer_label">Sound Buffer</string>
+    <string name="settings_sound_buffer_option">%1$d (%2$d ms)</string>
+    <string name="settings_sound_buffer_min">Min</string>
     <string name="settings_sound_channels_mono">Mono</string>
     <string name="settings_sound_channels_stereo">Stereo</string>
     <string name="settings_sound_channels_cloned_stereo">Cloned stereo</string>
@@ -302,17 +305,20 @@
     <string name="settings_sound_channels_mixed" formatted="false">Mixed (75% stereo)</string>
 
     <string name="settings_input_port_assignments_title">Port Assignments</string>
-    <string name="settings_input_port0_label">Port 0 (Mouse Port)</string>
-    <string name="settings_input_port1_label">Port 1 (Joystick Port)</string>
+    <string name="settings_input_port0_label">Port 1 (Mouse Port)</string>
+    <string name="settings_input_port1_label">Port 2 (Joystick Port)</string>
     <string name="settings_input_on_screen_controls_title">On-Screen Controls</string>
     <string name="settings_input_on_screen_joystick">On-Screen Joystick</string>
     <string name="settings_input_on_screen_keyboard_button">On-Screen Keyboard Button</string>
+    <string name="settings_input_on_screen_keyboard_button_summary">KB button on the on-screen joystick. The toggle button below opens the keyboard either way.</string>
     <string name="settings_input_on_screen_keyboard_numpad">Include Numeric Keypad</string>
     <string name="settings_input_on_screen_keyboard_numpad_summary">Fits the full Amiga keyboard on screen using smaller keys.</string>
     <string name="settings_input_on_screen_keyboard_toggle">On-Screen Keyboard Toggle Button</string>
     <string name="settings_input_on_screen_keyboard_toggle_hint">Gamepad button that shows or hides the on-screen keyboard. Back always hides it.</string>
     <string name="settings_input_analog_mouse_map">Left Analog Stick as Mouse</string>
     <string name="settings_input_analog_mouse_map_summary">Left stick moves the mouse pointer; L/R shoulder buttons act as the left/right mouse buttons. Other controls stay as the port joystick.</string>
+    <string name="settings_input_analog_mouse_speed">Analog mouse speed</string>
+    <string name="settings_input_analog_mouse_speed_summary">Pointer speed when the left stick moves the mouse. Lower is slower.</string>
     <string name="settings_input_device_mouse">Mouse</string>
     <string name="settings_input_device_joystick_0">Joystick 0</string>
     <string name="settings_input_device_joystick_1">Joystick 1</string>

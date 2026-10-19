@@ -700,11 +700,24 @@ void set_gfx_settings(uae_prefs* prefs, const game_hardware_options& game_detail
 void set_compatibility_settings(uae_prefs* prefs, const game_hardware_options& game_detail, const bool a600_available, const bool use_aga)
 {
 	std::string line_string;
-	// CPU 68020/040 or no A600 ROM available
-	if (strcmpi(game_detail.cpu.c_str(), "68020") == 0 || strcmpi(game_detail.cpu.c_str(), "68040") == 0 || use_aga)
+	// CPU 68020/030/040, or AGA/CD32 (A1200 preset): those need at least a 68020,
+	// so a requested 68020, 68030 or 68040 is kept and anything else becomes 68020
+	const bool cpu_030 = strcmpi(game_detail.cpu.c_str(), "68030") == 0;
+	const bool cpu_020_or_040 = strcmpi(game_detail.cpu.c_str(), "68020") == 0 || strcmpi(game_detail.cpu.c_str(), "68040") == 0;
+	if (cpu_030)
+	{
+		// cpu_type has no 68030 value. cpu_model has, but unlike cpu_type it
+		// keeps the preset's 24-bit addressing, which a 68030 does not have.
+		line_string = "cpu_model=68030";
+		parse_cfg_line(prefs, line_string);
+
+		line_string = "cpu_24bit_addressing=false";
+		parse_cfg_line(prefs, line_string);
+	}
+	else if (cpu_020_or_040 || use_aga)
 	{
 		line_string = "cpu_type=";
-		line_string.append(use_aga ? "68020" : game_detail.cpu);
+		line_string.append(cpu_020_or_040 ? game_detail.cpu : "68020");
 		parse_cfg_line(prefs, line_string);
 	}
 
@@ -776,9 +789,23 @@ void set_compatibility_settings(uae_prefs* prefs, const game_hardware_options& g
 	}
 
 	// CYCLE-EXACT CPU
+	// The A600/A1200 presets whdload_auto_prefs() starts from are already fully
+	// cycle-exact. Cycle-exact needs the compatible CPU (fixup_prefs turns it
+	// back on), so turning compatible mode off has to turn cycle-exact off too.
+	// Without cycle-exact, wait for the blitter as built_in_prefs() does for
+	// presets that are not cycle-exact; fixup_prefs drops it again if the
+	// immediate blitter is selected below.
 	if (strcmpi(game_detail.cpu_exact.c_str(), "true") == 0)
 	{
 		line_string = "cpu_cycle_exact=true";
+		parse_cfg_line(prefs, line_string);
+	}
+	else if (strcmpi(game_detail.cpu_exact.c_str(), "false") == 0 || strcmpi(game_detail.cpu_comp.c_str(), "false") == 0)
+	{
+		line_string = "cycle_exact=false";
+		parse_cfg_line(prefs, line_string);
+
+		line_string = "waiting_blits=automatic";
 		parse_cfg_line(prefs, line_string);
 	}
 
@@ -1025,65 +1052,95 @@ game_hardware_options parse_settings_from_json(uae_prefs* prefs, const char* fil
 	auto sha1 = my_get_sha1_of_file(filepath);
 	std::transform(sha1.begin(), sha1.end(), sha1.begin(),
 		[](unsigned char c) -> char { return static_cast<char>(std::tolower(c)); });
+	if (!sha1.empty())
+		write_log("WHDBooter - Archive SHA1: %s\n", sha1.c_str());
+
+	const nlohmann::json* selected_game = nullptr;
+	bool matched_by_sha1 = false;
 
 	for (const auto& game : doc["games"])
 	{
-		std::string entry_filename = game.value("filename", "");
 		std::string entry_sha1 = game.value("sha1", "");
+		std::transform(entry_sha1.begin(), entry_sha1.end(), entry_sha1.begin(),
+			[](unsigned char c) -> char { return static_cast<char>(std::tolower(c)); });
 
-		if (entry_filename != whdload_prefs.filename && entry_sha1 != sha1)
-			continue;
-
-		whdload_prefs.game_name = game.value("name", "");
-		whdload_prefs.sub_path = game.value("subpath", "");
-		whdload_prefs.variant_uuid = game.value("variant_uuid", "");
-		whdload_prefs.slave_count = game.value("slave_count", 0);
-		whdload_prefs.slave_default = game.value("slave_default", "");
-		whdload_prefs.slave_libraries = game.value("slave_libraries", false);
-
-		write_log("WHDBooter - Selected Slave: %s \n", whdload_prefs.slave_default.c_str());
-
-		whdload_prefs.slaves.clear();
-		if (game.contains("slaves") && game["slaves"].is_array())
+		if (!sha1.empty() && entry_sha1 == sha1)
 		{
-			for (const auto& slave_json : game["slaves"])
+			selected_game = &game;
+			matched_by_sha1 = true;
+			break;
+		}
+
+		std::string entry_filename = game.value("filename", "");
+		if (entry_filename == whdload_prefs.filename)
+		{
+			selected_game = &game;
+		}
+	}
+
+	if (!selected_game)
+	{
+		write_log("WHDBooter - No matching entry found in whdload_db.json\n");
+		return game_detail;
+	}
+
+	if (matched_by_sha1)
+	{
+		write_log("WHDBooter - Matched entry by SHA1 (%s)\n", sha1.c_str());
+	}
+	else
+	{
+		write_log("WHDBooter - Matched entry by filename (%s)\n", whdload_prefs.filename.c_str());
+	}
+
+	const auto& game = *selected_game;
+	whdload_prefs.game_name = game.value("name", "");
+	whdload_prefs.sub_path = game.value("subpath", "");
+	whdload_prefs.variant_uuid = game.value("variant_uuid", "");
+	whdload_prefs.slave_count = game.value("slave_count", 0);
+	whdload_prefs.slave_default = game.value("slave_default", "");
+	whdload_prefs.slave_libraries = game.value("slave_libraries", false);
+
+	write_log("WHDBooter - Selected Slave: %s \n", whdload_prefs.slave_default.c_str());
+
+	whdload_prefs.slaves.clear();
+	if (game.contains("slaves") && game["slaves"].is_array())
+	{
+		for (const auto& slave_json : game["slaves"])
+		{
+			whdload_slave slave;
+			slave.filename = slave_json.value("filename", "");
+			slave.data_path = slave_json.value("datapath", "");
+
+			if (slave_json.contains("custom_fields") && slave_json["custom_fields"].is_array())
 			{
-				whdload_slave slave;
-				slave.filename = slave_json.value("filename", "");
-				slave.data_path = slave_json.value("datapath", "");
+				parse_slave_custom_fields_from_json(slave, slave_json["custom_fields"]);
+			}
 
-				if (slave_json.contains("custom_fields") && slave_json["custom_fields"].is_array())
-				{
-					parse_slave_custom_fields_from_json(slave, slave_json["custom_fields"]);
-				}
+			whdload_prefs.slaves.emplace_back(slave);
 
-				whdload_prefs.slaves.emplace_back(slave);
+			if (slave.filename == whdload_prefs.slave_default)
+				whdload_prefs.selected_slave = slave;
+		}
+	}
 
-				if (slave.filename == whdload_prefs.slave_default)
-					whdload_prefs.selected_slave = slave;
+	if (game.contains("hardware") && game["hardware"].is_object())
+	{
+		game_detail = get_game_hardware_from_json(game["hardware"]);
+		write_log("WHDBooter - Game H/W Settings loaded from JSON\n");
+	}
+
+	if (game.contains("custom_controls") && game["custom_controls"].is_array())
+	{
+		for (const auto& line : game["custom_controls"])
+		{
+			std::string cfg_line = line.get<std::string>();
+			if (!cfg_line.empty())
+			{
+				parse_cfg_line(prefs, cfg_line);
 			}
 		}
-
-		if (game.contains("hardware") && game["hardware"].is_object())
-		{
-			game_detail = get_game_hardware_from_json(game["hardware"]);
-			write_log("WHDBooter - Game H/W Settings loaded from JSON\n");
-		}
-
-		if (game.contains("custom_controls") && game["custom_controls"].is_array())
-		{
-			for (const auto& line : game["custom_controls"])
-			{
-				std::string cfg_line = line.get<std::string>();
-				if (!cfg_line.empty())
-				{
-					parse_cfg_line(prefs, cfg_line);
-				}
-			}
-			write_log("WHDBooter - Game Custom Settings loaded from JSON\n");
-		}
-
-		break;
+		write_log("WHDBooter - Game Custom Settings loaded from JSON\n");
 	}
 
 	return game_detail;
@@ -1113,6 +1170,8 @@ game_hardware_options parse_settings_from_xml(uae_prefs* prefs, const char* file
 	auto sha1 = my_get_sha1_of_file(filepath);
 	std::transform(sha1.begin(), sha1.end(), sha1.begin(),
 		[](unsigned char c) -> char { return static_cast<char>(std::tolower(c)); });
+	if (!sha1.empty())
+		write_log("WHDBooter - Archive SHA1: %s\n", sha1.c_str());
 
 	auto* root_element = doc.FirstChildElement("whdbooter");
 	if (!root_element)
@@ -1120,110 +1179,140 @@ game_hardware_options parse_settings_from_xml(uae_prefs* prefs, const char* file
 		write_log(_T("WHDBooter - whdload_db.xml has no <whdbooter> root element\n"));
 		return {};
 	}
-	tinyxml2::XMLElement* game_node = root_element->FirstChildElement("game");
-	while (game_node != nullptr)
+	tinyxml2::XMLElement* selected_game = nullptr;
+	bool matched_by_sha1 = false;
+
+	for (tinyxml2::XMLElement* game_node = root_element->FirstChildElement("game");
+		game_node != nullptr;
+		game_node = game_node->NextSiblingElement())
 	{
-		// Ideally we'd just match by sha1, but filename has worked up until now, so try that first
-		// then fall back to sha1 if a user has renamed the file!
-		//
-		if (game_node->Attribute("filename", whdload_prefs.filename.c_str()) || 
-			game_node->Attribute("sha1", sha1.c_str()))
+		const char* entry_sha1_attr = game_node->Attribute("sha1");
+		if (!sha1.empty() && entry_sha1_attr != nullptr)
 		{
-			auto xml_element = game_node->FirstChildElement("name");
-			if (xml_element && xml_element->GetText())
+			std::string entry_sha1 = entry_sha1_attr;
+			std::transform(entry_sha1.begin(), entry_sha1.end(), entry_sha1.begin(),
+				[](unsigned char c) -> char { return static_cast<char>(std::tolower(c)); });
+			if (entry_sha1 == sha1)
 			{
-				whdload_prefs.game_name.assign(xml_element->GetText());
+				selected_game = game_node;
+				matched_by_sha1 = true;
+				break;
 			}
-
-			xml_element = game_node->FirstChildElement("subpath");
-			if (xml_element && xml_element->GetText())
-			{
-				whdload_prefs.sub_path.assign(xml_element->GetText());
-			}
-
-			xml_element = game_node->FirstChildElement("variant_uuid");
-			if (xml_element && xml_element->GetText())
-			{
-				whdload_prefs.variant_uuid.assign(xml_element->GetText());
-			}
-
-			xml_element = game_node->FirstChildElement("slave_count");
-			if (xml_element)
-			{
-				whdload_prefs.slave_count = xml_element->IntText(0);
-			}
-
-			xml_element = game_node->FirstChildElement("slave_default");
-			if (xml_element && xml_element->GetText())
-			{
-				whdload_prefs.slave_default.assign(xml_element->GetText());
-				write_log("WHDBooter - Selected Slave: %s \n", whdload_prefs.slave_default.c_str());
-			}
-
-			xml_element = game_node->FirstChildElement("slave_libraries");
-			if (xml_element && xml_element->GetText() != nullptr)
-			{
-				if (strcmpi(xml_element->GetText(), "true") == 0)
-					whdload_prefs.slave_libraries = true;
-			}
-
-			xml_element = game_node->FirstChildElement("slave");
-			whdload_prefs.slaves.clear();
-
-			for (int i = 0; i < whdload_prefs.slave_count && xml_element; ++i)
-			{
-				whdload_slave slave;
-				const char* slave_text = nullptr;
-
-				auto* filename_elem = xml_element->FirstChildElement("filename");
-				if (filename_elem && (slave_text = filename_elem->GetText()))
-					slave.filename.assign(slave_text);
-
-				auto* datapath_elem = xml_element->FirstChildElement("datapath");
-				if (datapath_elem && (slave_text = datapath_elem->GetText()))
-					slave.data_path.assign(slave_text);
-
-				auto customElement = xml_element->FirstChildElement("custom");
-				if (customElement && ((slave_text = customElement->GetText())))
-				{
-					auto custom = std::string(slave_text);
-					parse_slave_custom_fields(slave, custom);
-				}
-
-				whdload_prefs.slaves.emplace_back(slave);
-
-				// Set the default slave as the selected one
-				if (slave.filename == whdload_prefs.slave_default)
-					whdload_prefs.selected_slave = slave;
-
-				xml_element = xml_element->NextSiblingElement("slave");
-			}
-
-			xml_element = game_node->FirstChildElement("hardware");
-			if (xml_element && xml_element->GetText())
-			{
-				std::string hardware(xml_element->GetText());
-				if (!hardware.empty())
-				{
-					game_detail = get_game_hardware_settings(hardware);
-					write_log("WHDBooter - Game H/W Settings: \n%s\n", hardware.c_str());
-				}
-			}
-
-			xml_element = game_node->FirstChildElement("custom_controls");
-			if (xml_element && xml_element->GetText())
-			{
-				std::string custom_settings(xml_element->GetText());
-				if (!custom_settings.empty())
-				{
-					parse_custom_settings(prefs, custom_settings);
-					write_log("WHDBooter - Game Custom Settings: \n%s\n", custom_settings.c_str());
-				}
-			}
-
-			break;
 		}
-		game_node = game_node->NextSiblingElement();
+
+		const char* entry_filename_attr = game_node->Attribute("filename");
+		if (entry_filename_attr != nullptr && whdload_prefs.filename == entry_filename_attr)
+		{
+			selected_game = game_node;
+		}
+	}
+
+	if (!selected_game)
+	{
+		write_log(_T("WHDBooter - No matching entry found in whdload_db.xml\n"));
+		return game_detail;
+	}
+
+	if (matched_by_sha1)
+	{
+		write_log("WHDBooter - Matched entry by SHA1 (%s)\n", sha1.c_str());
+	}
+	else
+	{
+		write_log("WHDBooter - Matched entry by filename (%s)\n", whdload_prefs.filename.c_str());
+	}
+
+	tinyxml2::XMLElement* game_node = selected_game;
+	auto xml_element = game_node->FirstChildElement("name");
+	if (xml_element && xml_element->GetText())
+	{
+		whdload_prefs.game_name.assign(xml_element->GetText());
+	}
+
+	xml_element = game_node->FirstChildElement("subpath");
+	if (xml_element && xml_element->GetText())
+	{
+		whdload_prefs.sub_path.assign(xml_element->GetText());
+	}
+
+	xml_element = game_node->FirstChildElement("variant_uuid");
+	if (xml_element && xml_element->GetText())
+	{
+		whdload_prefs.variant_uuid.assign(xml_element->GetText());
+	}
+
+	xml_element = game_node->FirstChildElement("slave_count");
+	if (xml_element)
+	{
+		whdload_prefs.slave_count = xml_element->IntText(0);
+	}
+
+	xml_element = game_node->FirstChildElement("slave_default");
+	if (xml_element && xml_element->GetText())
+	{
+		whdload_prefs.slave_default.assign(xml_element->GetText());
+		write_log("WHDBooter - Selected Slave: %s \n", whdload_prefs.slave_default.c_str());
+	}
+
+	xml_element = game_node->FirstChildElement("slave_libraries");
+	if (xml_element && xml_element->GetText() != nullptr)
+	{
+		if (strcmpi(xml_element->GetText(), "true") == 0)
+			whdload_prefs.slave_libraries = true;
+	}
+
+	xml_element = game_node->FirstChildElement("slave");
+	whdload_prefs.slaves.clear();
+
+	for (int i = 0; i < whdload_prefs.slave_count && xml_element; ++i)
+	{
+		whdload_slave slave;
+		const char* slave_text = nullptr;
+
+		auto* filename_elem = xml_element->FirstChildElement("filename");
+		if (filename_elem && (slave_text = filename_elem->GetText()))
+			slave.filename.assign(slave_text);
+
+		auto* datapath_elem = xml_element->FirstChildElement("datapath");
+		if (datapath_elem && (slave_text = datapath_elem->GetText()))
+			slave.data_path.assign(slave_text);
+
+		auto customElement = xml_element->FirstChildElement("custom");
+		if (customElement && ((slave_text = customElement->GetText())))
+		{
+			auto custom = std::string(slave_text);
+			parse_slave_custom_fields(slave, custom);
+		}
+
+		whdload_prefs.slaves.emplace_back(slave);
+
+		// Set the default slave as the selected one
+		if (slave.filename == whdload_prefs.slave_default)
+			whdload_prefs.selected_slave = slave;
+
+		xml_element = xml_element->NextSiblingElement("slave");
+	}
+
+	xml_element = game_node->FirstChildElement("hardware");
+	if (xml_element && xml_element->GetText())
+	{
+		std::string hardware(xml_element->GetText());
+		if (!hardware.empty())
+		{
+			game_detail = get_game_hardware_settings(hardware);
+			write_log("WHDBooter - Game H/W Settings: \n%s\n", hardware.c_str());
+		}
+	}
+
+	xml_element = game_node->FirstChildElement("custom_controls");
+	if (xml_element && xml_element->GetText())
+	{
+		std::string custom_settings(xml_element->GetText());
+		if (!custom_settings.empty())
+		{
+			parse_custom_settings(prefs, custom_settings);
+			write_log("WHDBooter - Game Custom Settings: \n%s\n", custom_settings.c_str());
+		}
 	}
 
 	return game_detail;
@@ -1612,11 +1701,23 @@ static bool loaded_config_has_option(const uae_prefs* prefs, const TCHAR* option
 }
 #endif
 
+// Diagnostic early-exit modes (--dump-config) resolve WHDLoad preferences
+// through whdload_auto_prefs() without preparing the host for a real boot:
+// the booter temp tree, the startup-sequence and the save-data Kickstart
+// links are transient launch state, not part of the resolved configuration.
+static bool whdload_host_writes_suppressed = false;
+
+void whdload_set_host_writes_enabled(const bool enabled)
+{
+	whdload_host_writes_suppressed = !enabled;
+}
+
 void whdload_auto_prefs(uae_prefs* prefs, const char* filepath, const bool preserve_quickstart_hardware)
 {
 #ifdef __ANDROID__
 	const bool android_onscreen_joystick = prefs->onscreen_joystick;
 	const bool android_vkbd_enabled = prefs->vkbd_enabled;
+	const bool android_vkbd_touch_button = prefs->vkbd_touch_button;
 	const bool android_vkbd_numpad = prefs->vkbd_numpad;
 	const bool android_input_default_osk = prefs->input_default_onscreen_keyboard;
 	TCHAR android_vkbd_toggle[256];
@@ -1644,7 +1745,8 @@ void whdload_auto_prefs(uae_prefs* prefs, const char* filepath, const bool prese
 	whdbooter_path = get_whdbootpath();
 	save_path = get_savedatapath(false);
 
-	symlink_roms(prefs);
+	if (!whdload_host_writes_suppressed)
+		symlink_roms(prefs);
 
 	// this allows A600HD to be used to slow games down
 	const auto a600_available = is_a600_available(prefs);
@@ -1661,35 +1763,38 @@ void whdload_auto_prefs(uae_prefs* prefs, const char* filepath, const bool prese
 	const auto* filename = my_getfilepart(filepath);
 	const std::string filename_no_extension = get_game_filename(filepath);
 	whdload_prefs.filename = filename_no_extension;
-
 	// setup for tmp folder.
 	std::filesystem::path temp_base = get_whdboot_temp_path();
-	// Clean up any stale files from previous runs to ensure a fresh tmp
-	// This helps avoid stale/broken symlinks causing WHDLoad not found
-	try {
-		if (std::filesystem::exists(temp_base)) {
-			write_log("WHDBooter - Cleaning existing tmp directory %s\n", temp_base.string().c_str());
-			std::filesystem::remove_all(temp_base);
+	if (!whdload_host_writes_suppressed) {
+		// Clean up any stale files from previous runs to ensure a fresh tmp
+		// This helps avoid stale/broken symlinks causing WHDLoad not found
+		try {
+			if (std::filesystem::exists(temp_base)) {
+				write_log("WHDBooter - Cleaning existing tmp directory %s\n", temp_base.string().c_str());
+				std::filesystem::remove_all(temp_base);
+			}
+		}
+		catch (std::filesystem::filesystem_error &e) {
+			write_log("WHDBooter - Failed to clean tmp directory %s: %s\n", temp_base.string().c_str(), e.what());
+		}
+
+		try {
+			std::filesystem::create_directories(temp_base / "s");
+			std::filesystem::create_directories(temp_base / "c");
+			std::filesystem::create_directories(temp_base / "devs");
+		}
+		catch (std::filesystem::filesystem_error& e) {
+			write_log("WHDBooter - Failed to create tmp directories: %s\n", e.what());
 		}
 	}
-	catch (std::filesystem::filesystem_error &e) {
-		write_log("WHDBooter - Failed to clean tmp directory %s: %s\n", temp_base.string().c_str(), e.what());
-	}
-
-	try {
-		std::filesystem::create_directories(temp_base / "s");
-		std::filesystem::create_directories(temp_base / "c");
-		std::filesystem::create_directories(temp_base / "devs");
-	}
-	catch (std::filesystem::filesystem_error& e) {
-		write_log("WHDBooter - Failed to create tmp directories: %s\n", e.what());
-	}
 	whd_startup = (temp_base / "s" / "startup-sequence").string();
-	try {
-		std::filesystem::remove(whd_startup);
-	}
-	catch (std::filesystem::filesystem_error& e) {
-		write_log("WHDBooter - Failed to remove old startup-sequence: %s\n", e.what());
+	if (!whdload_host_writes_suppressed) {
+		try {
+			std::filesystem::remove(whd_startup);
+		}
+		catch (std::filesystem::filesystem_error& e) {
+			write_log("WHDBooter - Failed to remove old startup-sequence: %s\n", e.what());
+		}
 	}
 
 	// are we using save-data/ ?
@@ -1747,7 +1852,8 @@ void whdload_auto_prefs(uae_prefs* prefs, const char* filepath, const bool prese
 
 	if (!whdload_prefs.selected_slave.filename.empty())
 	{
-		create_startup_sequence();
+		if (!whdload_host_writes_suppressed)
+			create_startup_sequence();
 	}
 	else
 	{
@@ -1755,7 +1861,7 @@ void whdload_auto_prefs(uae_prefs* prefs, const char* filepath, const bool prese
 		write_log("WHDBooter - The game may not boot correctly\n");
 	}
 
-	if (std::filesystem::exists(whd_startup))
+	if (!whdload_host_writes_suppressed && std::filesystem::exists(whd_startup))
 	{
 		if (amiberry_options.use_jst_instead_of_whd)
 		{
@@ -1807,15 +1913,19 @@ void whdload_auto_prefs(uae_prefs* prefs, const char* filepath, const bool prese
 		write_log("WHDBooter - %s found; ignoring WHD Quickstart setup.\n", uae_config.c_str());
 #ifdef __ANDROID__
 		// target_cfgfile_load() above reset the preferences before applying the
-		// sidecar, dropping the launcher's toggle selection. An explicit
-		// amiberry.vkbd_toggle line in the sidecar (button name, empty = disabled,
-		// or the "default" sentinel) wins; when the key is absent, restore the
-		// captured launcher value so the selected toggle still applies.
+		// sidecar, dropping the launcher's on-screen keyboard selection. Explicit
+		// sidecar lines win (for vkbd_toggle: button name, empty = disabled, or
+		// the "default" sentinel); absent keys restore the captured launcher
+		// values so the selected keyboard access still applies.
 		if (!loaded_config_has_option(prefs, _T("amiberry.vkbd_toggle")))
 		{
 			write_log("WHDBooter - Sidecar has no vkbd_toggle; restoring Android toggle '%s'\n", android_vkbd_toggle);
 			_tcscpy(prefs->vkbd_toggle, android_vkbd_toggle);
 		}
+		if (!loaded_config_has_option(prefs, _T("amiberry.vkbd_enabled")))
+			prefs->vkbd_enabled = android_vkbd_enabled;
+		if (!loaded_config_has_option(prefs, _T("amiberry.vkbd_touch_button")))
+			prefs->vkbd_touch_button = android_vkbd_touch_button;
 #endif
 		return;
 	}
@@ -1859,6 +1969,7 @@ void whdload_auto_prefs(uae_prefs* prefs, const char* filepath, const bool prese
 	prefs->onscreen_joystick = android_onscreen_joystick;
 	_tcscpy(prefs->vkbd_toggle, android_vkbd_toggle);
 	prefs->vkbd_enabled = android_vkbd_enabled;
+	prefs->vkbd_touch_button = android_vkbd_touch_button;
 	prefs->vkbd_numpad = android_vkbd_numpad;
 	prefs->input_default_onscreen_keyboard = android_input_default_osk;
 #endif

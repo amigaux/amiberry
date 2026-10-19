@@ -139,6 +139,9 @@ sudo apt install amiberry</code></pre>
       <a href="https://aur.archlinux.org/packages/amiberry">AUR</a> ·
       <a href="https://github.com/BlitterStudio/amiberry/releases/latest">.deb/.rpm</a>
     </p>
+    <p class="platform-alt">
+      <strong>AppImage:</strong> no installation needed. Download the <code>x86_64</code> or <code>aarch64</code> AppImage from <a href="https://github.com/BlitterStudio/amiberry/releases/latest">Releases</a>, make it executable with <code>chmod +x</code> and run it. Requires glibc 2.35 or newer; see the <a href="/linux-packages#appimage">AppImage guide</a>.
+    </p>
   </div>
 
   <div class="platform-card macos">
@@ -166,8 +169,9 @@ sudo apt install amiberry</code></pre>
   <div class="platform-card android">
     <h3>🤖 Android</h3>
     <p>AArch64 &amp; x86_64 with full ARM64 JIT support for maximum performance.</p>
+    <p>Currently in Closed Testing on Google Play for <a href="https://ko-fi.com/midwan">Ko-fi</a> members. Open Testing is planned after the next release, followed by a public paid release.</p>
     <p class="platform-alt">
-      See the <a href="https://github.com/BlitterStudio/amiberry/wiki/Compile-from-source">build instructions</a> for details.
+      See the <a href="https://github.com/BlitterStudio/amiberry/wiki/Android">Android guide</a> for details, or the <a href="https://github.com/BlitterStudio/amiberry/wiki/Compile-from-source#android">build instructions</a> to build it yourself.
     </p>
   </div>
 </div>
@@ -185,9 +189,13 @@ Windows release binaries are signed through SignPath with a certificate provided
 Guides, tutorials, and references to help you get the most out of Amiberry.
 
 <div class="resource-grid">
-  <a href="https://github.com/BlitterStudio/amiberry/wiki/First-Installation" class="resource-link">
+  <a href="https://github.com/BlitterStudio/amiberry/wiki/Quick-start-guide" class="resource-link">
     <span class="resource-icon">🚀</span>
     Getting Started
+  </a>
+  <a href="/linux-packages" class="resource-link">
+    <span class="resource-icon">🐧</span>
+    Linux Packages &amp; AppImage
   </a>
   <a href="https://github.com/BlitterStudio/amiberry/wiki" class="resource-link">
     <span class="resource-icon">📘</span>
@@ -196,6 +204,10 @@ Guides, tutorials, and references to help you get the most out of Amiberry.
   <a href="https://github.com/BlitterStudio/amiberry/wiki/Compile-from-source" class="resource-link">
     <span class="resource-icon">🔨</span>
     Build from Source
+  </a>
+  <a href="/plugin-locations" class="resource-link">
+    <span class="resource-icon">PLG</span>
+    Plugin Locations
   </a>
   <a href="/ppc-qemu-plugin" class="resource-link">
     <span class="resource-icon">PPC</span>
@@ -208,6 +220,10 @@ Guides, tutorials, and references to help you get the most out of Amiberry.
   <a href="/ipc" class="resource-link">
     <span class="resource-icon">IPC</span>
     IPC Controller Interface
+  </a>
+  <a href="/gdb-debugging" class="resource-link">
+    <span class="resource-icon">GDB</span>
+    GDB Remote Debugging
   </a>
   <a href="https://github.com/BlitterStudio/amiberry/wiki/Troubleshooting" class="resource-link">
     <span class="resource-icon">🔍</span>

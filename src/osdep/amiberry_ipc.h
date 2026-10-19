@@ -1,6 +1,6 @@
 //
 // Unified IPC interface for Amiberry
-// Supports Unix domain sockets (cross-platform: Linux, macOS, FreeBSD)
+// Listens on a Unix domain socket (Linux, macOS, FreeBSD) or a named pipe (Windows)
 //
 
 #pragma once
@@ -12,14 +12,6 @@
 #include <functional>
 
 namespace Amiberry::IPC {
-
-// Socket path - use XDG_RUNTIME_DIR on Linux if available, else /tmp
-#ifdef __linux__
-    #define DEFAULT_SOCKET_PATH "/tmp/amiberry.sock"
-#else
-    // macOS and other Unix systems
-    constexpr char const* DEFAULT_SOCKET_PATH = "/tmp/amiberry.sock";
-#endif
 
 // Command names (same as DBus for consistency)
 constexpr char const* CMD_QUIT = "QUIT";
@@ -126,6 +118,7 @@ constexpr char const* CMD_DEBUG_STATUS = "DEBUG_STATUS";
 constexpr char const* CMD_DEBUG_STEP = "DEBUG_STEP";
 constexpr char const* CMD_DEBUG_STEP_OVER = "DEBUG_STEP_OVER";
 constexpr char const* CMD_DEBUG_CONTINUE = "DEBUG_CONTINUE";
+constexpr char const* CMD_MONITOR = "MONITOR";
 constexpr char const* CMD_GET_CPU_REGS = "GET_CPU_REGS";
 constexpr char const* CMD_GET_CUSTOM_REGS = "GET_CUSTOM_REGS";
 constexpr char const* CMD_DISASSEMBLE = "DISASSEMBLE";
@@ -151,6 +144,10 @@ void IPCHandle();
 
 // Check if IPC is active
 bool IPCIsActive();
+
+// Instance number of this process's socket (0 for the default path), which
+// distinguishes emulator instances running on the same host
+int IPCInstance();
 
 } // namespace Amiberry::IPC
 

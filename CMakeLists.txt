@@ -1,18 +1,14 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.20)
 
-# Enforce modern CMake behavior for find_package and policy resolution
-if(POLICY CMP0074)
-    cmake_policy(SET CMP0074 NEW)
-endif()
-if(POLICY CMP0091)
-    cmake_policy(SET CMP0091 NEW) # MSVC runtime selection
-endif()
 if(POLICY CMP0177)
     cmake_policy(SET CMP0177 NEW) # Normalize install() DESTINATION paths
 endif()
 
+# Before project(), which otherwise creates it empty
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON CACHE BOOL "Export compile_commands.json")
+
 project(amiberry
-    VERSION 8.3.0
+    VERSION 8.4.2
     LANGUAGES C CXX
     DESCRIPTION "Optimized Amiga emulator for various platforms"
     HOMEPAGE_URL "https://amiberry.com"
@@ -24,9 +20,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
-# IDE & Tooling support
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON CACHE BOOL "Export compile_commands.json" FORCE)
-set(CMAKE_POSITION_INDEPENDENT_CODE ON CACHE BOOL "Enable PIC for all targets" FORCE)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON CACHE BOOL "Enable PIC for all targets")
 
 # Prevent in-tree builds
 if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_CURRENT_BINARY_DIR)
@@ -52,6 +46,9 @@ option(USE_LIBENET       "Use LibENET for network emulation" ON)
 option(USE_PORTMIDI      "Use PortMidi for MIDI emulation" ON)
 option(USE_LIBMPEG2      "Use LibMPEG2 for CD32 FMV support" ON)
 option(USE_MPG123        "Use mpg123 for MP3 decoding" ON)
+option(USE_VIDEOGRAB     "Use SDL3 genlock video and camera input" ON)
+option(USE_FFMPEG        "Use FFmpeg 5.1+ media decoding" ON)
+option(USE_WEBP          "Use libwebp for still and animated WebP decoding" ON)
 option(USE_UAENET_PCAP   "Use libpcap for uaenet (Linux/macOS)" ON)
 option(USE_UAENET_TAP    "Use TAP backend for uaenet (Linux only)" ON)
 option(USE_ZSTD 	     "Use Zstandard for CHD compressed disk images" ON)
@@ -60,12 +57,12 @@ option(USE_DBUS          "Use DBus to control the emulator" OFF)
 option(USE_OPENGL        "Use OpenGL for rendering" ON)
 cmake_dependent_option(USE_GLES "Use OpenGL ES instead of desktop OpenGL (for embedded Linux without GLX)" OFF "USE_OPENGL" OFF)
 option(USE_VULKAN        "Use Vulkan for rendering (experimental, mutually exclusive with USE_OPENGL)" OFF)
-option(USE_IPC_SOCKET    "Use Unix socket for IPC control (cross-platform)" ON)
+option(USE_IPC_SOCKET    "Use a local socket for IPC control (Unix socket; named pipe on Windows)" ON)
 option(USE_JIT           "Enable 68K JIT recompiler (x86_64 and AArch64)" ON)
 option(WITH_LTO          "Enable Link Time Optimization" OFF)
 option(WITH_PGO_GENERATE "Generate profile data for Profile-Guided Optimization" OFF)
 option(WITH_PGO_USE      "Use profile data for Profile-Guided Optimization" OFF)
-option(WITH_OPTIMIZE     "Enable GCC native CPU optimizations" OFF)
+option(WITH_OPTIMIZE     "Enable native CPU optimizations" OFF)
 option(BUNDLE_SDL        "Bundle SDL3 shared libraries into the package (for distros without SDL3)" OFF)
 option(BUILD_CPUTEST_GEN "Build the UAE 680x0 CPU tester corpus generator (host tool, not part of Amiberry)" OFF)
 set(PGO_PROFILE_DIR "" CACHE PATH "Directory containing Profile-Guided Optimization data")
@@ -92,6 +89,9 @@ endif()
 
 # Platform-specific feature gating
 if(ANDROID)
+    set(USE_VIDEOGRAB OFF CACHE BOOL "Genlock video input is not supported on Android yet" FORCE)
+    set(USE_FFMPEG OFF CACHE BOOL "FFmpeg media decoding is not supported on Android yet" FORCE)
+    set(USE_WEBP OFF CACHE BOOL "WebP media decoding is not supported on Android yet" FORCE)
     set(USE_UAENET_PCAP OFF CACHE BOOL "Use libpcap for uaenet (Linux/macOS)" FORCE)
     set(USE_UAENET_TAP OFF CACHE BOOL "TAP backend not supported on Android" FORCE)
     set(USE_DBUS OFF CACHE BOOL "Use DBus to control the emulator" FORCE)
@@ -104,6 +104,9 @@ if(ANDROID)
     # Android 15+ (API 35) requires 16KB page size alignment for Play Store
     add_link_options("-Wl,-z,max-page-size=16384")
 elseif(IOS)
+    set(USE_VIDEOGRAB OFF CACHE BOOL "Genlock video input is not supported on iOS yet" FORCE)
+    set(USE_FFMPEG OFF CACHE BOOL "FFmpeg media decoding is not supported on iOS yet" FORCE)
+    set(USE_WEBP OFF CACHE BOOL "WebP media decoding is not supported on iOS yet" FORCE)
     set(USE_UAENET_PCAP OFF CACHE BOOL "pcap not available on iOS" FORCE)
     set(USE_UAENET_TAP OFF CACHE BOOL "TAP backend not available on iOS" FORCE)
     set(USE_DBUS OFF CACHE BOOL "DBus not available on iOS" FORCE)
@@ -124,7 +127,6 @@ elseif(IOS)
 elseif(WIN32)
     set(USE_GPIOD OFF CACHE BOOL "GPIO not available on Windows" FORCE)
     set(USE_DBUS OFF CACHE BOOL "DBus not available on Windows" FORCE)
-    set(USE_IPC_SOCKET OFF CACHE BOOL "Unix sockets not available on Windows" FORCE)
     set(USE_UAENET_PCAP OFF CACHE BOOL "Disable pcap on Windows initially" FORCE)
     set(USE_LIBMPEG2 OFF CACHE BOOL "LibMPEG2 not available in vcpkg" FORCE)
     set(USE_LIBSERIALPORT OFF CACHE BOOL "LibSerialPort not available in vcpkg for MinGW" FORCE)
@@ -190,9 +192,6 @@ file(WRITE "${CMAKE_BINARY_DIR}/amiberry-product-version.txt" "${AMIBERRY_PRODUC
 if(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
     list(APPEND AMIBERRY_PLATFORM_LINK_DIRS /usr/local/lib)
     find_library(LIBUSB_LIBRARY NAMES usb PATHS /usr/lib REQUIRED)
-    if(NOT LIBUSB_LIBRARY)
-        message(FATAL_ERROR "libusb not found in /usr/lib")
-    endif()
 endif()
 
 # Install system and packaging

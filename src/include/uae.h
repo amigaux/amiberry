@@ -14,6 +14,12 @@
 extern void real_main (int, TCHAR **);
 extern void usage (void);
 extern void print_version();
+#ifdef AMIBERRY
+extern int dump_config_and_exit (int, TCHAR **);
+// True while --dump-config resolves; gates console logging and other
+// side effects that must not run in dump mode.
+extern bool amiberry_dump_config_mode;
+#endif
 extern void sleep_micros (int ms);
 extern int sleep_millis (int ms);
 extern int sleep_millis_main(int ms);
@@ -56,6 +62,9 @@ extern void getpathpart (TCHAR *outpath, int size, const TCHAR *inpath);
 extern void getfilepart (TCHAR *out, int size, const TCHAR *path);
 extern bool samepath(const TCHAR *p1, const TCHAR *p2);
 extern bool target_isrelativemode(void);
+extern bool target_resolve_relative_path(TCHAR *path, int size);
+extern bool target_make_relative_path(TCHAR *path, int size);
+extern bool target_set_cmdline_path_mode(bool enable);
 extern uae_u32 getlocaltime (void);
 extern bool isguiactive(void);
 extern bool is_mainthread(void);
@@ -92,7 +101,7 @@ extern std::string get_ini_file_path();
 extern void get_saveimage_path(char* out, int size, int dir);
 extern std::string get_configuration_path();
 extern void get_nvram_path(TCHAR* out, int size);
-extern std::string get_plugins_path();
+extern std::vector<std::string> get_plugin_search_paths();
 extern void fetch_luapath (TCHAR *out, int size);
 extern std::string get_screenshot_path();
 extern void fetch_ripperpath (TCHAR *out, int size);

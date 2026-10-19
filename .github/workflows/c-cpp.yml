@@ -37,7 +37,7 @@ env:
 jobs:
   build-macOS:
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ matrix.arch == 'intel' && 120 || 45 }}
     permissions:
       contents: read
       actions: write
@@ -58,15 +58,6 @@ jobs:
         uses: actions/checkout@v6
         with:
           submodules: recursive
-
-      - name: Cache Homebrew
-        if: matrix.arch == 'intel'
-        uses: actions/cache@v5
-        with:
-          path: /usr/local/Homebrew
-          key: ${{ runner.os }}-brew-${{ hashFiles('Brewfile') }}
-          restore-keys: |
-            ${{ runner.os }}-brew-
 
       - name: Fix homebrew in Github Runner
         if: matrix.arch == 'intel'
@@ -91,14 +82,24 @@ jobs:
 
       - name: Install dependencies (Homebrew)
         run: |
-          brew update
           # `brew bundle` installs formulae concurrently, so sdl3 (which depends on
           # cmake) races the cmake entry for the cmake lock and intermittently fails
           # ("a `brew install --formula sdl3` process has already locked .../cmake").
           # Install the shared build dependency first, then retry the bundle once to
           # ride out any remaining transient lock contention.
-          brew install cmake || true
-          brew bundle || { sleep 10; brew bundle; }
+          if [ "${{ matrix.arch }}" = "intel" ]; then
+            # Homebrew no longer builds new Intel bottles. Keep the runner's
+            # installed formulae and show source-build output in the job log.
+            export HOMEBREW_NO_AUTO_UPDATE=1
+            if ! brew list --formula cmake >/dev/null 2>&1; then
+              brew install cmake
+            fi
+            brew bundle --no-upgrade --verbose || { sleep 10; brew bundle --no-upgrade --verbose; }
+          else
+            brew update
+            brew install cmake || true
+            brew bundle || { sleep 10; brew bundle; }
+          fi
 
       - name: Download QEMU-UAE plugin
         run: .github/scripts/download-qemu-uae-plugin.sh qemu-uae-macos-universal.zip
@@ -357,19 +358,46 @@ jobs:
               if ! lipo "$binary" -verify_arch "$arch" >/dev/null 2>&1; then
                 continue
               fi
+              own_id=$(otool -arch "$arch" -D "$binary" 2>/dev/null | sed -n '2p')
               while read -r line; do
-                dep_name=$(echo "$line" | sed -E 's|.*@executable_path/../Frameworks/([^ ]+).*|\1|')
+                dep=$(echo "$line" | awk '{print $1}')
+                [ "$dep" = "$own_id" ] && continue
+                dep_name=$(echo "$dep" | sed -E 's#^(@rpath/|@executable_path/\.\./Frameworks/)##')
+
+                if [ -z "$dep_name" ] || [ "$dep_name" = "$dep" ]; then
+                  continue
+                fi
+
                 if [ ! -f "$UNI_FW/$dep_name" ]; then
                   echo "  MISSING ($arch, $label): $dep_name"
+                  echo "    reference: $dep"
+                  missing_deps=1
+                elif ! lipo "$UNI_FW/$dep_name" -verify_arch "$arch" >/dev/null 2>&1; then
+                  echo "  WRONG ARCHITECTURE ($arch, $label): $dep_name"
                   missing_deps=1
                 fi
-              done < <(otool -arch "$arch" -L "$binary" 2>/dev/null | grep '@executable_path/../Frameworks/' || true)
-              if otool -arch "$arch" -L "$binary" 2>/dev/null | grep -E '/opt/homebrew|/usr/local'; then
-                echo "  EXTERNAL HOMEBREW DEPENDENCY ($arch, $label)"
+              done < <(
+                otool -arch "$arch" -L "$binary" 2>/dev/null |
+                grep -E '@rpath/|@executable_path/../Frameworks/' || true
+              )
+
+              if otool -arch "$arch" -L "$binary" 2>/dev/null |
+                  grep -E '/opt/homebrew|/usr/local|/opt/local'; then
+                echo "  EXTERNAL PACKAGE MANAGER DEPENDENCY ($arch, $label)"
                 missing_deps=1
               fi
             done
           }
+
+          # Bundled dylibs and plugins carry no LC_RPATH of their own; every
+          # @rpath/ reference resolves through the executable's runpath.
+          for arch in x86_64 arm64; do
+            if ! otool -arch "$arch" -l "$MAIN_BIN" | grep -A2 LC_RPATH |
+                grep -qF '@executable_path/../Frameworks/'; then
+              echo "  MISSING LC_RPATH @executable_path/../Frameworks/ ($arch, Amiberry)"
+              missing_deps=1
+            fi
+          done
 
           check_framework_refs "$MAIN_BIN" "Amiberry"
           for dylib in "$UNI_PLUGINS"/*.dylib "$UNI_FW"/*.dylib; do
@@ -378,7 +406,7 @@ jobs:
             check_framework_refs "$dylib" "$(basename "$dylib")"
           done
           if [ "$missing_deps" = "1" ]; then
-            echo "::error::Some dylib references are unresolved or still point at Homebrew paths"
+            echo "::error::Some dylib references are unresolved or still point at Homebrew/MacPorts paths"
             exit 1
           fi
 
@@ -583,6 +611,22 @@ jobs:
             codename: resolute
             extra_cmake_args:
             qemu_uae_asset: qemu-uae-linux-aarch64.tar.xz
+          - name: 26.10-amd64
+            runner: ubuntu-24.04
+            container: ubuntu:26.10
+            artifact_name: amiberry-ubuntu-26.10-amd64
+            sdl_source: apt
+            codename: stonking
+            extra_cmake_args:
+            qemu_uae_asset: qemu-uae-linux-x86_64.tar.xz
+          - name: 26.10-arm64
+            runner: ubuntu-24.04-arm
+            container: ubuntu:26.10
+            artifact_name: amiberry-ubuntu-26.10-arm64
+            sdl_source: apt
+            codename: stonking
+            extra_cmake_args:
+            qemu_uae_asset: qemu-uae-linux-aarch64.tar.xz
     steps:
       - name: Install prerequisites
         run: |
@@ -617,7 +661,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build file zip libflac-dev libmpeg2-4-dev libpng-dev libasound2-dev libmpg123-dev libportmidi-dev libserialport-dev libenet-dev libpcap-dev libzstd-dev libcurl4-openssl-dev nlohmann-json3-dev libdbus-1-dev
+          sudo apt-get install -y build-essential cmake ninja-build file zip libflac-dev libmpeg2-4-dev libpng-dev libwebp-dev libasound2-dev libmpg123-dev libportmidi-dev libserialport-dev libenet-dev libpcap-dev libzstd-dev libcurl4-openssl-dev nlohmann-json3-dev libdbus-1-dev libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev
 
       - name: Install SDL3 and SDL3_image
         if: matrix.sdl_source == 'setup-sdl'
@@ -627,9 +671,10 @@ jobs:
         uses: libsdl-org/setup-sdl@4ebea449684c989388fe6bcea0460e300d13a5ae
         with:
           install-linux-dependencies: true
-          version: 3.4.10
-          version-sdl-image: 3.4.4
+          version: 3.4.16
+          version-sdl-image: 3.4.6
           pre-release: false
+          discriminator: ${{ matrix.container }}
 
       - name: Install SDL3 and SDL3_image from apt
         if: matrix.sdl_source == 'apt'
@@ -660,6 +705,20 @@ jobs:
           cmake -B build -G Ninja -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DDISTRO_CODENAME=${{ matrix.codename }} -DQEMU_UAE_PLUGIN="$QEMU_UAE_PLUGIN" && cmake --build build -j$(nproc)
           cpack -G DEB --config build/CPackConfig.cmake
 
+      - name: Run test suite
+        if: matrix.name == '24.04-amd64'
+        env:
+          # The behavioral tests exercise headless early-exit modes only;
+          # the dummy drivers keep SDL initialization display-server-free.
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+          LD_LIBRARY_PATH: ${{ steps.sdl.outputs.prefix }}/lib
+        run: |
+          sudo apt-get install -y ripgrep python3 ffmpeg
+          # Retain the compiled /usr installation while relocation tests run its copied binary.
+          sudo cmake --install build
+          tests/run_tests.sh /usr/bin/amiberry
+
       - name: Verify QEMU-UAE plugin in DEB
         run: |
           for deb in amiberry_*.deb; do
@@ -686,6 +745,200 @@ jobs:
         with:
           name: ${{ matrix.artifact_name }}
           path: amiberry-*.zip
+
+  build-appimage:
+    runs-on: ${{ matrix.runner }}
+    container: ubuntu:22.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Install AppImage build prerequisites
+        run: |
+          apt-get update
+          # setup-sdl lists SDL releases with the GitHub CLI.
+          apt-get install -y sudo git gh ca-certificates curl build-essential cmake ninja-build pkg-config patchelf binutils file dpkg xz-utils ripgrep python3 ffmpeg libflac-dev libmpeg2-4-dev libpng-dev libwebp-dev libasound2-dev libmpg123-dev libportmidi-dev libserialport-dev libenet-dev libpcap-dev libzstd-dev libcurl4-openssl-dev nlohmann-json3-dev libdbus-1-dev libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev
+
+      - name: Check out repository code
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Install SDL3 and SDL3_image
+        id: sdl
+        uses: libsdl-org/setup-sdl@4ebea449684c989388fe6bcea0460e300d13a5ae
+        with:
+          install-linux-dependencies: true
+          version: 3.4.16
+          version-sdl-image: 3.4.6
+          pre-release: false
+          discriminator: appimage-${{ matrix.arch }}-ubuntu-22.04
+
+      - name: Resolve AppImage version and channel
+        id: appimage
+        shell: bash
+        run: |
+          base_version=
+          while IFS= read -r line; do
+            if [[ "$line" =~ ^[[:space:]]*VERSION[[:space:]]+([0-9][0-9.]*) ]]; then
+              base_version="${BASH_REMATCH[1]}"
+              break
+            fi
+          done < CMakeLists.txt
+          [[ -n "$base_version" ]] || { echo "Could not determine CMake project version" >&2; exit 1; }
+
+          channel=stable
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == preview-v* ]]; then
+            version="${GITHUB_REF_NAME#preview-v}"
+            channel=preview
+          elif [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="${base_version}-ci.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Build AppImage
+        env:
+          LD_LIBRARY_PATH: ${{ steps.sdl.outputs.prefix }}/lib
+        run: |
+          bash packaging/appimage/build-appimage.sh \
+            --version "${{ steps.appimage.outputs.version }}" \
+            --channel "${{ steps.appimage.outputs.channel }}" \
+            --arch "${{ matrix.arch }}" \
+            --build-dir "build/appimage-${{ matrix.arch }}" \
+            --output-dir dist/appimage \
+            --cmake-arg "-DCMAKE_PREFIX_PATH=${{ steps.sdl.outputs.prefix }}"
+
+      - name: Upload AppImage artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: amiberry-appimage-${{ matrix.arch }}
+          path: |
+            dist/appimage/Amiberry-*.AppImage
+            dist/appimage/Amiberry-*.AppImage.zsync
+          retention-days: 7
+
+  smoke-appimage-mount:
+    needs: [build-appimage]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      # The image deliberately uses the host's OpenGL, Wayland client, ALSA and
+      # D-Bus libraries, which the runner images do not all preinstall.
+      - name: Install runtime prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libopengl0 libwayland-client0 libasound2t64 libdbus-1-3
+
+      - name: Check out repository code
+        uses: actions/checkout@v6
+
+      - name: Download AppImage artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: amiberry-appimage-${{ matrix.arch }}
+          path: appimage
+
+      - name: Smoke test mounted AppImage
+        shell: bash
+        run: |
+          shopt -s nullglob
+          images=(appimage/*.AppImage)
+          [[ "${#images[@]}" == 1 ]] || { echo "Expected exactly one AppImage artifact" >&2; exit 1; }
+          bash packaging/appimage/smoke-appimage.sh --image "${images[0]}" --mode mount
+
+  smoke-appimage-extract:
+    needs: [build-appimage]
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            distribution: Fedora
+            container: fedora:latest
+          - arch: x86_64
+            runner: ubuntu-24.04
+            distribution: openSUSE Tumbleweed
+            container: opensuse/tumbleweed
+          - arch: x86_64
+            runner: ubuntu-24.04
+            distribution: Manjaro
+            container: manjarolinux/base:latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            distribution: Fedora
+            container: fedora:latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            distribution: openSUSE Tumbleweed
+            container: opensuse/tumbleweed
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            distribution: Manjaro
+            container: manjarolinux/base:latest
+    steps:
+      - name: Install runtime prerequisites
+        shell: bash
+        run: |
+          case "${{ matrix.distribution }}" in
+            Fedora)
+              dnf install -y ca-certificates bash coreutils grep git libglvnd-opengl libwayland-client alsa-lib dbus-libs
+              ;;
+            "openSUSE Tumbleweed")
+              zypper --non-interactive install -y ca-certificates bash coreutils grep git libglvnd libwayland-client0 libasound2 libdbus-1-3 libcom_err2
+              ;;
+            Manjaro)
+              pacman -Syu --noconfirm --needed ca-certificates bash coreutils grep git libglvnd wayland alsa-lib dbus
+              ;;
+          esac
+
+      - name: Check out repository code
+        uses: actions/checkout@v6
+
+      - name: Download AppImage artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: amiberry-appimage-${{ matrix.arch }}
+          path: appimage
+
+      - name: Smoke test extracted AppImage on ${{ matrix.distribution }}
+        shell: bash
+        run: |
+          shopt -s nullglob
+          images=(appimage/*.AppImage)
+          [[ "${#images[@]}" == 1 ]] || { echo "Expected exactly one AppImage artifact" >&2; exit 1; }
+          bash packaging/appimage/smoke-appimage.sh --image "${images[0]}" --mode extract
 
   build-fedora:
     runs-on: ${{ matrix.runner }}
@@ -726,6 +979,7 @@ jobs:
           bash -euo pipefail -c '
             QEMU_PLUGIN="$1"
             test -f "$QEMU_PLUGIN"
+            dnf install -y ffmpeg-free-devel libwebp-devel
             for needed in libglib-2.0.so.0 libgmodule-2.0.so.0 libz.so.1; do
               readelf -d "$QEMU_PLUGIN" | grep -F "Shared library: [$needed]"
             done
@@ -794,6 +1048,8 @@ jobs:
             bash -euo pipefail -c '
               QEMU_PLUGIN="$1"
               test -f "$QEMU_PLUGIN"
+              apt-get update
+              apt-get install -y libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev libwebp-dev
               for needed in libglib-2.0.so.0 libgmodule-2.0.so.0 libz.so.1; do
                 readelf -d "$QEMU_PLUGIN" | grep -F "Shared library: [$needed]"
               done
@@ -862,6 +1118,8 @@ jobs:
           bash -euo pipefail -c '
             QEMU_PLUGIN="$1"
             test -f "$QEMU_PLUGIN"
+            apt-get update
+            apt-get install -y libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev libwebp-dev
             for needed in libglib-2.0.so.0 libgmodule-2.0.so.0 libz.so.1; do
               readelf -d "$QEMU_PLUGIN" | grep -F "Shared library: [$needed]"
             done
@@ -992,6 +1250,9 @@ jobs:
         shell: bash
         run: |
           cmake --build out/build/windows-release -j$NUMBER_OF_PROCESSORS
+          for library in avcodec avformat avutil swresample swscale webp webpdemux; do
+            find out/build/windows-release -maxdepth 1 -iname "*${library}*.dll" -print -quit | grep -q .
+          done
 
       - name: Install (portable layout)
         shell: bash
@@ -999,6 +1260,9 @@ jobs:
           rm -rf out/install/windows-release
           rm -rf out/package/windows-release
           cmake --install out/build/windows-release --prefix out/install/windows-release
+          for library in avcodec avformat avutil swresample swscale webp webpdemux; do
+            find out/install/windows-release -maxdepth 1 -iname "*${library}*.dll" -print -quit | grep -q .
+          done
 
       - name: Package (Portable ZIP)
         shell: bash
@@ -1160,14 +1424,19 @@ jobs:
           Assert-PortablePath "config_path" $expectedConfig
           Assert-PortablePath "settings_dir" $expectedSettings
           Assert-PortablePath "data_dir" $expectedData
-          Assert-PortablePath "plugins_dir" $expectedPlugins
+          if (-not [string]::IsNullOrWhiteSpace($lines["plugins_dir"])) {
+            throw "plugins_dir must be empty in portable mode, got '$($lines["plugins_dir"])'."
+          }
+          Assert-PortablePath "user_plugins_dir" $expectedPlugins
+          Assert-PortablePath "plugin_search_path_0" $expectedPlugins
           Assert-NotUnderBlockedRoots "portable_root"
           Assert-NotUnderBlockedRoots "portable_marker_file"
           Assert-NotUnderBlockedRoots "home_dir"
           Assert-NotUnderBlockedRoots "config_path"
           Assert-NotUnderBlockedRoots "settings_dir"
           Assert-NotUnderBlockedRoots "data_dir"
-          Assert-NotUnderBlockedRoots "plugins_dir"
+          Assert-NotUnderBlockedRoots "user_plugins_dir"
+          Assert-NotUnderBlockedRoots "plugin_search_path_0"
           if (Test-Path (Join-Path $portableDir.FullName "Settings")) {
             throw "--dump-paths should not create Settings in the portable tree."
           }
@@ -1177,6 +1446,26 @@ jobs:
           if (Test-Path (Join-Path $portableDir.FullName "conf")) {
             throw "--dump-paths should not create conf in the portable tree."
           }
+
+          # --dump-config behavioral coverage lives in the shared test script
+          # (also run by the Linux CI leg), so the assertions stay in one
+          # place. It includes the LF-only check that pins the Windows
+          # binary stdout mode.
+          $env:SDL_VIDEODRIVER = "dummy"
+          $env:SDL_AUDIODRIVER = "dummy"
+          $env:AMIBERRY_BIN = $exePath
+          bash tests/test_dump_config.sh
+          if ($LASTEXITCODE -ne 0) {
+            throw "--dump-config behavioral test failed with exit code $LASTEXITCODE."
+          }
+          if (Test-Path (Join-Path $portableDir.FullName "Settings")) {
+            throw "--dump-config should not create Settings in the portable tree."
+          }
+          if (Test-Path (Join-Path $portableDir.FullName "Configurations")) {
+            throw "--dump-config should not create Configurations in the portable tree."
+          }
+          Write-Host "x64 (llvm-mingw) Amiberry.exe ran the --dump-config behavioral test successfully."
+
 
           # x86_64 builds include the JIT, so exercise --jit-selftest from the
           # portable layout. Mirrors the build-windows-arm64 smoke test.
@@ -1191,6 +1480,13 @@ jobs:
             throw "--jit-selftest failed with exit code $($jitProc.ExitCode)."
           }
           Write-Host "x64 (llvm-mingw) Amiberry.exe ran --jit-selftest successfully."
+
+          # The IPC test starts real emulator instances, which write settings
+          # into the portable tree, so it runs after the tree assertions.
+          bash tests/test_ipc_transport.sh
+          if ($LASTEXITCODE -ne 0) {
+            throw "IPC transport behavioral test failed with exit code $LASTEXITCODE."
+          }
 
       - name: Package (InnoSetup)
         shell: pwsh
@@ -1478,6 +1774,11 @@ jobs:
         shell: bash
         run: |
           cmake --build out/build/windows-arm64-release -j$NUMBER_OF_PROCESSORS
+          # vcpkg's FFmpeg port does not configure for arm64-mingw, so this
+          # build has WebP but not the FFmpeg codecs (see vcpkg.json).
+          for library in webp webpdemux; do
+            find out/build/windows-arm64-release -maxdepth 1 -iname "*${library}*.dll" -print -quit | grep -q .
+          done
 
       - name: Install (portable layout)
         shell: bash
@@ -1485,6 +1786,9 @@ jobs:
           rm -rf out/install/windows-arm64-release
           rm -rf out/package/windows-arm64-release
           cmake --install out/build/windows-arm64-release --prefix out/install/windows-arm64-release
+          for library in webp webpdemux; do
+            find out/install/windows-arm64-release -maxdepth 1 -iname "*${library}*.dll" -print -quit | grep -q .
+          done
 
       - name: Package (Portable ZIP)
         shell: bash
@@ -1586,6 +1890,22 @@ jobs:
             throw "--dump-paths failed with exit code $($proc.ExitCode)."
           }
           Write-Host "ARM64 Amiberry.exe ran --dump-paths successfully."
+
+          # Shared dump-mode behavioral tests also run on the x64 and Linux
+          # legs; ARM64 has no JIT, but every path assertion applies.
+          $env:SDL_VIDEODRIVER = "dummy"
+          $env:SDL_AUDIODRIVER = "dummy"
+          $env:AMIBERRY_BIN = $exePath
+          bash tests/test_dump_config.sh
+          if ($LASTEXITCODE -ne 0) {
+            throw "--dump-config behavioral test failed with exit code $LASTEXITCODE."
+          }
+          bash tests/test_plugin_search_paths.sh
+          if ($LASTEXITCODE -ne 0) {
+            throw "plugin search path behavioral test failed with exit code $LASTEXITCODE."
+          }
+          Write-Host "ARM64 Amiberry.exe ran the dump-mode behavioral tests successfully."
+
 
           $jitStdoutFile = Join-Path $verifyRoot "jit-selftest.stdout"
           $jitStderrFile = Join-Path $verifyRoot "jit-selftest.stderr"
@@ -1934,7 +2254,7 @@ jobs:
           path: amiberry/libretro/amiberry_libretro.info
 
   create-release:
-    needs: [merge-macOS-universal, build-fedora, build-ubuntu, build-debian-amd64, build-debian-arm64, build-windows, build-windows-arm64, build-libretro]
+    needs: [merge-macOS-universal, build-appimage, smoke-appimage-mount, smoke-appimage-extract, build-fedora, build-ubuntu, build-debian-amd64, build-debian-arm64, build-windows, build-windows-arm64, build-libretro]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     if: github.ref_type == 'tag' && (startsWith(github.ref_name, 'v') || startsWith(github.ref_name, 'preview-v'))
@@ -1957,7 +2277,7 @@ jobs:
       - name: Generate SHA256SUMS
         run: |
           cd artifacts
-          sha256sum amiberry-*.zip amiberry-*.exe amiberry-libretro-*.* amiberry_libretro.info Amiberry-*.dmg 2>/dev/null | tee SHA256SUMS
+          sha256sum amiberry-*.zip amiberry-*.exe amiberry-libretro-*.* amiberry_libretro.info Amiberry-*.dmg Amiberry-*.AppImage Amiberry-*.AppImage.zsync 2>/dev/null | tee SHA256SUMS
           cat SHA256SUMS
 
       - name: Create Release
@@ -1975,6 +2295,8 @@ jobs:
             artifacts/amiberry_libretro.info
             artifacts/amiberry-*.exe
             artifacts/Amiberry-*.dmg
+            artifacts/Amiberry-*.AppImage
+            artifacts/Amiberry-*.AppImage.zsync
             artifacts/SHA256SUMS
 
   update-repos:

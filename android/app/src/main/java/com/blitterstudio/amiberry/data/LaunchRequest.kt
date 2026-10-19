@@ -2,6 +2,7 @@ package com.blitterstudio.amiberry.data
 
 import com.blitterstudio.amiberry.data.model.AmigaModel
 import com.blitterstudio.amiberry.data.model.EmulatorSettings
+import com.blitterstudio.amiberry.data.model.EmulatorSettingsConstraints
 
 sealed interface LaunchRequest {
 	val trackSession: Boolean
@@ -102,11 +103,12 @@ sealed interface LaunchRequest {
 		val joyport0: String,
 		val joyport1: String,
 		val onScreenJoystick: Boolean,
-		val onScreenKeyboard: Boolean,
+		val onScreenKeyboardButton: Boolean,
 		val onScreenKeyboardNumpad: Boolean = false,
 		val onScreenKeyboardToggle: String? = null,
 		val joyport0MouseMap: Boolean = false,
-		val joyport1MouseMap: Boolean = false
+		val joyport1MouseMap: Boolean = false,
+		val analogMouseSpeed: Int = EmulatorSettingsConstraints.DEFAULT_ANALOG_MOUSE_SPEED
 	) {
 		fun toArgs(): List<String> {
 			val args = mutableListOf("-s", "joyport0=$joyport0")
@@ -114,12 +116,16 @@ sealed interface LaunchRequest {
 			if (joyport1 != "onscreen_joy") {
 				args.addAll(listOf("-s", "joyport1=$joyport1"))
 			}
+			val keyboardAvailable = EmulatorSettings.onScreenKeyboardAvailable(
+				onScreenKeyboardButton, onScreenKeyboardToggle
+			).toCfg()
 			args.addAll(
 				listOf(
 					"-s", "amiberry.onscreen_joystick=${onScreenJoystick.toCfg()}",
-					"-s", "amiberry.vkbd_enabled=${onScreenKeyboard.toCfg()}",
+					"-s", "amiberry.vkbd_enabled=$keyboardAvailable",
+					"-s", "amiberry.vkbd_touch_button=${onScreenKeyboardButton.toCfg()}",
 					"-s", "amiberry.vkbd_numpad=${onScreenKeyboardNumpad.toCfg()}",
-					"-s", "input.default_osk=${onScreenKeyboard.toCfg()}"
+					"-s", "input.default_osk=$keyboardAvailable"
 				)
 			)
 		// null = "emulator default": emit the explicit reset sentinel so a
@@ -136,6 +142,9 @@ sealed interface LaunchRequest {
 			args.add("joyport0mousemap=${if (joyport0MouseMap) "1" else "0"}")
 			args.add("-s")
 			args.add("joyport1mousemap=${if (joyport1MouseMap) "1" else "0"}")
+			// Explicit too, so a backing config's speed cannot beat the slider
+			args.add("-s")
+			args.add("input.joymouse_speed_analog=$analogMouseSpeed")
 
 			return args
 		}
@@ -146,11 +155,12 @@ sealed interface LaunchRequest {
 					joyport0 = settings.joyport0,
 					joyport1 = settings.joyport1,
 					onScreenJoystick = settings.onScreenJoystick,
-					onScreenKeyboard = settings.onScreenKeyboard,
+					onScreenKeyboardButton = settings.onScreenKeyboardButton,
 					onScreenKeyboardNumpad = settings.onScreenKeyboardNumpad,
 					onScreenKeyboardToggle = settings.onScreenKeyboardToggle,
 					joyport0MouseMap = settings.joyport0MouseMap,
-					joyport1MouseMap = settings.joyport1MouseMap
+					joyport1MouseMap = settings.joyport1MouseMap,
+					analogMouseSpeed = settings.analogMouseSpeed
 				)
 		}
 	}
