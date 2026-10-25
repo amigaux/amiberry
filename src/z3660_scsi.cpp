@@ -96,6 +96,38 @@
 #define PI_WRITE_ADDR3	0x248
 #define PI_WRITE_ADDR4	0x24C
 
+/* the boot-ROM half of the protocol (firmware scsi.c, PISCSI_CMD_*) */
+#define PI_DRIVER		0x50		/* W: copy + relocate the ROM driver to the value  */
+#define PI_NEXTPART		0x54		/* W: next boot partition                         */
+#define PI_GETPART		0x58		/* R: parameter packet of the current one, 0 = end */
+#define PI_GETPRIO		0x5C		/* R: its boot priority (-128 if not bootable)     */
+#define PI_GETFS		0x70		/* R: DosType of the current RDB filesystem, 0 = end */
+#define PI_NEXTFS		0x74
+#define PI_COPYFS		0x78
+#define PI_FSSIZE		0x7C
+#define PI_SETFSH		0x80		/* W: DeviceNode of the current partition          */
+#define PI_BLOCKSIZE	0x84		/* R: block size of the selected unit              */
+#define PI_LOADFS		0x94
+#define PI_GET_FS_INFO	0x98
+
+/*
+ * Boot ROM layout (z3660-drivers/scsi/bootrom.asm, firmware scsi.c): the
+ * DiagArea is at ROM offset 0, served at board+0x6000 (er_InitDiagVec), and
+ * the ROM finds its registers at (PC & 0xffff0000) + 0x2000. The driver is a
+ * hunk file at ROM offset 0x1000 that the firmware copies, relocated in
+ * place, into memory the ROM allocates; the firmware's ROM area is 128 KB,
+ * zero past the file, and the partition parameter packets follow it.
+ */
+#define Z3660_DIAGVEC		0x6000
+#define BOOT_DRIVER_OFFSET	0x1000
+#define BOOT_ROM_AREA		0x20000
+#define BOOT_DEVNAME_OFF	(BOOT_ROM_AREA - 0x100)
+#define BOOT_PART_SLOT		0x100
+#define BOOT_MAX_PARTS		128
+#define BOOT_UNIT_PARTS		16
+#define BOOT_MAX_RELOCS		4096
+#define BOOT_MAX_HUNKS		16
+
 #define PDT_DISK		0x00
 #define PDT_CDROM		0x05
 
@@ -205,6 +237,18 @@ struct z3660_state {
 	int eth_tx_len;
 	uae_u32 eth_rx_frames, eth_rx_filtered, eth_rx_dropped;
 	uae_u32 eth_tx_frames, eth_tx_nolink, eth_tx_errors;
+
+	/* boot ROM (z3660_rom_options=autoboot) */
+	bool autoboot;
+	uae_u8 autoconfig[16];
+	bool drv_parsed;				/* the ROM driver's hunk table is valid */
+	uae_u32 drv_nhunks;
+	uae_u32 drv_hunk_off[BOOT_MAX_HUNKS];
+	uae_u32 drv_nrelocs;
+	struct { uae_u16 src, dst; uae_u32 off; } drv_relocs[BOOT_MAX_RELOCS];
+	uae_u32 boot_part[BOOT_MAX_PARTS + 1];	/* parameter packets, 0-terminated */
+	uae_s32 boot_prio[BOOT_MAX_PARTS + 1];
+	int boot_cur_part;
 };
 
 static struct z3660_state z3660;
@@ -329,6 +373,272 @@ static void z3660_do_io(int unit, bool write, uae_u32 cmd)
 	}
 }
 
+/* --- Boot ROM protocol ---------------------------------------------------- */
+
+/*
+ * With z3660_rom_options=autoboot the board advertises DIAGVALID and its
+ * DiagArea (er_Type $93, the type the real card's ext-ROM ConfigDev carries),
+ * and Kickstart runs z3660_scsi.rom the way it runs on the card. The ROM asks
+ * the firmware for the rest through the registers below; this is the
+ * firmware's side of that conversation (scsi.c, PISCSI_CMD_DRIVER ff.):
+ *
+ *   DRIVER  w  copy ROM+0x1000.. (the driver hunk file, 128 KB area) to the
+ *              written address, relocate it in place, and lay out one
+ *              MakeDosNode() parameter packet per RDB partition behind it
+ *   GETPART r  the current packet (0 = no more), GETPRIO its boot priority,
+ *   NEXTPART w the next one; SETFSH w the DeviceNode MakeDosNode() returned
+ *   GETFS   r  0: filesystems stored in the RDB (FSHD/LSEG) are not loaded,
+ *              so SETFSH gives every partition the firmware's "no handler"
+ *              answer (dn_SegList 0, dn_GlobalVec -1) and Kickstart's own
+ *              filesystem serves DOS partitions
+ */
+
+static uae_u32 be32(const uae_u8 *p)
+{
+	return ((uae_u32)p[0] << 24) | ((uae_u32)p[1] << 16) | ((uae_u32)p[2] << 8) | p[3];
+}
+
+static void put_be32(uae_u8 *p, uae_u32 v)
+{
+	p[0] = (uae_u8)(v >> 24);
+	p[1] = (uae_u8)(v >> 16);
+	p[2] = (uae_u8)(v >> 8);
+	p[3] = (uae_u8)v;
+}
+
+/*
+ * Parse the driver hunk file at ROM+0x1000 as the firmware's process_hunks()
+ * does: a hunk's offset is the file offset just past its size word (so a BSS
+ * hunk points at whatever follows it in the file, as on the card), and the
+ * RELOC32 entries are kept for the copy. Parsing ends at the first word that
+ * is not a hunk id, the ROM's zero padding.
+ */
+static void boot_parse_driver(void)
+{
+	const uae_u8 *rom = z3660.rom;
+	const uae_u32 end = (uae_u32)z3660.rom_size;
+	uae_u32 p = BOOT_DRIVER_OFFSET, cur = 0, id, n, table, first, last;
+
+	z3660.drv_parsed = false;
+	z3660.drv_nhunks = 0;
+	z3660.drv_nrelocs = 0;
+#define BOOT_RL(v) do { if (p + 4 > end) goto done; (v) = be32(rom + p); p += 4; } while (0)
+	BOOT_RL(id);
+	if (id != 0x3f3)
+		goto bad;
+	do {
+		BOOT_RL(n);
+		p += n * 4;					/* resident library names */
+	} while (n);
+	BOOT_RL(table);
+	BOOT_RL(first);
+	BOOT_RL(last);
+	if (last < first || last - first + 1 > BOOT_MAX_HUNKS)
+		goto bad;
+	z3660.drv_nhunks = last - first + 1;
+	p += table * 4;
+	for (;;) {
+		BOOT_RL(id);
+		switch (id & 0x3fffffff) {
+		case 0x3e9:					/* CODE */
+		case 0x3ea:					/* DATA */
+		case 0x3eb:					/* BSS  */
+			BOOT_RL(n);
+			if (cur >= BOOT_MAX_HUNKS)
+				goto bad;
+			z3660.drv_hunk_off[cur] = p - BOOT_DRIVER_OFFSET;
+			if ((id & 0x3fffffff) != 0x3eb)
+				p += (n & 0x3fffffff) * 4;
+			break;
+		case 0x3ec:					/* RELOC32 */
+			for (;;) {
+				uae_u32 cnt, target, off;
+				BOOT_RL(cnt);
+				if (!cnt)
+					break;
+				BOOT_RL(target);
+				for (uae_u32 i = 0; i < cnt; i++) {
+					BOOT_RL(off);
+					if (z3660.drv_nrelocs >= BOOT_MAX_RELOCS)
+						goto bad;
+					z3660.drv_relocs[z3660.drv_nrelocs].src = (uae_u16)cur;
+					z3660.drv_relocs[z3660.drv_nrelocs].dst = (uae_u16)target;
+					z3660.drv_relocs[z3660.drv_nrelocs].off = off;
+					z3660.drv_nrelocs++;
+				}
+			}
+			break;
+		case 0x3f0:					/* SYMBOL */
+			for (;;) {
+				BOOT_RL(n);
+				if (!n)
+					break;
+				p += n * 4 + 4;
+			}
+			break;
+		case 0x3f2:					/* END */
+			cur++;
+			break;
+		default:
+			goto done;
+		}
+	}
+done:
+#undef BOOT_RL
+	if (z3660.drv_nhunks == 0 || cur < z3660.drv_nhunks)
+		goto bad;
+	for (uae_u32 i = 0; i < z3660.drv_nrelocs; i++) {
+		if (z3660.drv_relocs[i].src >= z3660.drv_nhunks || z3660.drv_relocs[i].dst >= z3660.drv_nhunks)
+			goto bad;
+	}
+	z3660.drv_parsed = true;
+	write_log(_T("Z3660: boot ROM driver: %u hunks, %u relocations\n"), z3660.drv_nhunks, z3660.drv_nrelocs);
+	return;
+bad:
+	write_log(_T("Z3660: boot ROM driver at ROM+0x%x is not a hunk file this model can relocate\n"), BOOT_DRIVER_OFFSET);
+	z3660.drv_nhunks = 0;
+	z3660.drv_nrelocs = 0;
+}
+
+/* Read len bytes at a byte offset of a unit's backing file. */
+static bool boot_read(struct z3660_unit *u, uae_u64 off, uae_u8 *buf, uae_u32 len)
+{
+	return hdf_read(&u->hfd, buf, off, len) == (int)len;
+}
+
+/*
+ * Find a unit's RigidDiskBlock the way the firmware's rdb_scan() does for an
+ * image file: sector 0 on its magic alone; otherwise, when sector 0 is empty,
+ * sectors 1..15 that carry the magic and a valid checksum (an Amix root).
+ * Returns the sector, or -1.
+ */
+static int boot_find_rdb(struct z3660_unit *u, uae_u8 *blk)
+{
+	if (!boot_read(u, 0, blk, 512))
+		return -1;
+	if (be32(blk) == 0x5244534b)	/* 'RDSK' */
+		return 0;
+	for (int i = 0; i < 512; i++) {
+		if (blk[i])
+			return -1;
+	}
+	for (int s = 1; s < 16; s++) {
+		if (!boot_read(u, (uae_u64)s * 512, blk, 512))
+			return -1;
+		uae_u32 summed = be32(blk + 4), sum = 0;
+		if (be32(blk) != 0x5244534b || summed < 2 || summed > 128)
+			continue;
+		for (uae_u32 j = 0; j < summed; j++)
+			sum += be32(blk + j * 4);
+		if (sum == 0)
+			return s;
+	}
+	return -1;
+}
+
+/*
+ * One MakeDosNode() parameter packet per RDB partition of every disk unit, in
+ * unit order, BOOT_PART_SLOT bytes each from base: the drive name, then at +0x20
+ * {name, device name, unit, flags 0, DosEnvec}. A name already used by an
+ * earlier partition gets "_<n>" appended, as the firmware does.
+ */
+static void boot_build_partitions(uaecptr base)
+{
+	static char names[BOOT_MAX_PARTS][40];
+	int used[BOOT_MAX_PARTS];
+	int nnames = 0, n = 0;
+	uaecptr devname = base + BOOT_DEVNAME_OFF;
+	uaecptr slot = base + BOOT_ROM_AREA;
+	uae_u8 blk[512], pkt[BOOT_PART_SLOT];
+
+	memset(z3660.boot_part, 0, sizeof z3660.boot_part);
+	memset(z3660.boot_prio, 0, sizeof z3660.boot_prio);
+	z3660.boot_cur_part = 0;
+
+	for (int unit = 0; unit < Z3660_NUM_UNITS && n < BOOT_MAX_PARTS; unit++) {
+		struct z3660_unit *u = &z3660.units[unit];
+		if (!u->present || u->is_cd)
+			continue;
+		int at = boot_find_rdb(u, blk);
+		if (at < 0)
+			continue;
+		uae_u32 bs = be32(blk + 16);			/* rdb_BlockBytes */
+		uae_u32 next = be32(blk + 28);			/* rdb_PartitionList */
+		if (bs < 256 || bs > 65536)
+			bs = 512;
+		for (int k = 0; k < BOOT_UNIT_PARTS && next != 0xffffffff && n < BOOT_MAX_PARTS; k++) {
+			if (!boot_read(u, (uae_u64)next * bs, blk, 512) || be32(blk) != 0x50415254)	/* 'PART' */
+				break;
+			char name[40];
+			int len = blk[36] < 31 ? blk[36] : 31;
+			memcpy(name, blk + 37, len);
+			name[len] = 0;
+			int dup = -1;
+			for (int i = 0; i < nnames; i++) {
+				if (!strcmp(names[i], name))
+					dup = i;
+			}
+			if (dup >= 0) {
+				used[dup]++;
+				snprintf(name + strlen(name), sizeof name - strlen(name), "_%d", used[dup]);
+			} else {
+				strcpy(names[nnames], name);
+				used[nnames++] = 0;
+			}
+			uae_u32 envlongs = be32(blk + 128) + 1;	/* de_TableSize + 1 */
+			if (envlongs > (BOOT_PART_SLOT - 0x30) / 4)
+				envlongs = (BOOT_PART_SLOT - 0x30) / 4;
+			memset(pkt, 0, sizeof pkt);
+			strcpy((char *)pkt, name);
+			put_be32(pkt + 0x20, slot);
+			put_be32(pkt + 0x24, devname);
+			put_be32(pkt + 0x28, unit);
+			put_be32(pkt + 0x2c, 0);
+			memcpy(pkt + 0x30, blk + 128, envlongs * 4);
+			z3660_copy_to_guest(slot, pkt, sizeof pkt);
+
+			uae_u32 flags = be32(blk + 20);			/* pb_Flags */
+			uae_u32 dostype = be32(blk + 128 + 16 * 4);	/* de_DosType */
+			z3660.boot_prio[n] = (flags & 1) ? (uae_s32)be32(blk + 128 + 15 * 4) : -128;
+			z3660.boot_part[n] = slot + 0x20;
+			write_log(_T("Z3660: boot partition %d: unit %d '%s' dostype %08x%s prio %d\n"),
+				n, unit, name, dostype, (flags & 1) ? _T("") : _T(" (not bootable)"), z3660.boot_prio[n]);
+			n++;
+			slot += BOOT_PART_SLOT;
+			next = be32(blk + 16);					/* pb_Next */
+		}
+	}
+	z3660.boot_part[n] = 0;
+}
+
+static void boot_driver(uaecptr dst)
+{
+	const uae_u32 size = BOOT_ROM_AREA - BOOT_DRIVER_OFFSET;
+	uae_u8 *buf = xcalloc(uae_u8, size);
+	static const char devname[] = "z3660_scsi.device";
+
+	for (uae_u32 i = 0; i < size && BOOT_DRIVER_OFFSET + i < (uae_u32)z3660.rom_size; i++)
+		buf[i] = z3660.rom[BOOT_DRIVER_OFFSET + i];
+	for (uae_u32 i = 0; i < z3660.drv_nrelocs; i++) {
+		uae_u32 at = z3660.drv_hunk_off[z3660.drv_relocs[i].src] + z3660.drv_relocs[i].off;
+		if (at + 4 <= size)
+			put_be32(buf + at, be32(buf + at) + dst + z3660.drv_hunk_off[z3660.drv_relocs[i].dst]);
+	}
+	z3660_copy_to_guest(dst, buf, size);
+	xfree(buf);
+	z3660_copy_to_guest(dst + BOOT_DEVNAME_OFF, (const uae_u8 *)devname, sizeof devname);
+	write_log(_T("Z3660: boot ROM driver copied to 0x%08x%s\n"), dst,
+		z3660.drv_parsed ? _T(" and relocated") : _T(", NOT relocated"));
+	boot_build_partitions(dst);
+}
+
+/* SETFSH with no RDB filesystem loaded: the firmware's "no handler" arm. */
+static void boot_set_fs_handler(uaecptr node)
+{
+	static const uae_u8 seglist_globvec[8] = { 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff };
+	z3660_copy_to_guest(node + 32, seglist_globvec, sizeof seglist_globvec);
+}
+
 /* --- Register file ------------------------------------------------------- */
 
 static uae_u32 z3660_reg_read(uae_u32 reg)
@@ -370,6 +680,17 @@ static uae_u32 z3660_reg_read(uae_u32 reg)
 		z3660.used_dma = 0;					/* reading clears it */
 		return v;
 	}
+	case PI_BLOCKSIZE:
+		return unit_ok(u) ? z3660.units[u].block_size : 0;
+	case PI_GETPART:
+		return z3660.boot_part[z3660.boot_cur_part];
+	case PI_GETPRIO:
+		return (uae_u32)z3660.boot_prio[z3660.boot_cur_part];
+	case PI_GETFS:
+	case PI_FSSIZE:
+		return 0;							/* no RDB filesystem loaded */
+	case PI_GET_FS_INFO:
+		return 1;							/* no handler for the partition's DosType */
 	default:
 		return 0;
 	}
@@ -422,14 +743,26 @@ static void z3660_reg_write(uae_u32 reg, uae_u32 val)
 	case PI_EXPBASE:
 		/* AmigaOS ROM driver announces mountlist device names; no-op here. */
 		break;
+	/* the boot ROM's side of the protocol: only with autoboot, i.e. only
+	 * when this board's DiagArea is what is talking */
+	case PI_DRIVER:
+		if (z3660.autoboot)
+			boot_driver(val);
+		break;
+	case PI_NEXTPART:
+		if (z3660.boot_part[z3660.boot_cur_part])
+			z3660.boot_cur_part++;
+		break;
+	case PI_SETFSH:
+		if (z3660.autoboot && val)
+			boot_set_fs_handler(val);
+		break;
+	case PI_LOADFS:
+		z3660.read_addr[3] = 0xffffffff;	/* nothing in the board's fs storage */
+		break;
 	default:
-		/*
-		 * The AmigaOS boot ROM's DiagArea also drives the PiStorm firmware boot
-		 * protocol (PISCSI_CMD_DRIVER 0x50, GETPART/GETFS/COPYFS/SETFSH, ...) to
-		 * have the firmware relocate the driver and parse RDBs. That is not part
-		 * of the phase-1 block-I/O mailbox and is intentionally not implemented;
-		 * such writes are ignored so they cannot destabilise the machine.
-		 */
+		/* NEXTFS/COPYFS never come (GETFS reads 0); anything else is ignored
+		 * so a driver probing for it cannot destabilise the machine */
 		break;
 	}
 }
@@ -902,11 +1235,40 @@ static void REGPARAM2 z3660_lput(uaecptr addr, uae_u32 v) { z3660_write(addr, v,
 static void REGPARAM2 z3660_wput(uaecptr addr, uae_u32 v) { z3660_write(addr, v, 2); }
 static void REGPARAM2 z3660_bput(uaecptr addr, uae_u32 v) { z3660_write(addr, v, 1); }
 
+/* The boot ROM's Init runs in place at board+0x6000.., so instruction
+ * fetches and the CPU's direct-pointer path must reach the ROM window. */
+static bool z3660_rom_offset(uaecptr addr, uae_u32 size, uae_u32 *ro)
+{
+	uae_u32 off = addr & z3660.board_mask;
+
+	if (!z3660.rom || off < PISCSI_OFFSET + PISCSI_CMD_ROM)
+		return false;
+	*ro = off - (PISCSI_OFFSET + PISCSI_CMD_ROM);
+	return *ro + size <= (uae_u32)z3660.rom_size;
+}
+
+static uae_u8 *REGPARAM2 z3660_xlate(uaecptr addr)
+{
+	uae_u32 ro;
+	if (z3660_rom_offset(addr, 0, &ro))
+		return z3660.rom + ro;
+	return default_xlate(addr);
+}
+
+static int REGPARAM2 z3660_check(uaecptr addr, uae_u32 size)
+{
+	uae_u32 ro;
+	return z3660_rom_offset(addr, size, &ro);
+}
+
+static uae_u32 REGPARAM2 z3660_lgeti(uaecptr addr) { return z3660_read(addr, 4); }
+static uae_u32 REGPARAM2 z3660_wgeti(uaecptr addr) { return z3660_read(addr, 2); }
+
 static addrbank z3660_bank = {
 	z3660_lget, z3660_wget, z3660_bget,
 	z3660_lput, z3660_wput, z3660_bput,
-	default_xlate, default_check, NULL, NULL, _T("Z3660 SCSI"),
-	dummy_lgeti, dummy_wgeti,
+	z3660_xlate, z3660_check, NULL, NULL, _T("Z3660 SCSI"),
+	z3660_lgeti, z3660_wgeti,
 	ABFLAG_IO | ABFLAG_SAFE, S_READ, S_WRITE
 };
 
@@ -949,6 +1311,8 @@ static void z3660_reset(int hardreset)
 	z3660.used_dma = 0;
 	memset(z3660.read_addr, 0, sizeof z3660.read_addr);
 	memset(z3660.write_addr, 0, sizeof z3660.write_addr);
+	memset(z3660.boot_part, 0, sizeof z3660.boot_part);
+	z3660.boot_cur_part = 0;
 	eth_ring_reset();
 }
 
@@ -959,12 +1323,13 @@ static void z3660_reset(int hardreset)
  * The z3660_scsi.rom carries no AutoConfig header of its own (ROMINFO=0 on real
  * hardware - a PAL supplies it), so we do not derive AutoConfig from the ROM.
  *
- * DIAGVALID / the InitDiag vector are deliberately left off by default: the
- * board's boot ROM DiagArea needs the PiStorm firmware boot protocol (see
- * z3660_reg_write default case) which is out of phase-1 scope, and running it
- * with that protocol stubbed would jump into an uninitialised driver copy. The
- * ROM bytes are still served at board+0x6000 for inspection. Enable autoboot on
- * the board to advertise DIAGVALID for a controlled ROM experiment.
+ * By default DIAGVALID and the InitDiag vector are off: the board presents as a
+ * plain AutoConfig SCSI board (found via the AMIX bootinfo autocon table) and
+ * the machine boots from another controller. z3660_rom_options=autoboot sets
+ * DIAGVALID with er_InitDiagVec 0x6000, er_Type $93 like the card's ext-ROM
+ * ConfigDev, so Kickstart runs the boot ROM's DiagArea and the board boots
+ * from its own disks (see "Boot ROM protocol"). It needs the ROM file; with
+ * :ENABLED there is no DiagArea to advertise and the option is refused.
  */
 static const uae_u8 z3660_autoconfig[16] = {
 	0x80 | 0x03,			/* Z3 (0x80), 128 MB size code (3) with ext_size */
@@ -974,9 +1339,22 @@ static const uae_u8 z3660_autoconfig[16] = {
 	(Z3660_MANUFACTURER >> 8) & 0xff,	/* 0x14 */
 	Z3660_MANUFACTURER & 0xff,			/* 0x4B */
 	0x00, 0x00, 0x00, 0x00,	/* serial */
-	0x00, 0x00,				/* InitDiag vector (unused without DIAGVALID) */
+	0x00, 0x00,				/* InitDiag vector (autoboot: 0x6000) */
 	0x00, 0x00, 0x00, 0x00
 };
+
+#define Z3660_OPT_AUTOBOOT	2	/* z3660_settings bit 1 */
+
+static void z3660_set_autoconfig(bool autoboot)
+{
+	memcpy(z3660.autoconfig, z3660_autoconfig, sizeof z3660.autoconfig);
+	z3660.autoboot = autoboot;
+	if (autoboot) {
+		z3660.autoconfig[0] |= 0x10;		/* ERTF_DIAGVALID */
+		z3660.autoconfig[10] = (Z3660_DIAGVEC >> 8) & 0xff;
+		z3660.autoconfig[11] = Z3660_DIAGVEC & 0xff;
+	}
+}
 
 bool z3660_scsi_init(struct autoconfig_info *aci)
 {
@@ -988,18 +1366,11 @@ bool z3660_scsi_init(struct autoconfig_info *aci)
 
 	device_add_reset(z3660_reset);
 
+	bool autoboot = aci->rc && (aci->rc->device_settings & Z3660_OPT_AUTOBOOT);
+
 	if (!aci->doinit) {
-		memcpy(aci->autoconfig_bytes, z3660_autoconfig, sizeof aci->autoconfig_bytes);
-		/*
-		 * DIAGVALID is intentionally left off: the boot ROM's DiagArea drives the
-		 * PiStorm firmware boot protocol (PISCSI_CMD_DRIVER / partition / filesystem
-		 * relocation) which is out of phase-1 scope, and letting Kickstart run it
-		 * against the stubbed protocol would jump into an uninitialised driver copy
-		 * and hang the machine. The board thus presents as a plain AutoConfig SCSI
-		 * board (found via the AMIX bootinfo autocon table); AmigaOS boots the
-		 * bootstrap by another route and the native driver takes over from there.
-		 * The ROM bytes are still served at board+0x6000 for inspection.
-		 */
+		z3660_set_autoconfig(autoboot);
+		memcpy(aci->autoconfig_bytes, z3660.autoconfig, sizeof aci->autoconfig_bytes);
 		aci->autoconfigp = aci->autoconfig_bytes;
 		aci->label = _T("Z3660");
 		return true;
@@ -1024,9 +1395,19 @@ bool z3660_scsi_init(struct autoconfig_info *aci)
 	z3660.configured = 0;
 	eth_setup(aci->rc);
 
+	if (autoboot && z3660.rom[0] == 0xff) {
+		write_log(_T("Z3660: autoboot needs z3660_rom_file to name the boot ROM; DIAGVALID not set\n"));
+		autoboot = false;
+	}
+	z3660_set_autoconfig(autoboot);
+	if (autoboot) {
+		boot_parse_driver();
+		write_log(_T("Z3660: autoboot: DIAGVALID, DiagArea at board+0x%04x\n"), Z3660_DIAGVEC);
+	}
+
 	aci->addrbank = &z3660_bank;
 	aci->autoconfig_automatic = true;
-	aci->autoconfigp = z3660_autoconfig;
+	aci->autoconfigp = z3660.autoconfig;
 	aci->label = _T("Z3660");
 
 	device_add_exit(z3660_free, NULL);

@@ -5057,7 +5057,7 @@ static struct expansionboardsettings lanrover_settings[] ={
 #ifdef WITH_Z3660
 /* Z3660 accelerator board: its ethernet register file is an idle, link-less
  * NIC with a station address (default), a NIC on a host tap (eth_tap=), or
- * left unmodelled (eth_none). */
+ * left unmodelled (eth_none); autoboot runs its boot ROM (DIAGVALID). */
 static const struct expansionboardsettings z3660_settings[] = {
 	{
 		_T("Ethernet\0") _T("Identity (idle, no link)\0") _T("None\0"),
@@ -5073,6 +5073,11 @@ static const struct expansionboardsettings z3660_settings[] = {
 		_T("Ethernet host tap or bridge (link up; falls back to identity)\0"),
 		_T("eth_tap\0"),
 		EXPANSIONBOARD_STRING, false, 0
+	},
+	{
+		_T("Boot ROM autoboot (DIAGVALID, boots from its own disks)\0"),
+		_T("autoboot\0"),
+		EXPANSIONBOARD_CHECKBOX, false, 0
 	},
 	{
 		NULL

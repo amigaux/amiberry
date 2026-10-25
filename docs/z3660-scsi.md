@@ -56,10 +56,11 @@ cylinders = blocks / (16 × 63), floored to 1. It exists to keep the AmigaOS ROM
 driver's geometry arithmetic away from a divide by zero. The Amix kernel driver
 ignores CHS and uses block count and block size directly.
 
-Note that the board does **not** boot AmigaOS on its own — see "What is not
-modelled". On the bench it is attached to a machine that boots from some other
-controller (the A3000 WD or onboard IDE), and the Amix kernel then roots from a
-Z3660 unit.
+By default the board does **not** boot on its own: on the bench it is attached
+to a machine that boots from some other controller (the A3000 WD or onboard
+IDE), and the Amix kernel then roots from a Z3660 unit. With
+`z3660_rom_options=autoboot` it boots from its own disks through its boot ROM,
+as the card does — see "The boot ROM".
 
 ## The board
 
@@ -159,15 +160,53 @@ this only has to be harmless.
 board + `0x6000`; unset bytes read `0xff`. The ROM is optional and
 `z3660_rom_file=:ENABLED` brings the board up without one.
 
-DIAGVALID is deliberately **not** set in the AutoConfig bytes, so Kickstart never
-runs the ROM's DiagArea. That DiagArea drives the PiStorm firmware boot protocol
-(`PISCSI_CMD_DRIVER`, GETPART/GETFS/COPYFS/SETFSH — the firmware relocating the
-driver and parsing RDBs), which is out of scope here; running it against the
-stubbed protocol would jump into an uninitialised driver copy and hang the
-machine. The board therefore presents as a plain AutoConfig SCSI board, which is
-what the Amix bootinfo autocon table needs, and the ROM bytes are there for
-inspection only. Enabling autoboot on the board advertises DIAGVALID if you want
-a controlled ROM experiment.
+By default DIAGVALID is **not** set in the AutoConfig bytes, so Kickstart never
+runs the ROM's DiagArea. The board then presents as a plain AutoConfig SCSI
+board, which is what the Amix bootinfo autocon table needs, and the ROM bytes
+are there for inspection only.
+
+## The boot ROM
+
+```ini
+z3660_rom_file=/path/to/z3660_scsi.rom
+z3660_rom_options=autoboot
+```
+
+`autoboot` sets DIAGVALID and `er_InitDiagVec` = `0x6000` (`er_Type` `$93`,
+the type the card's extended-ROM ConfigDev carries), so Kickstart runs the
+ROM's DiagArea and boot code the way it does on the card. Like every
+`z3660_rom_options` key it only takes effect after the `z3660_rom_file` line,
+and it needs a real ROM file: with `:ENABLED` the log says so and DIAGVALID
+stays off.
+
+The ROM finds its registers at `(PC & 0xffff0000) + 0x2000`, i.e. this board's
+register window, and has the firmware do the rest. The board answers as the
+firmware's `scsi.c` does:
+
+| register | here |
+|---|---|
+| `DRIVER` `0x50` (w) | the ROM's driver (a hunk file at ROM offset `0x1000`) is copied to the written address with the firmware's 128 KB ROM area (zero past the 16 KB file) and relocated in place; `z3660_scsi.device` is written at +`0x1FF00`, and from +`0x20000` one `MakeDosNode()` parameter packet per RDB partition of every disk unit, `0x100` bytes apart |
+| `GETPART` `0x58` / `GETPRIO` `0x5C` (r), `NEXTPART` `0x54` (w) | walk those packets; the priority is the partition's `de_BootPri` when `PBFF_BOOTABLE` is set, else -128; 0 ends the list |
+| `SETFSH` `0x80` (w) | the firmware's "no handler" answer on the DeviceNode: `dn_SegList` 0, `dn_GlobalVec` -1 |
+| `GETFS` `0x70`, `FSSIZE` `0x7C` (r) | 0: no filesystem is loaded from the RDB |
+| `GET_FS_INFO` `0x98` (r) / `LOADFS` `0x94` (w) | 1 / `ADDR4` = -1: no filesystem for the partition |
+| `BLOCKSIZE` `0x84` (r) | block size of the selected unit |
+
+The RDB is found as the firmware's `rdb_scan()` finds it in an image file:
+sector 0 on its magic; when sector 0 is empty, sectors 1-15 with the magic and
+a valid checksum (an Amix root). A partition name already used by an earlier
+partition gets `_<n>` appended. The ROM's own `DEBUGME` writes trace its path
+in the log (`1` DiagEntry, `3`/`4`/`5` Init and the driver, `7`/`8` the
+partitions, `805` done, `2` BootPoint).
+
+An Amix disk then boots the way it does on the card: the strap reads the
+`UNIX_Boot` partition's boot blocks (`de_BootBlocks` 2) through
+`z3660_scsi.device`, and boot1/boot2 load the kernel from it.
+
+Not modelled: filesystems stored in the RDB (FSHD/LSEG) are not loaded, so
+DOS partitions get Kickstart's own filesystem; the firmware's 64 KB-stride RDB
+search beyond sector 15; the SD-card partitions the card also offers as units
+10-17.
 
 ## Ethernet identity
 
@@ -266,8 +305,9 @@ ninja -C build-z3660dbg amiberry
   received.
 * **A SCSI bus.** No phases, no arbitration, no interrupts, no sense data, no
   CDB parsing — the drivers synthesise all of that from the registers.
-* **The PiStorm firmware boot protocol.** Writes to command registers outside
-  the block-I/O mailbox are ignored rather than faulted, so a driver that probes
-  for them cannot destabilise the machine.
+* **RDB filesystems.** The boot ROM protocol is modelled (see "The boot ROM")
+  except loading filesystems from the RDB. Writes to other command registers
+  are ignored rather than faulted, so a driver that probes for them cannot
+  destabilise the machine.
 * **Removable-media semantics.** A CD unit is a fixed read-only image; there is
   no eject, no media change and no TOC.
