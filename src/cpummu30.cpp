@@ -1795,7 +1795,25 @@ static uae_u8 mmu030fixupreg(int i)
 	return v;
 }
 
-static void mmu030fixupmod(uae_u8 data, int dir, int idx)
+#if MMU030_REG_FIXUP
+// The address register a resumed frame's side effect belongs to.  RTE runs on
+// the supervisor stack holding the frame, but the instruction being resumed
+// used the stack pointer selected by the SR the frame restores.
+static uae_u32 *mmu030fixup_rte_areg(int reg, uae_u16 sr)
+{
+	if (reg == 7) {
+		if (!(sr & 0x2000))
+			return &regs.usp;
+		if (((sr & 0x1000) != 0) != (regs.m != 0))
+			return regs.m ? &regs.isp : &regs.msp;
+	}
+	return &m68k_areg(regs, reg);
+}
+#endif
+
+// dir 0: the fault is being framed, in the mode of the faulting instruction.
+// dir 1: the frame is being resumed by RTE, sr is the SR it restores.
+static void mmu030fixupmod(uae_u8 data, int dir, int idx, uae_u16 sr = 0)
 {
 #if MMU030_REG_FIXUP
 	if (!data)
@@ -1805,9 +1823,10 @@ static void mmu030fixupmod(uae_u8 data, int dir, int idx)
 	if (dir)
 		adj = -adj;
 	adj <<= (data >> 3) & 3;
+	uae_u32 *areg = dir ? mmu030fixup_rte_areg(reg, sr) : &m68k_areg(regs, reg);
 	if (d245_mmu_on)
-		d245_mmu_note_fixupmod(dir, idx, reg, adj, m68k_areg(regs, reg));
-	m68k_areg(regs, reg) += adj;
+		d245_mmu_note_fixupmod(dir, idx, reg, adj, *areg);
+	*areg += adj;
 	if (idx >= 0) {
 		struct mmufixup *m = &mmufixup[idx];
 		m->value += adj;
@@ -2999,8 +3018,8 @@ void m68k_do_rte_mmu030 (uaecptr a7)
 		regs.wb2_status = v >> 8;
 		regs.wb3_status = mmu030_state_2 >> 8;
 		mmu030_state_2 &= 0x00ff;
-		mmu030fixupmod(regs.wb2_status, 1, -1);
-		mmu030fixupmod(regs.wb3_status, 1, -1);
+		mmu030fixupmod(regs.wb2_status, 1, -1, sr);
+		mmu030fixupmod(regs.wb3_status, 1, -1, sr);
 
 		// did we have data fault but DF bit cleared?
 		if (ssw & (MMU030_SSW_DF << 1) && !(ssw & MMU030_SSW_DF)) {
@@ -3470,8 +3489,8 @@ void m68k_do_rte_mmu030c (uaecptr a7)
 		regs.wb2_status = v >> 8;
 		regs.wb3_status = mmu030_state_2 >> 8;
 		mmu030_state_2 &= 0x00ff;
-		mmu030fixupmod(regs.wb2_status, 1, -1);
-		mmu030fixupmod(regs.wb3_status, 1, -1);
+		mmu030fixupmod(regs.wb2_status, 1, -1, sr);
+		mmu030fixupmod(regs.wb3_status, 1, -1, sr);
 
 		// did we have data fault but DF bit cleared?
 		if (ssw & (MMU030_SSW_DF << 1) && !(ssw & MMU030_SSW_DF)) {
