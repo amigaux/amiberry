@@ -63,6 +63,7 @@ Two upstream changes matter to the bench:
 | **D245 disk-I/O capture** | Opt-in host-side capture of every block transfer at `hdf_write()`/`hdf_read()`, with enough fidelity to replay a run and check the backing store byte for byte, plus three Python analysers. | `src/d245_writelog.cpp`, `tools/d245-*.py`, [`d245-writelog.md`](d245-writelog.md) |
 | **68030 MMU fault counters** | Opt-in counters and an event log for the 68030 demand-paging fault/resume paths — built to answer "did this suspect path run at all while the corruption happened". | `src/d245_mmustats.cpp` |
 | **Four standalone emulator fixes** | `a2091` stops the WD33C93 worker thread before freeing its state; `fpp` makes a 68060 without an FPU still take the unimplemented-EA exception; `a2065` stops hex-dumping every transmitted frame when logging is off; `uaenet` reports frames the backend fails to put on the wire. Each is upstreamable on its own merits. | `src/a2091.cpp`, `src/fpp.cpp`, `src/a2065.cpp`, `src/osdep/amiberry_uaenet.cpp` |
+| **A2065 beside an NE2000-family board** | Upstream allows one network board per machine and drops the rest, A2065 first. Here the A2065 may sit beside one NE2000-family board (X-Surf, X-Surf-100 Z2/Z3, Ariadne II, AmigaNet, LAN Rover, the NE2000 PCI/PCMCIA/ISA cards), each on its own back end: `a2065=tap-a` plus `xsurf100z2_rom_file=:ENABLED` and `xsurf100z2_rom_options=tap-b` (optionally `mac=xx:xx:xx:xx:xx:xx,tap-b`). Two NE2000-family boards stay exclusive: they share one global core. Give each board its own tap — only one board can use SLIRP. The NE2000 boards also now poll their host receive queue, without which they received nothing on a tap or pcap back end. | `src/cfgfile.cpp`, `src/qemuvga/ne2000.cpp` |
 | **CPU-tester build wiring** | The 680x0 CPU tester corpus generator built as an optional host tool, `BUILD_CPUTEST_GEN=OFF` by default, with 68030/68040 generator configs. Nothing in the emulator changes. | `cmake/CpuTestGen.cmake`, [`cputest-generator.md`](cputest-generator.md) |
 
 Both D245 instruments are **off by default and free when off**: with their environment
@@ -173,3 +174,5 @@ carrying a patch:
 * **2026-10-19** — upstream `v8.4.2` is merged into the new branch `amix-v842` as
   `bbb676c`. Five files conflicted (see *Branch of record*); the Z3660 RTG
   stand-in is adapted to upstream's natmem VRAM model.
+* **2026-11-14** — an A2065 may be configured beside one NE2000-family board,
+  each on its own tap, and the NE2000 boards poll their host receive queue.
