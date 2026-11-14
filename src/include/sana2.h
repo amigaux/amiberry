@@ -12,6 +12,9 @@
 #include "uae/types.h"
 
 #define MAX_TOTAL_NET_DEVICES 30
+/* Host devices named in a configuration that the enumeration left out
+ * (it keeps at most MAX_TOTAL_NET_DEVICES); they are looked up by name. */
+#define MAX_NAMED_NET_DEVICES 8
 
 uaecptr netdev_startup(TrapContext*, uaecptr resaddr);
 void netdev_install(void);

@@ -33,6 +33,9 @@
 #include "sana2.h"
 #include "threaddep/thread.h"
 #include "uaenet_host.h"
+#ifdef WITH_UAENET_TAP
+#include "uaenet_sysfs.h"
+#endif
 #ifdef USE_IPC_SOCKET
 #include "amiberry_ipc.h"
 #endif
@@ -878,26 +881,15 @@ int uaenet_getdatalength(void)
 static struct netdriverdata tap_nd[MAX_TOTAL_NET_DEVICES + 1];
 static int tap_nd_count = 0;
 
+// Devices named by a configuration that the capped enumeration left out. They
+// are looked up by name and kept for the life of the process, so pointers to
+// them (cached in the global ndd[] list) stay valid across re-enumerations.
+static struct netdriverdata tap_named[MAX_NAMED_NET_DEVICES];
+static int tap_named_count = 0;
+
 static bool is_bridge_device(const char *name)
 {
-    char path[256];
-    snprintf(path, sizeof(path), "/sys/class/net/%s/bridge", name);
-    struct stat st;
-    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
-}
-
-static bool is_tap_device(const char *name)
-{
-    char path[256];
-    snprintf(path, sizeof(path), "/sys/class/net/%s/tun_flags", name);
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return false;
-    unsigned int flags = 0;
-    if (fscanf(f, "%x", &flags) != 1)
-        flags = 0;
-    fclose(f);
-    return (flags & 0x0002) != 0;  // IFF_TAP
+    return uaenet_sysfs_kind(UAENET_SYSFS_NET, name) == UAENET_SYSFS_BRIDGE;
 }
 
 static long read_sysfs_long(const char *path)
@@ -910,6 +902,46 @@ static long read_sysfs_long(const char *path)
         val = -1;
     fclose(f);
     return val;
+}
+
+// Fills a TAP descriptor for host interface `ifname` (a bridge or a TAP device).
+static void uaenet_tap_fill(struct netdriverdata *d, const char *ifname, bool bridge)
+{
+    char desc[256];
+    d->name = my_strdup(ifname);
+    snprintf(desc, sizeof(desc), bridge ? "TAP bridge: %s" : "TAP device: %s", ifname);
+    d->desc = my_strdup(desc);
+    d->type = UAENET_TAP;
+    d->active = 1;
+    d->driverdata = nullptr;
+    long mtu = uaenet_sysfs_mtu(UAENET_SYSFS_NET, ifname);
+    d->mtu = (mtu > 0) ? (int)mtu : 1500;
+    uaenet_host_mac(ifname, d->originalmac);
+    uaenet_set_guest_mac(d);
+}
+
+// Looks up a device by name in sysfs, independent of how many other network
+// devices the host has: the enumeration keeps only MAX_TOTAL_NET_DEVICES, in
+// directory order, so a device named in a configuration can fall outside it.
+static struct netdriverdata *uaenet_tap_find_named(const TCHAR *name)
+{
+    for (int i = 0; i < tap_named_count; i++) {
+        if (tap_named[i].active && !_tcsicmp(name, tap_named[i].name))
+            return &tap_named[i];
+    }
+    int kind = uaenet_sysfs_kind(UAENET_SYSFS_NET, name);
+    if (kind == UAENET_SYSFS_NONE)
+        return NULL;
+    if (tap_named_count >= MAX_NAMED_NET_DEVICES) {
+        write_log(_T("UAENET: TAP: '%s' not added: %d devices named beyond the enumeration already\n"),
+                  name, MAX_NAMED_NET_DEVICES);
+        return NULL;
+    }
+    struct netdriverdata *d = &tap_named[tap_named_count++];
+    uaenet_tap_fill(d, name, kind == UAENET_SYSFS_BRIDGE);
+    write_log(_T("UAENET: TAP: '%s' found by name, outside the %d enumerated devices\n"),
+              name, MAX_TOTAL_NET_DEVICES);
+    return d;
 }
 
 void uaenet_tap_enumerate_free(void)
@@ -934,7 +966,7 @@ struct netdriverdata *uaenet_tap_enumerate(const TCHAR *name)
             if (tap_nd[i].active && tap_nd[i].name && !_tcsicmp(name, tap_nd[i].name))
                 return &tap_nd[i];
         }
-        return NULL;  // not found — don't return a wrong device
+        return uaenet_tap_find_named(name);  // never a wrong device
     }
 
     // Populate all TAP descriptors on the first named lookup, so another
@@ -956,10 +988,10 @@ struct netdriverdata *uaenet_tap_enumerate(const TCHAR *name)
         if (ent->d_name[0] == '.')
             continue;
 
-        bool bridge = is_bridge_device(ent->d_name);
-        bool tap = is_tap_device(ent->d_name);
-        if (!bridge && !tap)
+        int kind = uaenet_sysfs_kind(UAENET_SYSFS_NET, ent->d_name);
+        if (kind == UAENET_SYSFS_NONE)
             continue;
+        bool bridge = kind == UAENET_SYSFS_BRIDGE;
 
         // Single-device lookup: skip non-matching entries
         if (name != NULL && name[0] != '\0') {
@@ -967,30 +999,7 @@ struct netdriverdata *uaenet_tap_enumerate(const TCHAR *name)
                 continue;
         }
 
-        int j = tap_nd_count;
-        tap_nd[j].name = my_strdup(ent->d_name);
-        if (bridge) {
-            char desc[256];
-            snprintf(desc, sizeof(desc), "TAP bridge: %s", ent->d_name);
-            tap_nd[j].desc = my_strdup(desc);
-        } else {
-            char desc[256];
-            snprintf(desc, sizeof(desc), "TAP device: %s", ent->d_name);
-            tap_nd[j].desc = my_strdup(desc);
-        }
-
-        tap_nd[j].type = UAENET_TAP;
-        tap_nd[j].active = 1;
-        tap_nd[j].driverdata = nullptr;
-
-        // Read MTU from sysfs
-        char mtu_path[256];
-        snprintf(mtu_path, sizeof(mtu_path), "/sys/class/net/%s/mtu", ent->d_name);
-        long mtu = read_sysfs_long(mtu_path);
-        tap_nd[j].mtu = (mtu > 0) ? (int)mtu : 1500;
-        uaenet_host_mac(ent->d_name, tap_nd[j].originalmac);
-        uaenet_set_guest_mac(&tap_nd[j]);
-
+        uaenet_tap_fill(&tap_nd[tap_nd_count], ent->d_name, bridge);
         tap_nd_count++;
         if (name != NULL)
             break;
@@ -1003,7 +1012,7 @@ struct netdriverdata *uaenet_tap_enumerate(const TCHAR *name)
             if (tap_nd[i].active && tap_nd[i].name && !_tcsicmp(requested_name, tap_nd[i].name))
                 return &tap_nd[i];
         }
-        return NULL;
+        return uaenet_tap_find_named(requested_name);
     }
     return tap_nd;
 }
