@@ -6157,6 +6157,10 @@ static bool cfgfile_read_board_rom(struct uae_prefs *p, const TCHAR *option, con
 					}
 					xfree(p);
 					if (ert->settings) {
+#ifdef AMIBERRY
+						if (ert->deviceflags & EXPANSIONTYPE_NET)
+							ethernet_check_rom_options(ert->settings, name, buf2);
+#endif
 						brc->roms[idx].device_settings = cfgfile_read_rom_settings(ert->settings, buf2, brc->roms[idx].configtext);
 					}
 					if (ert->id_jumper) {

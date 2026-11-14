@@ -5123,15 +5123,33 @@ static struct expansionboardsettings *netsettings[] = {
 
 struct netdriverdata **target_ethernet_enumerate(void);
 
+#ifdef AMIBERRY
+// The selection list holds the enumerated devices (at most
+// MAX_TOTAL_NET_DEVICES) plus devices a configuration names that the
+// enumeration left out, so a named device is found however many network
+// devices the host has.
+#define NET_SELECTION_MAX (MAX_TOTAL_NET_DEVICES + MAX_NAMED_NET_DEVICES)
+static int ethernet_addselection(struct netdriverdata **ndd, const TCHAR *name);
+#else
+#define NET_SELECTION_MAX MAX_TOTAL_NET_DEVICES
+#endif
+
 uae_u32 ethernet_getselection(const TCHAR *name)
 {
 	struct netdriverdata **ndd = target_ethernet_enumerate();
 	if (!ndd)
 		return 0;
-	for (int i = 0; ndd && i < MAX_TOTAL_NET_DEVICES; i++) {
+	for (int i = 0; ndd && i < NET_SELECTION_MAX; i++) {
 		if (ndd[i] && !_tcsicmp(ndd[i]->name, name))
 			return i << 16;
 	}
+#ifdef AMIBERRY
+	if (name && name[0]) {
+		int i = ethernet_addselection(ndd, name);
+		if (i >= 0)
+			return i << 16;
+	}
+#endif
 	if (name && name[0])
 		write_log(_T("a2065: network device '%s' not found; falling back to slirp\n"), name);
 	return 0;
@@ -5143,29 +5161,31 @@ const TCHAR *ethernet_getselectionname(uae_u32 settings)
 	if (!ndd)
 		return 0;
 	settings = (settings >> 16) & 255;
-	for (int i = 0; ndd && i < MAX_TOTAL_NET_DEVICES; i++) {
+	for (int i = 0; ndd && i < NET_SELECTION_MAX; i++) {
 		if (i == settings)
+#ifdef AMIBERRY
+			return ndd[i] ? ndd[i]->name : _T("slirp");
+#else
 			return ndd[i]->name;
+#endif
 	}
 	return _T("slirp");
 }
 
-void ethernet_updateselection(void)
+static TCHAR netselection_names[MAX_DPATH];
+static TCHAR netselection_confignames[MAX_DPATH];
+static int netselection_updated;
+
+// Writes the "Network mode" choice list of the network boards' settings.
+static void ethernet_buildselection(struct netdriverdata **ndd)
 {
-	static int updated;
-	if (updated)
-		return;
-	updated = 1;
-	struct netdriverdata **ndd = target_ethernet_enumerate();
-	if (!ndd)
-		return;
-	static TCHAR tmp1[MAX_DPATH];
-	static TCHAR tmp2[MAX_DPATH];
+	TCHAR *tmp1 = netselection_names;
+	TCHAR *tmp2 = netselection_confignames;
 	_tcscpy(tmp1, _T("Network mode"));
 	_tcscpy(tmp2, _T("netmode"));
 	TCHAR *p1 = tmp1 + _tcslen(tmp1) + 1;
 	TCHAR *p2 = tmp2 + _tcslen(tmp2) + 1;
-	for (int i = 0; ndd && i < MAX_TOTAL_NET_DEVICES; i++) {
+	for (int i = 0; ndd && i < NET_SELECTION_MAX; i++) {
 		if (ndd[i]) {
 			TCHAR mac[20];
 			mac[0] = 0;
@@ -5173,6 +5193,13 @@ void ethernet_updateselection(void)
 				_sntprintf(mac, sizeof mac, _T(" xx:xx:xx:%02X:%02X:%02X"),
 					ndd[i]->mac[3], ndd[i]->mac[4], ndd[i]->mac[5]);
 			}
+#ifdef AMIBERRY
+			// Leave room for both entries and the closing empty strings.
+			size_t need1 = _tcslen(ndd[i]->desc) + _tcslen(mac) + 2;
+			size_t need2 = _tcslen(ndd[i]->name) + 2;
+			if (p1 + need1 > tmp1 + MAX_DPATH || p2 + need2 > tmp2 + MAX_DPATH)
+				break;
+#endif
 			_sntprintf(p1, MAX_DPATH, _T("%s%s"), ndd[i]->desc, mac[0] ? mac : _T(""));
 			p1 += _tcslen(p1) + 1;
 			_tcscpy(p2, ndd[i]->name);
@@ -5181,14 +5208,92 @@ void ethernet_updateselection(void)
 	}
 	*p1 = 0;
 	*p2 = 0;
+}
+
+void ethernet_updateselection(void)
+{
+	if (netselection_updated)
+		return;
+	netselection_updated = 1;
+	struct netdriverdata **ndd = target_ethernet_enumerate();
+	if (!ndd)
+		return;
+	ethernet_buildselection(ndd);
 	for (int i = 0; netsettings[i]; i++) {
 		struct expansionboardsettings *ebs = netsettings[i];
 		int j;
 		for (j = 0; ebs[j].name; j++);
-		ebs[j].name = tmp1;
-		ebs[j].configname = tmp2;
+		ebs[j].name = netselection_names;
+		ebs[j].configname = netselection_confignames;
 	}
 }
+
+#ifdef AMIBERRY
+// Adds a device a configuration names to the selection list when the
+// enumeration left it out. Returns its index, or -1 if there is no such device.
+static int ethernet_addselection(struct netdriverdata **ndd, const TCHAR *name)
+{
+	int n;
+	for (n = 0; n < NET_SELECTION_MAX && ndd[n]; n++) {
+		if (!_tcsicmp(ndd[n]->name, name))
+			return n;
+	}
+	if (n >= NET_SELECTION_MAX)
+		return -1;
+	struct netdriverdata *nd = ethernet_find_driver(name);
+	if (!nd)
+		return -1;
+	ndd[n] = nd;
+	ndd[n + 1] = NULL;
+	if (netselection_updated)
+		ethernet_buildselection(ndd);
+	return n;
+}
+
+static bool ethernet_settings_has(const struct expansionboardsettings *ebs, const TCHAR *option)
+{
+	for (int i = 0; ebs[i].name; i++) {
+		for (const TCHAR *p = ebs[i].configname; p && p[0]; p += _tcslen(p) + 1) {
+			if (!_tcsicmp(p, option))
+				return true;
+		}
+	}
+	return false;
+}
+
+// A network board's "<board>_rom_options" name its host device as a bare
+// option. One that the enumeration left out is added to the selection list
+// before the options are read; one that does not exist is logged, as for the
+// A2065, since the board then falls back to slirp.
+void ethernet_check_rom_options(const struct expansionboardsettings *ebs, const TCHAR *board, const TCHAR *options)
+{
+	bool net = false;
+	for (int i = 0; netsettings[i]; i++) {
+		if (netsettings[i] == ebs)
+			net = true;
+	}
+	if (!net || !options || !options[0])
+		return;
+	ethernet_updateselection();
+	struct netdriverdata **ndd = target_ethernet_enumerate();
+	if (!ndd)
+		return;
+	TCHAR buf[MAX_DPATH];
+	_tcsncpy(buf, options, MAX_DPATH - 1);
+	buf[MAX_DPATH - 1] = 0;
+	for (TCHAR *p = buf; p; ) {
+		TCHAR *next = _tcschr(p, ',');
+		if (next)
+			*next++ = 0;
+		if (p[0] && !_tcschr(p, '=') && !ethernet_settings_has(ebs, p)
+			&& _tcsicmp(p, _T("autoboot_disabled")) && _tcsicmp(p, _T("dma24bit")) && _tcsicmp(p, _T("inserted"))) {
+			if (ethernet_addselection(ndd, p) < 0)
+				write_log(_T("%s: network device '%s' not found; falling back to slirp\n"), board, p);
+		}
+		p = next;
+	}
+}
+#endif
 
 static bool xsurf_init_common(struct autoconfig_info *aci)
 {

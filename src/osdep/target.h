@@ -127,7 +127,7 @@ void amiberry_gui_halt();
 void init_max_signals();
 void wait_for_vsync();
 unsigned long target_lastsynctime();
-extern struct netdriverdata* ndd[MAX_TOTAL_NET_DEVICES + 1];
+extern struct netdriverdata* ndd[MAX_TOTAL_NET_DEVICES + MAX_NAMED_NET_DEVICES + 1];
 extern int net_enumerated;
 extern struct netdriverdata** target_ethernet_enumerate();
 extern void target_startup_msg(const TCHAR* title, const TCHAR* msg);

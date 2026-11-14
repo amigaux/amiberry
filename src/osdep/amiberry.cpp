@@ -624,7 +624,7 @@ bool host_poweroff = false;
 int relativepaths = 0;
 int saveimageoriginalpath = 0;
 int net_enumerated;
-struct netdriverdata* ndd[MAX_TOTAL_NET_DEVICES + 1];
+struct netdriverdata* ndd[MAX_TOTAL_NET_DEVICES + MAX_NAMED_NET_DEVICES + 1];
 
 whdload_options whdload_prefs = {};
 struct amiberry_options amiberry_options = {};

@@ -48,6 +48,10 @@ extern bool xsurf100_init(struct autoconfig_info *aci);
 void ethernet_updateselection(void);
 uae_u32 ethernet_getselection(const TCHAR*);
 const TCHAR *ethernet_getselectionname(uae_u32 settings);
+#ifdef AMIBERRY
+struct expansionboardsettings;
+void ethernet_check_rom_options(const struct expansionboardsettings *ebs, const TCHAR *board, const TCHAR *options);
+#endif
 bool ethernet_getmac(uae_u8 *m, const TCHAR *mac);
 
 void ethernet_pause(int);
