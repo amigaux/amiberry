@@ -1223,6 +1223,10 @@ static void gotfunc(void *devv, const uae_u8 *databuf, int len)
 
 static void ne2000_hsync_handler(struct pci_board_state *pcibs)
 {
+	// TAP and pcap back ends only queue received frames; they reach gotfunc()
+	// when the card polls for them on the emulation thread, as the A2065 does.
+	if (td != NULL)
+		ethernet_receive_poll(td, sysdata);
 	ne2000_receive_check();
 }
 
