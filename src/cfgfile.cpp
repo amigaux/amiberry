@@ -7229,8 +7229,11 @@ void cfgfile_compatibility_romtype(struct uae_prefs *p)
 	}
 #endif
 
+	// The boards below share the single NE2000 core in qemuvga/ne2000.cpp, so
+	// only one of them can be configured. The A2065 has its own state and its
+	// own network back end, and may sit beside any one of them.
 	static const int restricted_net[] = {
-		ROMTYPE_A2065, ROMTYPE_NE2KPCMCIA, ROMTYPE_NE2KPCI, ROMTYPE_NE2KISA,
+		ROMTYPE_NE2KPCMCIA, ROMTYPE_NE2KPCI, ROMTYPE_NE2KISA,
 		ROMTYPE_ARIADNE2, ROMTYPE_XSURF, ROMTYPE_XSURF100Z2, ROMTYPE_XSURF100Z3,
 		ROMTYPE_HYDRA, ROMTYPE_LANROVER,
 		0 };
