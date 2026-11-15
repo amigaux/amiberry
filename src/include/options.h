@@ -898,6 +898,7 @@ struct uae_prefs {
 #ifdef AMIBERRY
 	TCHAR zz9000net_name[MAX_DPATH];
 	bool zz9000_int2;
+	bool ne2000_link_down;
 #endif
 	TCHAR ne2000pciname[MAX_DPATH];
 	TCHAR ne2000pcmcianame[MAX_DPATH];

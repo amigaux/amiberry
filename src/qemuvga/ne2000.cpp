@@ -221,6 +221,39 @@ static NE2000State ne2000state;
 #define ENTSR_CDH 0x40	/* The collision detect "heartbeat" signal was lost. */
 #define ENTSR_OWC 0x80  /* There was an out-of-window collision. */
 
+/* RTL8019AS CONFIG0/CONFIG2 */
+#define RTL_CONFIG0_BNC	0x04	/* using the 10Base2 port */
+#define RTL_CONFIG2_PL(c)	((c) >> 6)	/* medium: 0 auto, 1 10BaseT no link test, 2 10Base5, 3 10Base2 */
+
+/* AX88796B Device Status Register (offset 0x17, read) */
+#define AX_REG_DSR	0x17
+#define AX_DSR_D_RDY	0x10	/* device ready */
+#define AX_DSR_I_SPEED	0x04	/* 100 Mb/s */
+#define AX_DSR_I_DUPLEX	0x02	/* full duplex */
+#define AX_DSR_I_LINK	0x01	/* link up */
+
+// The PHY always reports 100 Mb/s full duplex when it has a link. The other
+// bits are left clear: B_ENDIAN (the big-endian register is not modelled),
+// RDMA_RDY and RD_RDY (the ISR and the data port carry those states).
+static uint8_t ne2000_ax_dsr(NE2000State *s)
+{
+	uint8_t v = AX_DSR_D_RDY;
+	if (!s->link_down)
+		v |= AX_DSR_I_LINK | AX_DSR_I_DUPLEX | AX_DSR_I_SPEED;
+	return v;
+}
+
+// RTL8019AS in auto-detect falls back to its 10Base2 port when the 10BaseT
+// link test fails; set to 10Base2 it uses that port anyway. With no cable
+// modelled on either port, a lost link then means the coax port is in use.
+static bool ne2000_rtl_bnc(NE2000State *s)
+{
+	if (s->chip != NE2000_CHIP_RTL8019AS || !s->link_down)
+		return false;
+	int pl = RTL_CONFIG2_PL(s->config[2]);
+	return pl == 0 || pl == 3;
+}
+
 static void ne2000_reset2(NE2000State *s)
 {
     int i;
@@ -312,6 +345,9 @@ static bool ne2000_canreceive(NetClientState *nc, const uint8_t *buf)
 	unsigned int mcast_idx;
 	static const uint8_t broadcast_macaddr[6] =
 	{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+	/* no link: nothing arrives */
+	if (s->link_down)
+		return false;
 	/* a frame we sent ourselves, reflected back by the host link */
 	if (ne2000_isownaddress(s, buf + 6))
 		return false;
@@ -461,8 +497,15 @@ static void ne2000_ioport_write(void *opaque, uint32_t addr, uint32_t val)
                 if (index >= NE2000_PMEM_END)
                     index -= NE2000_PMEM_SIZE;
 				// must be before ethernet_trigger
-				s->tsr = ENTSR_PTX;
-				s->isr |= ENISR_TX;
+				if ((s->dcfg & 8) && ne2000_rtl_bnc(s)) {
+					// no link on the coax port either: RTL8019AS reports
+					// collisions and an aborted transmit (TSR 0Eh)
+					s->tsr = ENTSR_ABT | ENTSR_COL | ENTSR_ND;
+					s->isr |= ENISR_TX_ERR;
+				} else {
+					s->tsr = ENTSR_PTX;
+					s->isr |= ENISR_TX;
+				}
 				s->cmd &= ~E8390_TRANS;
 				/* fail safe: check range on the transmitted length  */
                 if (index + s->tcnt <= NE2000_PMEM_END) {
@@ -522,6 +565,9 @@ static void ne2000_ioport_write(void *opaque, uint32_t addr, uint32_t val)
 						s->fifo[0] = (crc1 >>  0) & 0xff;
 						s->fifo_offset = 0;
 						xfree(loop);
+					} else if (s->link_down) {
+						// no link: the frame never reaches the wire
+						transmitlen = 0;
 					} else {
 
 						if (log_a2065 > 1) {
@@ -736,6 +782,8 @@ static uint32_t ne2000_ioport_read(void *opaque, uint32_t addr)
 
 		case EN3_CONFIG0:
 			ret = s->config[0];
+			if (ne2000_rtl_bnc(s))
+				ret |= RTL_CONFIG0_BNC;
 			break;
 		case EN3_CONFIG1:
 			ret = s->config[1];
@@ -1010,6 +1058,9 @@ static uint64_t ne2000_read(void *opaque, hwaddr addr, unsigned size)
 			v = ne2000_ioport_read(s, addr);
 			v |= ne2000_ioport_read(s, addr) << 8;
 		}
+	} else if (addr == AX_REG_DSR && s->chip == NE2000_CHIP_AX88796B) {
+		// AX88796B decodes only 0x10-0x11 as the data port
+		v = ne2000_ax_dsr(s);
 	} else if (addr >= 0x10 && addr <= 0x17) {
         if (size <= 2) {
             v = ne2000_asic_ioport_read(s, addr, size);
@@ -1043,6 +1094,8 @@ static void ne2000_write(void *opaque, hwaddr addr, uint64_t data64, unsigned si
 			ne2000_ioport_write(s, addr, data);
 			ne2000_ioport_write(s, addr + 1, data >> 8);
 		}
+	} else if (addr == AX_REG_DSR && s->chip == NE2000_CHIP_AX88796B) {
+		// back-pressure jam limit count: half-duplex flow control, not modelled
 	} else if (addr >= 0x10 && addr <= 0x17) {
 		if (size <= 2) {
             ne2000_asic_ioport_write(s, addr, data, size);
@@ -1221,6 +1274,31 @@ static void gotfunc(void *devv, const uae_u8 *databuf, int len)
 	device_add_main_thread_callback(ne2000_receive_check);
 }
 
+// The cable: with the link down nothing is received (frames the host hands
+// over are dropped, and those already queued are lost) and nothing sent
+// reaches the host network.
+static void ne2000_setlink(NE2000State *s, bool down)
+{
+	if (s->link_down == down)
+		return;
+	s->link_down = down;
+	write_log(_T("NE2000: link %s\n"), down ? _T("down") : _T("up"));
+	if (down && receive_buffer) {
+		uae_sem_wait(&ne2000_sem);
+		receive_buffer_read = receive_buffer_write;
+		uae_sem_post(&ne2000_sem);
+	}
+}
+
+// ne2000_link_down can change while the emulation runs (SET_CONFIG over IPC)
+static void ne2000_check_config(void)
+{
+	if (currprefs.ne2000_link_down == changed_prefs.ne2000_link_down)
+		return;
+	currprefs.ne2000_link_down = changed_prefs.ne2000_link_down;
+	ne2000_setlink(&ne2000state, currprefs.ne2000_link_down);
+}
+
 static void ne2000_hsync_handler(struct pci_board_state *pcibs)
 {
 	// TAP and pcap back ends only queue received frames; they reach gotfunc()
@@ -1306,6 +1384,10 @@ static bool ne2000_init_2(struct pci_board_state *pcibs, int romtype, const TCHA
 	ncs.ne2000state = &ne2000state;
 	memset(&ne2000state, 0, sizeof ne2000state);
 	ncs.ne2000state->irq_callback = pcibs->irq_callback;
+	ncs.ne2000state->link_down = currprefs.ne2000_link_down;
+	if (currprefs.ne2000_link_down)
+		write_log(_T("NE2000: link down\n"));
+	device_add_check_config(ne2000_check_config);
 
 	uae_sem_init(&ne2000_sem, 0, 1);
 	if (!receive_buffer) {
@@ -2114,6 +2196,7 @@ bool xsurf_init(struct autoconfig_info *aci)
 		return false;
 	isapnp_init(&ne->pnp, rtl8019as_pnpdata, sizeof rtl8019as_pnpdata, rt_pnp_init_key, 32);
 	ne2000_setident(&ne2000state, 0x50, 0x70);
+	ne2000state.chip = NE2000_CHIP_RTL8019AS;
 
 	init();
 
@@ -2141,6 +2224,7 @@ bool xsurf100_init(struct autoconfig_info *aci)
 	if (!ne2000_init_2(ne->ariadne2_board_state, ne->ne2000_romtype, aci->rc->configtext, false))
 		return false;
 	ne2000_setident(&ne2000state, 0x50, 0x70);
+	ne2000state.chip = NE2000_CHIP_AX88796B;
 
 	init();
 

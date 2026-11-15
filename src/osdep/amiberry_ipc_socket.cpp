@@ -580,6 +580,10 @@ static std::string HandleGetConfig(const std::vector<std::string>& args)
 	else if (optname == "description") {
 		value = changed_prefs.description;
 	}
+	// Network: the NE2000-family board's cable
+	else if (optname == "ne2000_link_down") {
+		value = changed_prefs.ne2000_link_down ? "true" : "false";
+	}
 	// Input options
 	else if (optname == "tablet_mode") {
 		switch (changed_prefs.input_tablet) {
@@ -721,6 +725,20 @@ static std::string HandleSetConfig(const std::vector<std::string>& args)
 		else if (optname == "ntsc") {
 			changed_prefs.ntscmode = (optval == "true" || optval == "1");
 			set_config_changed();
+		}
+		// Network: unplug (true) or plug in (false) the NE2000-family board's cable
+		else if (optname == "ne2000_link_down") {
+			bool down;
+			if (optval == "true" || optval == "1" || optval == "yes")
+				down = true;
+			else if (optval == "false" || optval == "0" || optval == "no")
+				down = false;
+			else
+				return make_response(false, {"Invalid ne2000_link_down value (use true or false)"});
+			if (changed_prefs.ne2000_link_down != down) {
+				changed_prefs.ne2000_link_down = down;
+				set_config_changed();
+			}
 		}
 		// Input options
 		else if (optname == "tablet_mode") {

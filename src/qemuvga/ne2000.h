@@ -39,7 +39,14 @@ typedef struct NE2000State {
 	bool byteswapsupported;
 	uae_u8 idbytes[2];
 	bool dp8390;
+	uint8_t chip;	/* NE2000_CHIP_*: registers beyond the common set */
+	bool link_down;	/* no cable: nothing in, nothing out */
 } NE2000State;
+
+/* the chip a board carries, where its registers differ from the common model */
+#define NE2000_CHIP_GENERIC	0
+#define NE2000_CHIP_RTL8019AS	1	/* X-Surf: CONFIG0 BNC on link loss */
+#define NE2000_CHIP_AX88796B	2	/* X-Surf-100: Device Status Register at 0x17 */
 
 #if 0
 void ne2000_setup_io(NE2000State *s, DeviceState *dev, unsigned size);

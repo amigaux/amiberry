@@ -2518,6 +2518,8 @@ void cfgfile_save_options (struct zfile *f, struct uae_prefs *p, int type)
 #ifdef AMIBERRY
 	cfgfile_write_str(f, _T("zz9000_net"), p->zz9000net_name);
 	cfgfile_write_bool(f, _T("zz9000_int2"), p->zz9000_int2);
+	if (p->ne2000_link_down)
+		cfgfile_write_bool(f, _T("ne2000_link_down"), true);
 #endif
 
 	{
@@ -6336,6 +6338,8 @@ static int cfgfile_parse_hardware (struct uae_prefs *p, const TCHAR *option, TCH
 		return 1;
 	if (cfgfile_yesno(option, value, _T("zz9000_int2"), &p->zz9000_int2))
 		return 1;
+	if (cfgfile_yesno(option, value, _T("ne2000_link_down"), &p->ne2000_link_down))
+		return 1;
 #endif
 
 	if (cfgfile_string(option, value, _T("ne2000_pci"), p->ne2000pciname, sizeof p->ne2000pciname / sizeof(TCHAR)))
@@ -9632,6 +9636,7 @@ static void buildin_default_prefs (struct uae_prefs *p)
 #ifdef AMIBERRY
 	_tcscpy(p->zz9000net_name, _T("slirp"));
 	p->zz9000_int2 = false;
+	p->ne2000_link_down = false;
 #endif
 
 	p->prtname[0] = 0;
