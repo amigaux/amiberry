@@ -50,6 +50,10 @@ using uae_u32 = uint32_t;
 using uaecptr = uint32_t;
 using hwaddr = uint64_t;
 #define _T(s) s
+#define CYCLE_UNIT 512
+#define CHIPSET_CLOCK_PAL  3546895
+#define CHIPSET_CLOCK_NTSC 3579545
+static long long get_cycles(void) { return 0; }
 #define xmalloc(type, n) static_cast<type *>(std::malloc((n) * sizeof(type)))
 #define xfree(p) std::free(p)
 struct MemoryRegion {};

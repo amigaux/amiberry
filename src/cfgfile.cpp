@@ -346,6 +346,12 @@ static const TCHAR *uaeboard_off[] = {
 	nullptr
 };
 
+#ifdef AMIBERRY
+static const TCHAR *xsurf100_word_lanes[] = { _T("hi"), _T("lo"), nullptr };
+static const TCHAR *xsurf100_byte_writes[] = { _T("accept"), _T("ignore"), nullptr };
+static const TCHAR *xsurf100_windows_modes[] = { _T("ok"), _T("drop"), _T("corrupt"), nullptr };
+#endif
+
 static const TCHAR *serialcrlf[] = {
 	_T("disabled"),
 	_T("crlf_cr"),
@@ -2520,6 +2526,18 @@ void cfgfile_save_options (struct zfile *f, struct uae_prefs *p, int type)
 	cfgfile_write_bool(f, _T("zz9000_int2"), p->zz9000_int2);
 	if (p->ne2000_link_down)
 		cfgfile_write_bool(f, _T("ne2000_link_down"), true);
+	if (p->xsurf100_strict_words)
+		cfgfile_write_bool(f, _T("xsurf100_strict_words"), true);
+	if (p->xsurf100_word_lane)
+		cfgfile_write_strarr(f, _T("xsurf100_word_lane"), xsurf100_word_lanes, p->xsurf100_word_lane);
+	if (p->xsurf100_z3_byte_writes_ignore)
+		cfgfile_write_strarr(f, _T("xsurf100_z3_byte_writes"), xsurf100_byte_writes, 1);
+	if (p->xsurf100_reset_busy_us)
+		cfgfile_write(f, _T("xsurf100_reset_busy_us"), _T("%d"), p->xsurf100_reset_busy_us);
+	if (p->xsurf100_windows)
+		cfgfile_write_strarr(f, _T("xsurf100_windows"), xsurf100_windows_modes, p->xsurf100_windows);
+	if (p->xsurf100_log)
+		cfgfile_write_bool(f, _T("xsurf100_log"), true);
 #endif
 
 	{
@@ -6340,6 +6358,25 @@ static int cfgfile_parse_hardware (struct uae_prefs *p, const TCHAR *option, TCH
 		return 1;
 	if (cfgfile_yesno(option, value, _T("ne2000_link_down"), &p->ne2000_link_down))
 		return 1;
+	if (cfgfile_yesno(option, value, _T("xsurf100_strict_words"), &p->xsurf100_strict_words))
+		return 1;
+	if (cfgfile_strval(option, value, _T("xsurf100_word_lane"), &p->xsurf100_word_lane, xsurf100_word_lanes, 0))
+		return 1;
+	if (!_tcscmp(option, _T("xsurf100_z3_byte_writes"))) {
+		int v = p->xsurf100_z3_byte_writes_ignore ? 1 : 0;
+		if (cfgfile_strval(option, value, option, &v, xsurf100_byte_writes, 0) == 1)
+			p->xsurf100_z3_byte_writes_ignore = v != 0;
+		return 1;
+	}
+	if (cfgfile_intval(option, value, _T("xsurf100_reset_busy_us"), &p->xsurf100_reset_busy_us, 1)) {
+		if (p->xsurf100_reset_busy_us < 0 || p->xsurf100_reset_busy_us > 1000000)
+			p->xsurf100_reset_busy_us = 0;
+		return 1;
+	}
+	if (cfgfile_strval(option, value, _T("xsurf100_windows"), &p->xsurf100_windows, xsurf100_windows_modes, 0))
+		return 1;
+	if (cfgfile_yesno(option, value, _T("xsurf100_log"), &p->xsurf100_log))
+		return 1;
 #endif
 
 	if (cfgfile_string(option, value, _T("ne2000_pci"), p->ne2000pciname, sizeof p->ne2000pciname / sizeof(TCHAR)))
@@ -9637,6 +9674,12 @@ static void buildin_default_prefs (struct uae_prefs *p)
 	_tcscpy(p->zz9000net_name, _T("slirp"));
 	p->zz9000_int2 = false;
 	p->ne2000_link_down = false;
+	p->xsurf100_strict_words = false;
+	p->xsurf100_word_lane = 0;
+	p->xsurf100_z3_byte_writes_ignore = false;
+	p->xsurf100_reset_busy_us = 0;
+	p->xsurf100_windows = 0;
+	p->xsurf100_log = false;
 #endif
 
 	p->prtname[0] = 0;

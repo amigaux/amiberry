@@ -41,12 +41,33 @@ typedef struct NE2000State {
 	bool dp8390;
 	uint8_t chip;	/* NE2000_CHIP_*: registers beyond the common set */
 	bool link_down;	/* no cable: nothing in, nothing out */
+	/* X-Surf-100 strict-board options (the xsurf100_* keys); all clear = the
+	   permissive model */
+	bool ax_strict_words;	/* a register takes one byte lane; 0x12-0x16 are registers */
+	bool ax_lane_lo;	/* that lane is the low half of a 68k word at board+0x800 */
+	bool ax_z3_byte_ignore;	/* Zorro III: byte writes to board+0x800-0xFFF dropped */
+	uint8_t ax_windows;	/* XSURF100_WINDOWS_* */
+	bool ax_log;		/* log every chip access */
+	int64_t ax_busy_cycles;	/* a software reset keeps the chip busy this long */
+	int64_t ax_busy_until;	/* emulated time the current reset ends */
+	uint8_t ax_regs[5];	/* IFGS1, IFGS2, MEMR, BTCR, IFG (0x12-0x16) */
+	int64_t ax_log_time;	/* log rate limiter: last refill */
+	int32_t ax_log_tokens;
+	uint32_t ax_log_lines, ax_log_dropped;
 } NE2000State;
+
+#define XSURF100_WINDOWS_OK	0	/* long-word windows work */
+#define XSURF100_WINDOWS_DROP	1	/* writes ignored, reads all ones */
+#define XSURF100_WINDOWS_CORRUPT 2	/* long reads return the halves swapped */
 
 /* the chip a board carries, where its registers differ from the common model */
 #define NE2000_CHIP_GENERIC	0
 #define NE2000_CHIP_RTL8019AS	1	/* X-Surf: CONFIG0 BNC on link loss */
 #define NE2000_CHIP_AX88796B	2	/* X-Surf-100: Device Status Register at 0x17 */
+
+/* AX88796B registers xsurf100_strict_words decodes at 0x12-0x16 */
+#define AX_REG_IFGS1	0x12
+#define AX_REG_IFG	0x16
 
 #if 0
 void ne2000_setup_io(NE2000State *s, DeviceState *dev, unsigned size);

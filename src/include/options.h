@@ -899,6 +899,13 @@ struct uae_prefs {
 	TCHAR zz9000net_name[MAX_DPATH];
 	bool zz9000_int2;
 	bool ne2000_link_down;
+	/* X-Surf-100 strict-board options, all off by default */
+	bool xsurf100_strict_words;
+	int xsurf100_word_lane;		/* 0 hi, 1 lo */
+	bool xsurf100_z3_byte_writes_ignore;
+	int xsurf100_reset_busy_us;
+	int xsurf100_windows;		/* 0 ok, 1 drop, 2 corrupt */
+	bool xsurf100_log;
 #endif
 	TCHAR ne2000pciname[MAX_DPATH];
 	TCHAR ne2000pcmcianame[MAX_DPATH];

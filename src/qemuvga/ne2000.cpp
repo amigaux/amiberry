@@ -232,12 +232,29 @@ static NE2000State ne2000state;
 #define AX_DSR_I_DUPLEX	0x02	/* full duplex */
 #define AX_DSR_I_LINK	0x01	/* link up */
 
+// The reset values of IFGS1, IFGS2, MEMR, BTCR and IFG (datasheet 5.1.62-66)
+static const uint8_t ax_reg_reset[5] = { 0x0c, 0x12, 0x00, 0x00, 0x15 };
+
+// emulated chipset cycles (get_cycles() units) in `us' microseconds
+static int64_t ne2000_us_to_cycles(uint32_t us, bool ntsc)
+{
+	return (int64_t)us * (ntsc ? CHIPSET_CLOCK_NTSC : CHIPSET_CLOCK_PAL) / 1000000 * CYCLE_UNIT;
+}
+
+// xsurf100_reset_busy_us: the AX88796B is still in its software reset
+static bool ne2000_ax_busy(NE2000State *s)
+{
+	return s->chip == NE2000_CHIP_AX88796B && s->ax_busy_cycles > 0 &&
+		get_cycles() < s->ax_busy_until;
+}
+
 // The PHY always reports 100 Mb/s full duplex when it has a link. The other
 // bits are left clear: B_ENDIAN (the big-endian register is not modelled),
 // RDMA_RDY and RD_RDY (the ISR and the data port carry those states).
+// D_RDY is clear while a software reset keeps the chip busy.
 static uint8_t ne2000_ax_dsr(NE2000State *s)
 {
-	uint8_t v = AX_DSR_D_RDY;
+	uint8_t v = ne2000_ax_busy(s) ? 0 : AX_DSR_D_RDY;
 	if (!s->link_down)
 		v |= AX_DSR_I_LINK | AX_DSR_I_DUPLEX | AX_DSR_I_SPEED;
 	return v;
@@ -277,6 +294,7 @@ static void ne2000_reset2(NE2000State *s)
 	/* Full duplex */
 	s->config[3] = 0x40;
 	s->config[1] = 0;
+	memcpy(s->ax_regs, ax_reg_reset, sizeof s->ax_regs);
 }
 
 static void log_packet(const uae_u8 *p, int size)
@@ -991,6 +1009,8 @@ static uint32_t ne2000_reset_ioport_read(void *opaque, uint32_t addr)
 {
     NE2000State *s = (NE2000State*)opaque;
     ne2000_reset2(s);
+	if (s->chip == NE2000_CHIP_AX88796B && s->ax_busy_cycles > 0)
+		s->ax_busy_until = get_cycles() + s->ax_busy_cycles;
     return 0;
 }
 
@@ -1061,6 +1081,9 @@ static uint64_t ne2000_read(void *opaque, hwaddr addr, unsigned size)
 	} else if (addr == AX_REG_DSR && s->chip == NE2000_CHIP_AX88796B) {
 		// AX88796B decodes only 0x10-0x11 as the data port
 		v = ne2000_ax_dsr(s);
+	} else if (addr >= AX_REG_IFGS1 && addr <= AX_REG_IFG &&
+		s->chip == NE2000_CHIP_AX88796B && s->ax_strict_words) {
+		v = s->ax_regs[addr - AX_REG_IFGS1];
 	} else if (addr >= 0x10 && addr <= 0x17) {
         if (size <= 2) {
             v = ne2000_asic_ioport_read(s, addr, size);
@@ -1087,6 +1110,10 @@ static void ne2000_write(void *opaque, hwaddr addr, uint64_t data64, unsigned si
 	write_log(_T("NE2000_WRITE %08x %08x %d\n"), addr, (uae_u32)data, size);
 #endif
 
+	if (ne2000_ax_busy(s)) {
+		// AX88796B in its software reset: writes do not reach it
+		return;
+	}
 	if (addr < 0x10) {
 		if (size == 1) {
 	        ne2000_ioport_write(s, addr, data);
@@ -1096,6 +1123,11 @@ static void ne2000_write(void *opaque, hwaddr addr, uint64_t data64, unsigned si
 		}
 	} else if (addr == AX_REG_DSR && s->chip == NE2000_CHIP_AX88796B) {
 		// back-pressure jam limit count: half-duplex flow control, not modelled
+	} else if (addr >= AX_REG_IFGS1 && addr <= AX_REG_IFG &&
+		s->chip == NE2000_CHIP_AX88796B && s->ax_strict_words) {
+		// IFGS1, IFGS2, MEMR, BTCR, IFG: stored, no effect modelled. MEMR's
+		// EEO and MDI follow pins that are not modelled; they read 0.
+		s->ax_regs[addr - AX_REG_IFGS1] = data & (addr == 0x14 ? 0xbb : addr == 0x15 ? 0xff : 0x7f);
 	} else if (addr >= 0x10 && addr <= 0x17) {
 		if (size <= 2) {
             ne2000_asic_ioport_write(s, addr, data, size);
@@ -1290,9 +1322,58 @@ static void ne2000_setlink(NE2000State *s, bool down)
 	}
 }
 
-// ne2000_link_down can change while the emulation runs (SET_CONFIG over IPC)
+// The X-Surf-100 strict-board options from the prefs (they act only on the
+// X-Surf-100: its board decode and the AX88796B chip)
+static void ne2000_ax_options(NE2000State *s, const struct uae_prefs *p)
+{
+	bool log = p->xsurf100_log;
+	s->ax_strict_words = p->xsurf100_strict_words;
+	s->ax_lane_lo = p->xsurf100_word_lane != 0;
+	s->ax_z3_byte_ignore = p->xsurf100_z3_byte_writes_ignore;
+	s->ax_windows = (uint8_t)p->xsurf100_windows;
+	s->ax_busy_cycles = p->xsurf100_reset_busy_us > 0 ?
+		ne2000_us_to_cycles((uint32_t)p->xsurf100_reset_busy_us, p->ntscmode) : 0;
+	if (s->ax_busy_cycles == 0)
+		s->ax_busy_until = 0;
+	if (log && !s->ax_log) {
+		s->ax_log_lines = 0;
+		s->ax_log_dropped = 0;
+		s->ax_log_tokens = 0;
+		s->ax_log_time = 0;
+	}
+	s->ax_log = log;
+	if (s->ax_strict_words || s->ax_z3_byte_ignore || s->ax_windows || s->ax_busy_cycles || s->ax_log)
+		write_log(_T("NE2000: X-Surf-100 strict words %d lane %s, Z3 byte writes %s, reset busy %d us, windows %s, log %d\n"),
+			s->ax_strict_words, s->ax_lane_lo ? _T("lo") : _T("hi"),
+			s->ax_z3_byte_ignore ? _T("ignored") : _T("accepted"), p->xsurf100_reset_busy_us,
+			s->ax_windows == XSURF100_WINDOWS_DROP ? _T("drop") :
+			s->ax_windows == XSURF100_WINDOWS_CORRUPT ? _T("corrupt") : _T("ok"), s->ax_log);
+}
+
+static bool ne2000_ax_options_changed(const struct uae_prefs *a, const struct uae_prefs *b)
+{
+	return a->xsurf100_strict_words != b->xsurf100_strict_words ||
+		a->xsurf100_word_lane != b->xsurf100_word_lane ||
+		a->xsurf100_z3_byte_writes_ignore != b->xsurf100_z3_byte_writes_ignore ||
+		a->xsurf100_reset_busy_us != b->xsurf100_reset_busy_us ||
+		a->xsurf100_windows != b->xsurf100_windows ||
+		a->xsurf100_log != b->xsurf100_log;
+}
+
+// ne2000_link_down and the xsurf100_* options can change while the emulation
+// runs (SET_CONFIG over IPC)
 static void ne2000_check_config(void)
 {
+	if (ne2000_ax_options_changed(&currprefs, &changed_prefs)) {
+		currprefs.xsurf100_strict_words = changed_prefs.xsurf100_strict_words;
+		currprefs.xsurf100_word_lane = changed_prefs.xsurf100_word_lane;
+		currprefs.xsurf100_z3_byte_writes_ignore = changed_prefs.xsurf100_z3_byte_writes_ignore;
+		currprefs.xsurf100_reset_busy_us = changed_prefs.xsurf100_reset_busy_us;
+		currprefs.xsurf100_windows = changed_prefs.xsurf100_windows;
+		currprefs.xsurf100_log = changed_prefs.xsurf100_log;
+		if (ne2000state.chip == NE2000_CHIP_AX88796B)
+			ne2000_ax_options(&ne2000state, &currprefs);
+	}
 	if (currprefs.ne2000_link_down == changed_prefs.ne2000_link_down)
 		return;
 	currprefs.ne2000_link_down = changed_prefs.ne2000_link_down;
@@ -1387,6 +1468,8 @@ static bool ne2000_init_2(struct pci_board_state *pcibs, int romtype, const TCHA
 	ncs.ne2000state->link_down = currprefs.ne2000_link_down;
 	if (currprefs.ne2000_link_down)
 		write_log(_T("NE2000: link down\n"));
+	if (romtype == ROMTYPE_XSURF100Z2 || romtype == ROMTYPE_XSURF100Z3)
+		ne2000_ax_options(ncs.ne2000state, &currprefs);
 	device_add_check_config(ne2000_check_config);
 
 	uae_sem_init(&ne2000_sem, 0, 1);
@@ -1920,24 +2003,161 @@ static struct ne2000_s *getne2k(uaecptr addr)
 	return &ne2000_data;
 }
 
+// X-Surf-100 strict-board options (xsurf100_* keys). The helpers take and
+// return values in the chip's lane order (bits 7-0 = SD[7:0]), before the
+// byte swap toariadne2() asks for; with every option clear each one is the
+// plain ne2000_* call. A chip control register is 8 bits wide on SD[7:0]
+// (AX88796B datasheet 5.1, 6.1); the maker's byte-swapped wiring puts
+// SD[7:0] on the high half of a 68k word at board+0x800 (xsurf100_word_lane=hi).
+
+static bool is_xsurf100(struct ne2000_s *ne)
+{
+	return ne->ne2000_romtype == ROMTYPE_XSURF100Z2 || ne->ne2000_romtype == ROMTYPE_XSURF100Z3;
+}
+
+// the maker's long-word windows: read 0x8800-0x8BFC, write 0x8C00-0x8FFC
+static bool xsurf100_window(uaecptr addr)
+{
+	addr &= 0xffff;
+	return addr >= 0x8800 && addr < 0x9000;
+}
+
+// xsurf100_strict_words: a control register, as opposed to the data port
+static bool xsurf100_bytereg(NE2000State *s, int reg)
+{
+	return s->ax_strict_words && reg != 0x10 && reg != 0x11;
+}
+
+static const TCHAR *xsurf100_outcome;
+
+static uae_u32 xsurf100_wget(struct ne2000_s *ne, uaecptr addr, int reg)
+{
+	NE2000State *s = ncs.ne2000state;
+	if (s->ax_windows == XSURF100_WINDOWS_DROP && xsurf100_window(addr)) {
+		xsurf100_outcome = _T("window off, all ones");
+		return 0xffff;
+	}
+	if (xsurf100_bytereg(s, reg)) {
+		uae_u32 b = ne2000_bget(ne->ariadne2_board_state, reg) & 0xff;
+		xsurf100_outcome = _T("one lane");
+		return s->ax_lane_lo ? (b << 8) | 0xff : 0xff00 | b;
+	}
+	return ne2000_wget(ne->ariadne2_board_state, reg);
+}
+
+static uae_u32 xsurf100_bget(struct ne2000_s *ne, uaecptr addr, int reg)
+{
+	NE2000State *s = ncs.ne2000state;
+	if (s->ax_windows == XSURF100_WINDOWS_DROP && xsurf100_window(addr)) {
+		xsurf100_outcome = _T("window off, all ones");
+		return 0xff;
+	}
+	return ne2000_bget(ne->ariadne2_board_state, reg);
+}
+
+static void xsurf100_wput(struct ne2000_s *ne, uaecptr addr, int reg, uae_u32 w)
+{
+	NE2000State *s = ncs.ne2000state;
+	if (s->ax_windows == XSURF100_WINDOWS_DROP && xsurf100_window(addr)) {
+		xsurf100_outcome = _T("dropped, window off");
+		return;
+	}
+	if (ne2000_ax_busy(s))
+		xsurf100_outcome = _T("dropped, chip in reset");
+	if (xsurf100_bytereg(s, reg)) {
+		if (!ne2000_ax_busy(s))
+			xsurf100_outcome = _T("one lane");
+		ne2000_bput(ne->ariadne2_board_state, reg, s->ax_lane_lo ? (w >> 8) & 0xff : w & 0xff);
+		return;
+	}
+	ne2000_wput(ne->ariadne2_board_state, reg, w);
+}
+
+static void xsurf100_bput(struct ne2000_s *ne, uaecptr addr, int reg, uae_u32 b)
+{
+	NE2000State *s = ncs.ne2000state;
+	uaecptr a = addr & 0xffff;
+	if (s->ax_z3_byte_ignore && ne->ne2000_romtype == ROMTYPE_XSURF100Z3 &&
+		a >= 0x0800 && a < 0x1000) {
+		xsurf100_outcome = _T("dropped, Z3 byte write");
+		return;
+	}
+	if (s->ax_windows == XSURF100_WINDOWS_DROP && xsurf100_window(addr)) {
+		xsurf100_outcome = _T("dropped, window off");
+		return;
+	}
+	if (ne2000_ax_busy(s))
+		xsurf100_outcome = _T("dropped, chip in reset");
+	ne2000_bput(ne->ariadne2_board_state, reg, b);
+}
+
+// xsurf100_log: every access the board passes to the chip, with what became
+// of it. At most 256 lines in a burst, refilled at one line per 100 us of
+// emulated time ("rate-limited": the count skipped is given on the next
+// line), and no more than 100000 lines in all ("capped").
+#define XSURF100_LOG_BURST 256
+#define XSURF100_LOG_CAP 100000
+
+static void xsurf100_log(NE2000State *s, uaecptr addr, int size, uae_u32 v, int reg)
+{
+	if (s->ax_log_lines >= XSURF100_LOG_CAP)
+		return;
+	evt_t now = get_cycles();
+	evt_t refill = ne2000_us_to_cycles(100, false);
+	if (s->ax_log_time == 0) {
+		// a full burst when the log is switched on
+		s->ax_log_tokens = XSURF100_LOG_BURST;
+		s->ax_log_time = now;
+	} else if (now - s->ax_log_time >= refill) {
+		int64_t add = (now - s->ax_log_time) / refill;
+		s->ax_log_tokens = (int32_t)(add >= XSURF100_LOG_BURST ? XSURF100_LOG_BURST :
+			(s->ax_log_tokens + add > XSURF100_LOG_BURST ? XSURF100_LOG_BURST : s->ax_log_tokens + add));
+		s->ax_log_time = now;
+	}
+	if (s->ax_log_tokens <= 0) {
+		s->ax_log_dropped++;
+		return;
+	}
+	s->ax_log_tokens--;
+	s->ax_log_lines++;
+	int n = size < 0 ? -size : size;
+	if (s->ax_log_dropped) {
+		write_log(_T("XSURF100 log: %u accesses rate-limited\n"), s->ax_log_dropped);
+		s->ax_log_dropped = 0;
+	}
+	write_log(_T("XSURF100 %s%d %04x %0*x reg %02x %s\n"), size < 0 ? _T("W") : _T("R"), n,
+		addr & 0xffff, n * 2, v, reg, xsurf100_outcome);
+	if (s->ax_log_lines == XSURF100_LOG_CAP)
+		write_log(_T("XSURF100 log: capped at %d lines\n"), XSURF100_LOG_CAP);
+}
+
 static uae_u32 REGPARAM2 ariadne2_lget(uaecptr addr)
 {
 	struct ne2000_s *ne = getne2k(addr);
 	bool bs;
 	uae_u32 v = 0;
+	bool xs100 = is_xsurf100(ne);
+	xsurf100_outcome = _T("ok");
 	int reg = toariadne2(ne, addr, &v, 4, &bs);
 	if (reg >= 0) {
 		uae_u16 w;
-		w = ne2000_wget(ne->ariadne2_board_state, reg);
+		w = xs100 ? xsurf100_wget(ne, addr, reg) : ne2000_wget(ne->ariadne2_board_state, reg);
 		if (bs) {
 			w = (w >> 8) | (w << 8);
 		}
 		v = w << 16;
-		w= ne2000_wget(ne->ariadne2_board_state, reg);
+		w = xs100 ? xsurf100_wget(ne, addr, reg) : ne2000_wget(ne->ariadne2_board_state, reg);
 		if (bs) {
 			w = (w >> 8) | (w << 8);
 		}
 		v |= w;
+		if (xs100 && ncs.ne2000state->ax_windows == XSURF100_WINDOWS_CORRUPT && xsurf100_window(addr)) {
+			// the board sequences the two chip words in the wrong order
+			v = (v >> 16) | (v << 16);
+			xsurf100_outcome = _T("window halves swapped");
+		}
+		if (xs100 && ncs.ne2000state->ax_log)
+			xsurf100_log(ncs.ne2000state, addr, 4, v, reg);
 	} else {
 		if (bs) {
 			uae_u32 l = v;
@@ -1959,13 +2179,17 @@ static uae_u32 REGPARAM2 ariadne2_wget(uaecptr addr)
 	struct ne2000_s *ne = getne2k(addr);
 	bool bs;
 	uae_u32 v = 0;
+	bool xs100 = is_xsurf100(ne);
+	xsurf100_outcome = _T("ok");
 	int reg = toariadne2(ne, addr, &v, 2, &bs);
 	if (reg >= 0)
-		v = ne2000_wget(ne->ariadne2_board_state, reg);
+		v = xs100 ? xsurf100_wget(ne, addr, reg) : ne2000_wget(ne->ariadne2_board_state, reg);
 	if (bs) {
 		v = (v >> 8) | (v << 8);
 		v &= 0xffff;
 	}
+	if (reg >= 0 && xs100 && ncs.ne2000state->ax_log)
+		xsurf100_log(ncs.ne2000state, addr, 2, v, reg);
 #if ARIADNE2_LOG
 	write_log(_T("NE2000 WGET %08x %04X %d %08X\n"), addr, v, reg, M68K_GETPC);
 #endif
@@ -1976,9 +2200,13 @@ static uae_u32 REGPARAM2 ariadne2_bget(uaecptr addr)
 	struct ne2000_s *ne = getne2k(addr);
 	bool bs;
 	uae_u32 v = 0;
+	bool xs100 = is_xsurf100(ne);
+	xsurf100_outcome = _T("ok");
 	int reg = toariadne2(ne, addr, &v, 1, &bs);
 	if (reg >= 0)
-		v = ne2000_bget(ne->ariadne2_board_state, reg);
+		v = xs100 ? xsurf100_bget(ne, addr, reg) : ne2000_bget(ne->ariadne2_board_state, reg);
+	if (reg >= 0 && xs100 && ncs.ne2000state->ax_log)
+		xsurf100_log(ncs.ne2000state, addr, 1, v, reg);
 #if ARIADNE2_LOG
 	write_log(_T("NE2000 BGET %08x %02X %d %08X\n"), addr, v, reg, M68K_GETPC);
 #endif
@@ -1989,19 +2217,30 @@ static void REGPARAM2 ariadne2_bput(uaecptr addr, uae_u32 l)
 {
 	struct ne2000_s *ne = getne2k(addr);
 	bool bs;
+	bool xs100 = is_xsurf100(ne);
+	xsurf100_outcome = _T("ok");
 	int reg = toariadne2(ne, addr, &l, -1, &bs);
 #if ARIADNE2_LOG
 	write_log(_T("NE2000 BPUT %08x %02X %d %08x\n"), addr, l & 0xff, reg, M68K_GETPC);
 #endif
-	if (reg >= 0)
-		ne2000_bput(ne->ariadne2_board_state, reg, l);
+	if (reg >= 0) {
+		if (xs100)
+			xsurf100_bput(ne, addr, reg, l);
+		else
+			ne2000_bput(ne->ariadne2_board_state, reg, l);
+		if (xs100 && ncs.ne2000state->ax_log)
+			xsurf100_log(ncs.ne2000state, addr, -1, l & 0xff, reg);
+	}
 }
 static void REGPARAM2 ariadne2_wput(uaecptr addr, uae_u32 l)
 {
 	struct ne2000_s *ne = getne2k(addr);
 	bool bs;
+	bool xs100 = is_xsurf100(ne);
+	xsurf100_outcome = _T("ok");
 	l &= 0xffff;
 	int reg = toariadne2(ne, addr, &l, -2, &bs);
+	uae_u32 org = l;
 #if ARIADNE2_LOG
 	write_log(_T("NE2000 WPUT %08x %04X %d %08x\n"), addr, l, reg, M68K_GETPC);
 #endif
@@ -2009,13 +2248,21 @@ static void REGPARAM2 ariadne2_wput(uaecptr addr, uae_u32 l)
 		l = (l >> 8) | (l << 8);
 		l &= 0xffff;
 	}
-	if (reg >= 0)
-		ne2000_wput(ne->ariadne2_board_state, reg, l);
+	if (reg >= 0) {
+		if (xs100)
+			xsurf100_wput(ne, addr, reg, l);
+		else
+			ne2000_wput(ne->ariadne2_board_state, reg, l);
+		if (xs100 && ncs.ne2000state->ax_log)
+			xsurf100_log(ncs.ne2000state, addr, -2, org, reg);
+	}
 }
 static void REGPARAM2 ariadne2_lput(uaecptr addr, uae_u32 l)
 {
 	struct ne2000_s *ne = getne2k(addr);
 	bool bs;
+	bool xs100 = is_xsurf100(ne);
+	xsurf100_outcome = _T("ok");
 	int reg = toariadne2(ne, addr, &l, -4, &bs);
 #if ARIADNE2_LOG
 	write_log(_T("NE2000 LPUT %08x %08X %d %08x\n"), addr, l, reg, M68K_GETPC);
@@ -2025,12 +2272,20 @@ static void REGPARAM2 ariadne2_lput(uaecptr addr, uae_u32 l)
 		if (bs) {
 			w = (w >> 8) | (w << 8);
 		}
-		ne2000_wput(ne->ariadne2_board_state, reg, w);
+		if (xs100)
+			xsurf100_wput(ne, addr, reg, w);
+		else
+			ne2000_wput(ne->ariadne2_board_state, reg, w);
 		w = l & 65535;
 		if (bs) {
 			w = (w >> 8) | (w << 8);
 		}
-		ne2000_wput(ne->ariadne2_board_state, reg, w);
+		if (xs100)
+			xsurf100_wput(ne, addr, reg, w);
+		else
+			ne2000_wput(ne->ariadne2_board_state, reg, w);
+		if (xs100 && ncs.ne2000state->ax_log)
+			xsurf100_log(ncs.ne2000state, addr, -4, l, reg);
 	}
 }
 

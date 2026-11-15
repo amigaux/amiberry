@@ -584,6 +584,26 @@ static std::string HandleGetConfig(const std::vector<std::string>& args)
 	else if (optname == "ne2000_link_down") {
 		value = changed_prefs.ne2000_link_down ? "true" : "false";
 	}
+	// Network: X-Surf-100 strict-board options
+	else if (optname == "xsurf100_strict_words") {
+		value = changed_prefs.xsurf100_strict_words ? "true" : "false";
+	}
+	else if (optname == "xsurf100_word_lane") {
+		value = changed_prefs.xsurf100_word_lane ? "lo" : "hi";
+	}
+	else if (optname == "xsurf100_z3_byte_writes") {
+		value = changed_prefs.xsurf100_z3_byte_writes_ignore ? "ignore" : "accept";
+	}
+	else if (optname == "xsurf100_reset_busy_us") {
+		value = std::to_string(changed_prefs.xsurf100_reset_busy_us);
+	}
+	else if (optname == "xsurf100_windows") {
+		value = changed_prefs.xsurf100_windows == 1 ? "drop" :
+			changed_prefs.xsurf100_windows == 2 ? "corrupt" : "ok";
+	}
+	else if (optname == "xsurf100_log") {
+		value = changed_prefs.xsurf100_log ? "true" : "false";
+	}
 	// Input options
 	else if (optname == "tablet_mode") {
 		switch (changed_prefs.input_tablet) {
@@ -737,6 +757,60 @@ static std::string HandleSetConfig(const std::vector<std::string>& args)
 				return make_response(false, {"Invalid ne2000_link_down value (use true or false)"});
 			if (changed_prefs.ne2000_link_down != down) {
 				changed_prefs.ne2000_link_down = down;
+				set_config_changed();
+			}
+		}
+		// Network: X-Surf-100 strict-board options
+		else if (optname == "xsurf100_strict_words" || optname == "xsurf100_log") {
+			bool on;
+			if (optval == "true" || optval == "1" || optval == "yes")
+				on = true;
+			else if (optval == "false" || optval == "0" || optval == "no")
+				on = false;
+			else
+				return make_response(false, {"Invalid " + optname + " value (use true or false)"});
+			bool& opt = optname == "xsurf100_log" ? changed_prefs.xsurf100_log : changed_prefs.xsurf100_strict_words;
+			if (opt != on) {
+				opt = on;
+				set_config_changed();
+			}
+		}
+		else if (optname == "xsurf100_word_lane" || optname == "xsurf100_z3_byte_writes" ||
+			optname == "xsurf100_windows") {
+			static const std::vector<std::string> lanes = {"hi", "lo"};
+			static const std::vector<std::string> writes = {"accept", "ignore"};
+			static const std::vector<std::string> windows = {"ok", "drop", "corrupt"};
+			const auto& names = optname == "xsurf100_word_lane" ? lanes :
+				optname == "xsurf100_z3_byte_writes" ? writes : windows;
+			int v = -1;
+			for (size_t i = 0; i < names.size(); i++) {
+				if (optval == names[i])
+					v = static_cast<int>(i);
+			}
+			if (v < 0) {
+				std::string all;
+				for (const auto& n : names)
+					all += (all.empty() ? "" : "|") + n;
+				return make_response(false, {"Invalid " + optname + " value (use " + all + ")"});
+			}
+			if (optname == "xsurf100_word_lane" && changed_prefs.xsurf100_word_lane != v) {
+				changed_prefs.xsurf100_word_lane = v;
+				set_config_changed();
+			} else if (optname == "xsurf100_z3_byte_writes" && changed_prefs.xsurf100_z3_byte_writes_ignore != (v != 0)) {
+				changed_prefs.xsurf100_z3_byte_writes_ignore = v != 0;
+				set_config_changed();
+			} else if (optname == "xsurf100_windows" && changed_prefs.xsurf100_windows != v) {
+				changed_prefs.xsurf100_windows = v;
+				set_config_changed();
+			}
+		}
+		else if (optname == "xsurf100_reset_busy_us") {
+			char* end = nullptr;
+			const long us = std::strtol(optval.c_str(), &end, 10);
+			if (optval.empty() || *end != '\0' || us < 0 || us > 1000000)
+				return make_response(false, {"Invalid xsurf100_reset_busy_us value (use 0-1000000)"});
+			if (changed_prefs.xsurf100_reset_busy_us != static_cast<int>(us)) {
+				changed_prefs.xsurf100_reset_busy_us = static_cast<int>(us);
 				set_config_changed();
 			}
 		}
