@@ -30,6 +30,13 @@ extern long int version;
 
 #define MAX_PATHS 8
 
+/* a physical range whose CPU data accesses bus-error (buserror_region.h) */
+#define BUSERROR_REGION_MAX 8
+struct buserror_region_pref {
+	uae_u32 start;
+	uae_u32 len;	/* never 0 in a live entry; start + len <= 2^32 */
+};
+
 struct multipath {
 	TCHAR path[MAX_PATHS][PATH_MAX];
 };
@@ -906,6 +913,9 @@ struct uae_prefs {
 	int xsurf100_reset_busy_us;
 	int xsurf100_windows;		/* 0 ok, 1 drop, 2 corrupt */
 	bool xsurf100_log;
+	/* physical ranges whose CPU data accesses bus-error (buserror_region.h) */
+	struct buserror_region_pref buserror_regions[BUSERROR_REGION_MAX];
+	int buserror_region_num;
 #endif
 	TCHAR ne2000pciname[MAX_DPATH];
 	TCHAR ne2000pcmcianame[MAX_DPATH];

@@ -37,6 +37,7 @@
 #include "debug.h"
 #include "cpummu030.h"
 #include "d245_mmustats.h"
+#include "buserror_region.h"
 #include "savestate.h"
 
 // Prefetch mode and prefetch bus error: always flush and refill prefetch pipeline
@@ -2134,6 +2135,7 @@ STATIC_INLINE void cacheablecheck(uaecptr addr)
 
 void mmu030_put_long(uaecptr addr, uae_u32 val, uae_u32 fc)
 {
+	const uaecptr laddr = addr;
  	mmu030_cache_state = CACHE_ENABLE_ALL;
 	if (fc != 7 && (!tt_enabled || !mmu030_match_ttr_access(addr,fc,true)) && mmu030.enabled) {
 #if MMU_DPAGECACHE030
@@ -2155,11 +2157,14 @@ void mmu030_put_long(uaecptr addr, uae_u32 val, uae_u32 fc)
 		}
 	}
 	cacheablecheck(addr);
+	if (unlikely(buserror_regions_active))
+		buserror_region_mmu030(laddr, addr, 4, false, MMU030_SSW_SIZE_L, fc);
 	x_phys_put_long(addr,val);
 }
 
 void mmu030_put_word(uaecptr addr, uae_u16 val, uae_u32 fc)
 {
+	const uaecptr laddr = addr;
  	mmu030_cache_state = CACHE_ENABLE_ALL;
 	if (fc != 7 && (!tt_enabled || !mmu030_match_ttr_access(addr,fc,true)) && mmu030.enabled) {
 #if MMU_DPAGECACHE030
@@ -2181,11 +2186,14 @@ void mmu030_put_word(uaecptr addr, uae_u16 val, uae_u32 fc)
 		}
 	}
 	cacheablecheck(addr);
+	if (unlikely(buserror_regions_active))
+		buserror_region_mmu030(laddr, addr, 2, false, MMU030_SSW_SIZE_W, fc);
 	x_phys_put_word(addr,val);
 }
 
 void mmu030_put_byte(uaecptr addr, uae_u8 val, uae_u32 fc)
 {
+	const uaecptr laddr = addr;
  	mmu030_cache_state = CACHE_ENABLE_ALL;
 	if (fc != 7 && (!tt_enabled || !mmu030_match_ttr_access(addr,fc,true)) && mmu030.enabled) {
 #if MMU_DPAGECACHE030
@@ -2207,12 +2215,15 @@ void mmu030_put_byte(uaecptr addr, uae_u8 val, uae_u32 fc)
 		}
 	}
 	cacheablecheck(addr);
+	if (unlikely(buserror_regions_active))
+		buserror_region_mmu030(laddr, addr, 1, false, MMU030_SSW_SIZE_B, fc);
 	x_phys_put_byte(addr,val);
 }
 
 
 uae_u32 mmu030_get_long(uaecptr addr, uae_u32 fc)
 {
+	const uaecptr laddr = addr;
  	mmu030_cache_state = CACHE_ENABLE_ALL;
 	if (fc != 7 && (!tt_enabled || !mmu030_match_ttr_access(addr,fc,false)) && mmu030.enabled) {
 #if MMU_DPAGECACHE030
@@ -2234,12 +2245,15 @@ uae_u32 mmu030_get_long(uaecptr addr, uae_u32 fc)
 		}
 	}
 	cacheablecheck(addr);
+	if (unlikely(buserror_regions_active))
+		buserror_region_mmu030(laddr, addr, 4, true, MMU030_SSW_SIZE_L, fc);
 	uae_u32 v = x_phys_get_long(addr);
 	return v;
 }
 
 uae_u16 mmu030_get_word(uaecptr addr, uae_u32 fc)
 {
+	const uaecptr laddr = addr;
  	mmu030_cache_state = CACHE_ENABLE_ALL;
 	if (fc != 7 && (!tt_enabled || !mmu030_match_ttr_access(addr,fc,false)) && mmu030.enabled) {
 #if MMU_DPAGECACHE030
@@ -2261,12 +2275,15 @@ uae_u16 mmu030_get_word(uaecptr addr, uae_u32 fc)
 		}
 	}
 	cacheablecheck(addr);
+	if (unlikely(buserror_regions_active))
+		buserror_region_mmu030(laddr, addr, 2, true, MMU030_SSW_SIZE_W, fc);
 	uae_u16 v = x_phys_get_word(addr);
 	return v;
 }
 
 uae_u8 mmu030_get_byte(uaecptr addr, uae_u32 fc)
 {
+	const uaecptr laddr = addr;
  	mmu030_cache_state = CACHE_ENABLE_ALL;
 	if (fc != 7 && (!tt_enabled || !mmu030_match_ttr_access(addr,fc,false)) && mmu030.enabled) {
 #if MMU_DPAGECACHE030
@@ -2288,6 +2305,8 @@ uae_u8 mmu030_get_byte(uaecptr addr, uae_u32 fc)
 		}
 	}
 	cacheablecheck(addr);
+	if (unlikely(buserror_regions_active))
+		buserror_region_mmu030(laddr, addr, 1, true, MMU030_SSW_SIZE_B, fc);
 	uae_u8 v = x_phys_get_byte(addr);
 	return v;
 }
@@ -2361,6 +2380,7 @@ uae_u16 mmu030_get_iword(uaecptr addr, uae_u32 fc)
 
 static void mmu030_put_generic_lrmw(uaecptr addr, uae_u32 val, uae_u32 fc, int size, int flags)
 {
+	const uaecptr laddr = addr;
  	mmu030_cache_state = CACHE_ENABLE_ALL;
 	if (fc != 7 && (!tt_enabled || !mmu030_match_lrmw_ttr_access(addr,fc)) && mmu030.enabled) {
 		int atc_line_num = mmu030_logical_is_in_atc(addr, fc, true);
@@ -2374,6 +2394,8 @@ static void mmu030_put_generic_lrmw(uaecptr addr, uae_u32 val, uae_u32 fc, int s
 	}
 
 	cacheablecheck(addr);
+	if (unlikely(buserror_regions_active))
+		buserror_region_mmu030(laddr, addr, size == sz_byte ? 1 : (size == sz_word ? 2 : 4), false, flags, fc);
 	if (size == sz_byte)
 		x_phys_put_byte(addr, val);
 	else if (size == sz_word)
@@ -2384,6 +2406,7 @@ static void mmu030_put_generic_lrmw(uaecptr addr, uae_u32 val, uae_u32 fc, int s
 
 void mmu030_put_generic(uaecptr addr, uae_u32 val, uae_u32 fc, int size, int flags)
 {
+	const uaecptr laddr = addr;
  	mmu030_cache_state = CACHE_ENABLE_ALL;
 
 	if (flags & MMU030_SSW_RM) {
@@ -2403,6 +2426,8 @@ void mmu030_put_generic(uaecptr addr, uae_u32 val, uae_u32 fc, int size, int fla
 	}
 
 	cacheablecheck(addr);
+	if (unlikely(buserror_regions_active))
+		buserror_region_mmu030(laddr, addr, size == sz_byte ? 1 : (size == sz_word ? 2 : 4), false, flags, fc);
 	if (size == sz_byte)
 		x_phys_put_byte(addr, val);
 	else if (size == sz_word)
@@ -2413,6 +2438,7 @@ void mmu030_put_generic(uaecptr addr, uae_u32 val, uae_u32 fc, int size, int fla
 
 static uae_u32 mmu030_get_generic_lrmw(uaecptr addr, uae_u32 fc, int size, int flags)
 {
+	const uaecptr laddr = addr;
 	uae_u32 v;
 	mmu030_cache_state = CACHE_ENABLE_ALL;
 	if (fc != 7 && (!tt_enabled || !mmu030_match_lrmw_ttr_access(addr,fc)) && mmu030.enabled) {
@@ -2427,6 +2453,8 @@ static uae_u32 mmu030_get_generic_lrmw(uaecptr addr, uae_u32 fc, int size, int f
 	}
 
 	cacheablecheck(addr);
+	if (unlikely(buserror_regions_active))
+		buserror_region_mmu030(laddr, addr, size == sz_byte ? 1 : (size == sz_word ? 2 : 4), true, flags, fc);
 	if (size == sz_byte)
 		v = x_phys_get_byte(addr);
 	else if (size == sz_word)
@@ -2439,6 +2467,7 @@ static uae_u32 mmu030_get_generic_lrmw(uaecptr addr, uae_u32 fc, int size, int f
 
 uae_u32 mmu030_get_generic(uaecptr addr, uae_u32 fc, int size, int flags)
 {
+	const uaecptr laddr = addr;
 	uae_u32 v;
 	mmu030_cache_state = CACHE_ENABLE_ALL;
 
@@ -2458,6 +2487,8 @@ uae_u32 mmu030_get_generic(uaecptr addr, uae_u32 fc, int size, int flags)
 	}
 
 	cacheablecheck(addr);
+	if (unlikely(buserror_regions_active))
+		buserror_region_mmu030(laddr, addr, size == sz_byte ? 1 : (size == sz_word ? 2 : 4), true, flags, fc);
 	if (size == sz_byte)
 		v = x_phys_get_byte(addr);
 	else if (size == sz_word)

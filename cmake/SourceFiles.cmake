@@ -15,6 +15,7 @@ set(SOURCE_FILES
         src/blkdev.cpp
         src/blkdev_cdimage.cpp
         src/bsdsocket.cpp
+        src/buserror_region.cpp
         src/calc.cpp
         src/catweasel.cpp
         src/cd32_fmv.cpp

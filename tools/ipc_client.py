@@ -297,6 +297,9 @@ Config options for GET_CONFIG/SET_CONFIG:
   xsurf100_strict_words (true|false), xsurf100_word_lane (hi|lo)
   xsurf100_z3_byte_writes (accept|ignore), xsurf100_reset_busy_us (0-1000000)
   xsurf100_windows (ok|drop|corrupt), xsurf100_log (true|false)
+  buserror_region (none|<start>,<len>[;...]), buserror_region_add <start>,<len>
+  buserror_region_remove <start>,<len>, buserror_region_clear (any value)
+  buserror_region_hits (read; set 0 to zero the counters)
 
 Type 'help' for this message, 'exit' or 'q' to quit the client.
 Note: Use 'QUIT' to quit Amiberry (the emulator).

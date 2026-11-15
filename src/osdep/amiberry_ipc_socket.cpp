@@ -28,6 +28,7 @@
 #include "debug.h"
 #include "gdb_server.h"
 #endif
+#include "buserror_region.h"
 #include <dirent.h>
 
 #include <array>
@@ -498,6 +499,31 @@ static std::string HandleGetStatus(const std::vector<std::string>& args)
 	return make_response(true, responses);
 }
 
+// Bus error regions: the list lives in the prefs (so a saved config keeps
+// it); a change made here takes effect at once, without a reset.
+static std::string buserror_region_list(const struct uae_prefs* p, bool with_hits)
+{
+	std::string out;
+	for (int i = 0; i < p->buserror_region_num; i++) {
+		TCHAR tmp[64];
+		buserror_region_format(&p->buserror_regions[i], tmp, sizeof tmp / sizeof(TCHAR));
+		if (!out.empty())
+			out += ";";
+		out += tmp;
+		if (with_hits)
+			out += "=" + std::to_string(buserror_region_hits(i));
+	}
+	return out.empty() ? "none" : out;
+}
+
+static void buserror_region_commit()
+{
+	changed_prefs.buserror_region_num = currprefs.buserror_region_num;
+	for (int i = 0; i < BUSERROR_REGION_MAX; i++)
+		changed_prefs.buserror_regions[i] = currprefs.buserror_regions[i];
+	buserror_region_apply(&currprefs);
+}
+
 static std::string HandleGetConfig(const std::vector<std::string>& args)
 {
 	if (!currprefs.ipc_disable_logging) {
@@ -603,6 +629,14 @@ static std::string HandleGetConfig(const std::vector<std::string>& args)
 	}
 	else if (optname == "xsurf100_log") {
 		value = changed_prefs.xsurf100_log ? "true" : "false";
+	}
+	// Bus error regions: "0x<start>,0x<len>;..." or "none"; _hits adds
+	// "=<bus errors raised>" to each region
+	else if (optname == "buserror_region") {
+		value = buserror_region_list(&currprefs, false);
+	}
+	else if (optname == "buserror_region_hits") {
+		value = buserror_region_list(&currprefs, true);
 	}
 	// Input options
 	else if (optname == "tablet_mode") {
@@ -803,6 +837,54 @@ static std::string HandleSetConfig(const std::vector<std::string>& args)
 				changed_prefs.xsurf100_windows = v;
 				set_config_changed();
 			}
+		}
+		// Bus error regions: buserror_region replaces the list ("none" or
+		// "<start>,<len>[;<start>,<len>...]"), _add and _remove take one
+		// "<start>,<len>", _clear (any value) empties the list, _hits 0
+		// zeroes the counters.
+		else if (optname == "buserror_region" || optname == "buserror_region_add" ||
+			optname == "buserror_region_remove") {
+			struct uae_prefs* p = &currprefs;
+			if (optname == "buserror_region") {
+				std::vector<struct buserror_region_pref> list;
+				if (optval != "none" && !optval.empty()) {
+					for (const auto& item : split(optval, ';')) {
+						struct buserror_region_pref r;
+						if (!buserror_region_parse(item.c_str(), &r))
+							return make_response(false, {"Invalid buserror_region '" + item + "' (use <start>,<len>)"});
+						bool dup = false;
+						for (const auto& x : list)
+							dup |= x.start == r.start && x.len == r.len;
+						if (!dup)
+							list.push_back(r);
+					}
+				}
+				if (list.size() > BUSERROR_REGION_MAX)
+					return make_response(false, {"Too many buserror_region entries (at most " + std::to_string(BUSERROR_REGION_MAX) + ")"});
+				p->buserror_region_num = static_cast<int>(list.size());
+				for (size_t i = 0; i < list.size(); i++)
+					p->buserror_regions[i] = list[i];
+			} else {
+				struct buserror_region_pref r;
+				if (!buserror_region_parse(optval.c_str(), &r))
+					return make_response(false, {"Invalid " + optname + " value (use <start>,<len>)"});
+				if (optname == "buserror_region_add") {
+					if (buserror_region_pref_add(p, &r) < 0)
+						return make_response(false, {"buserror_region list is full (at most " + std::to_string(BUSERROR_REGION_MAX) + ")"});
+				} else if (!buserror_region_pref_remove(p, &r)) {
+					return make_response(false, {"No such buserror_region: " + optval});
+				}
+			}
+			buserror_region_commit();
+		}
+		else if (optname == "buserror_region_clear") {
+			currprefs.buserror_region_num = 0;
+			buserror_region_commit();
+		}
+		else if (optname == "buserror_region_hits") {
+			if (optval != "0")
+				return make_response(false, {"buserror_region_hits can only be set to 0"});
+			buserror_region_reset_hits();
 		}
 		else if (optname == "xsurf100_reset_busy_us") {
 			char* end = nullptr;

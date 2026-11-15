@@ -286,6 +286,7 @@ SOURCES_CORE := $(AMIBERRY_DIR)/src/a2065.cpp \
                $(AMIBERRY_DIR)/src/blkdev.cpp \
                $(AMIBERRY_DIR)/src/blkdev_cdimage.cpp \
                $(AMIBERRY_DIR)/src/bsdsocket.cpp \
+               $(AMIBERRY_DIR)/src/buserror_region.cpp \
                $(AMIBERRY_DIR)/src/calc.cpp \
                $(AMIBERRY_DIR)/src/catweasel.cpp \
                $(AMIBERRY_DIR)/src/cd32_fmv.cpp \

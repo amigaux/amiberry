@@ -29,6 +29,7 @@
 #include "cpummu.h"
 #include "cpummu030.h"
 #include "d245_mmustats.h"
+#include "buserror_region.h"
 #include "cputbl.h"
 #include "cpu_prefetch.h"
 #include "autoconf.h"
@@ -3658,6 +3659,7 @@ static void m68k_reset2(bool hardreset)
 	uae_u32 v;
 
 	cpu_halt_clear();
+	buserror_region_apply(&currprefs);
 
 #ifdef WITH_THREADED_CPU
 	if (is_cpu_thread()) {

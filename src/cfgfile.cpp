@@ -44,6 +44,7 @@
 #include "specialmonitors.h"
 #endif
 #include "ide.h"
+#include "buserror_region.h"
 
 #ifdef AMIBERRY
 #include "amiberry_input.h"
@@ -2538,6 +2539,11 @@ void cfgfile_save_options (struct zfile *f, struct uae_prefs *p, int type)
 		cfgfile_write_strarr(f, _T("xsurf100_windows"), xsurf100_windows_modes, p->xsurf100_windows);
 	if (p->xsurf100_log)
 		cfgfile_write_bool(f, _T("xsurf100_log"), true);
+	for (int i = 0; i < p->buserror_region_num; i++) {
+		TCHAR tmp[64];
+		buserror_region_format(&p->buserror_regions[i], tmp, sizeof tmp / sizeof(TCHAR));
+		cfgfile_write_str(f, _T("buserror_region"), tmp);
+	}
 #endif
 
 	{
@@ -6377,6 +6383,14 @@ static int cfgfile_parse_hardware (struct uae_prefs *p, const TCHAR *option, TCH
 		return 1;
 	if (cfgfile_yesno(option, value, _T("xsurf100_log"), &p->xsurf100_log))
 		return 1;
+	if (!_tcscmp(option, _T("buserror_region"))) {
+		struct buserror_region_pref r;
+		if (!buserror_region_parse(value, &r))
+			write_log(_T("buserror_region: '%s' is not <start>,<len> inside the 32-bit space, ignored\n"), value);
+		else if (buserror_region_pref_add(p, &r) < 0)
+			write_log(_T("buserror_region: more than %d regions, '%s' ignored\n"), BUSERROR_REGION_MAX, value);
+		return 1;
+	}
 #endif
 
 	if (cfgfile_string(option, value, _T("ne2000_pci"), p->ne2000pciname, sizeof p->ne2000pciname / sizeof(TCHAR)))
@@ -9680,6 +9694,7 @@ static void buildin_default_prefs (struct uae_prefs *p)
 	p->xsurf100_reset_busy_us = 0;
 	p->xsurf100_windows = 0;
 	p->xsurf100_log = false;
+	p->buserror_region_num = 0;
 #endif
 
 	p->prtname[0] = 0;
