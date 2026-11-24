@@ -29,6 +29,7 @@ BEHAVIORAL_TESTS=(
 	"test_relocatable_install_paths.sh"
 	"test_relative_paths.sh"
 	"test_buserror_region.sh"
+	"test_fpu_fcmp.sh"
 )
 
 behavioral_only=0
