@@ -1076,7 +1076,7 @@ static void fp_cmp(fpdata *a, fpdata *b)
 			else
 				v = 1.0;
 		} else if (a_inf && b_zero) {
-			if (!a_neg)
+			if (a_neg)
 				v = -1.0;
 			else
 				v = 1.0;
@@ -1097,6 +1097,19 @@ static void fp_cmp(fpdata *a, fpdata *b)
 		}
 	} else {
 		v = a->fp - b->fp;
+		// Equal infinities: the difference is NaN but they compare equal,
+		// negative infinities also set N.
+		if (isnan(v) && a->fp == b->fp) {
+			v = signbit(a->fp) ? -0.0 : 0.0;
+		} else if (v == 0) {
+			// Equal operands set Z; two zeros also take the destination's
+			// sign, so -0 compared with either zero sets N as well.
+			v = (a->fp == 0 && signbit(a->fp)) ? -0.0 : 0.0;
+		} else if (isinf(v)) {
+			// An infinite operand (or an overflowing difference) sets N or
+			// nothing, never I.
+			v = signbit(v) ? -1.0 : 1.0;
+		}
 		fp_clear_status();
 	}
 	a->fp = v;
