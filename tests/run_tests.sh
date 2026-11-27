@@ -31,6 +31,7 @@ BEHAVIORAL_TESTS=(
 	"test_buserror_region.sh"
 	"test_fpu_fcmp.sh"
 	"test_fpu_exten.sh"
+	"test_fpu_nan.sh"
 )
 
 behavioral_only=0
