@@ -27,6 +27,7 @@
 #include "newcpu.h"
 #include "fpp.h"
 #include "uae/attributes.h"
+#include "uae/likely.h"
 #include "uae/vm.h"
 #include "newcpu.h"
 
@@ -74,6 +75,9 @@ static struct float_status fs;
 static uae_u32 fpu_mode_control = 0;
 static int fpu_prec;
 static int temp_prec;
+// SNAN and OPERR of the current instruction, raised by the NaN code below
+// (the host FPU's own flags are not used)
+static uae_u32 nan_status;
 
 #if defined(CPU_i386) || defined(CPU_x86_64)
 
@@ -240,6 +244,7 @@ static void fp_get_status(uae_u32 *status)
     }
 	/* FIXME: how to detect SNAN? */
 #endif
+	*status |= nan_status;
 }
 
 static uae_u32 fp_get_support_flags(void)
@@ -252,7 +257,114 @@ static void fp_clear_status(void)
 #if 0
     feclearexcept (FE_ALL_EXCEPT);
 #endif
+	nan_status = 0;
 }
+
+/* NaNs. A host double keeps a NaN's sign and the top 52 bits of its
+ * fraction; the whole extended NaN is kept in fpx beside it, and is valid
+ * while the double is its image (nan_image()). NaN results are made here by
+ * the 68881/68882/68040/68060 rules, never taken from the host FPU: an
+ * operand's NaN, quieted, the destination's before the source's; a
+ * signalling operand sets SNAN; an invalid operation (inf - inf, 0 / 0,
+ * 0 * inf, sqrt(-1), ...) sets OPERR and gives the default NaN, positive
+ * with all fraction bits set. Ordinary values never get here. */
+
+#define NAN_QUIET_BIT 0x4000000000000000ULL // extended fraction bit 62
+
+static uae_u64 fp_bits(double v)
+{
+	uae_u64 u;
+	memcpy(&u, &v, sizeof u);
+	return u;
+}
+
+// The double image of an extended NaN: its sign and the top 52 fraction
+// bits. A fraction only in the low 11 bits keeps the lowest double bit set,
+// so that the double is still a (signalling) NaN.
+static uae_u64 nan_image(const floatx80 &x)
+{
+	uae_u64 f = (x.low & 0x7fffffffffffffffULL) >> 11;
+	if (!f)
+		f = 1;
+	return ((uae_u64)(x.high & 0x8000) << 48) | 0x7ff0000000000000ULL | f;
+}
+
+static bool nan_is_snan(const floatx80 &x)
+{
+	return !(x.low & NAN_QUIET_BIT);
+}
+
+static void fp_set_nan(fpdata *fpd, const floatx80 &x)
+{
+	const uae_u64 d = nan_image(x);
+	memcpy(&fpd->fp, &d, sizeof d);
+	fpd->fpx = x;
+}
+
+static void fp_set_default_nan(fpdata *fpd)
+{
+	floatx80 x;
+	x.high = 0x7fff;
+	x.low = ~0ULL;
+	fp_set_nan(fpd, x);
+}
+
+// The extended NaN that a NaN double stands for: fpx while the double is its
+// image. Else the double was made outside this file (the JIT FPU): the
+// host's default NaN (only the quiet bit set) is the default NaN, any other
+// keeps its sign and fraction.
+static floatx80 fp_get_nan(const fpdata *fpd)
+{
+	const uae_u64 d = fp_bits(fpd->fp);
+	floatx80 x = fpd->fpx;
+	if ((x.high & 0x7fff) == 0x7fff && (x.low << 1) && nan_image(x) == d)
+		return x;
+	if ((d & 0x000fffffffffffffULL) == 0x0008000000000000ULL) {
+		x.high = 0x7fff;
+		x.low = ~0ULL;
+		return x;
+	}
+	x.high = (uae_u16)(((d >> 48) & 0x8000) | 0x7fff);
+	x.low = 0x8000000000000000ULL | ((d & 0x000fffffffffffffULL) << 11);
+	return x;
+}
+
+// The NaN result of an operation (dst or src NULL when there is none) that
+// came out NaN. r may be dst or src.
+static NOINLINE void fp_make_nan(fpdata *r, const fpdata *dst, const fpdata *src)
+{
+	const bool dn = dst && isnan(dst->fp);
+	const bool sn = src && isnan(src->fp);
+	floatx80 d, s;
+	if (!dn && !sn) {
+		nan_status |= FPSR_OPERR;
+		fp_set_default_nan(r);
+		return;
+	}
+	if (dn)
+		d = fp_get_nan(dst);
+	if (sn)
+		s = fp_get_nan(src);
+	if ((dn && nan_is_snan(d)) || (sn && nan_is_snan(s)))
+		nan_status |= FPSR_SNAN;
+	floatx80 x = dn ? d : s;
+	x.low |= NAN_QUIET_BIT;
+	fp_set_nan(r, x);
+}
+
+// SNAN for a signalling NaN operand of FCMP or FTST, which store no result
+static NOINLINE void fp_signal_nan(const fpdata *fpd)
+{
+	if (isnan(fpd->fp) && nan_is_snan(fp_get_nan(fpd)))
+		nan_status |= FPSR_SNAN;
+}
+
+#define FP_NAN_OPERAND(a, b) do { \
+	if (unlikely(isnan((b)->fp))) { \
+		fp_make_nan(a, NULL, b); \
+		return; \
+	} \
+} while (0)
 
 /* Functions for detecting float type */
 static bool fp_is_init(fpdata *fpd)
@@ -261,11 +373,15 @@ static bool fp_is_init(fpdata *fpd)
 }
 static bool fp_is_snan(fpdata *fpd)
 {
-    return 0; /* FIXME: how to detect SNAN */
+	return isnan(fpd->fp) && nan_is_snan(fp_get_nan(fpd));
 }
 static bool fp_unset_snan(fpdata *fpd)
 {
-    /* FIXME: how to unset SNAN */
+	if (isnan(fpd->fp)) {
+		floatx80 x = fp_get_nan(fpd);
+		x.low |= NAN_QUIET_BIT;
+		fp_set_nan(fpd, x);
+	}
 	return 0;
 }
 static bool fp_is_nan(fpdata *fpd)
@@ -313,7 +429,15 @@ static void fp_to_single(fpdata *fpd, uae_u32 wrd1)
         float f;
         uae_u32 u;
     } val;
-    
+
+    if (unlikely((wrd1 & 0x7f800000) == 0x7f800000 && (wrd1 & 0x007fffff))) {
+        // NaN: the fraction left-justified, a signalling NaN kept signalling
+        floatx80 x;
+        x.high = (uae_u16)(((wrd1 >> 16) & 0x8000) | 0x7fff);
+        x.low = 0x8000000000000000ULL | ((uae_u64)(wrd1 & 0x007fffff) << 40);
+        fp_set_nan(fpd, x);
+        return;
+    }
     val.u = wrd1;
     fpd->fp = (fptype) val.f;
 }
@@ -334,7 +458,15 @@ static void fp_to_double(fpdata *fpd, uae_u32 wrd1, uae_u32 wrd2)
         double d;
         uae_u32 u[2];
     } val;
-    
+
+    if (unlikely((wrd1 & 0x7ff00000) == 0x7ff00000 && ((wrd1 & 0x000fffff) | wrd2))) {
+        // NaN: the fraction left-justified
+        floatx80 x;
+        x.high = (uae_u16)(((wrd1 >> 16) & 0x8000) | 0x7fff);
+        x.low = 0x8000000000000000ULL | ((((uae_u64)(wrd1 & 0x000fffff) << 32) | wrd2) << 11);
+        fp_set_nan(fpd, x);
+        return;
+    }
 #ifdef WORDS_BIGENDIAN
     val.u[0] = wrd1;
     val.u[1] = wrd2;
@@ -404,6 +536,15 @@ void fp_to_exten(fpdata *fpd, uae_u32 wrd1, uae_u32 wrd2, uae_u32 wrd3)
 static void fp_to_exten(fpdata *fpd, uae_u32 wrd1, uae_u32 wrd2, uae_u32 wrd3)
 #endif
 {
+	if (unlikely((wrd1 & 0x7fff0000) == 0x7fff0000 && ((wrd2 & 0x7fffffff) | wrd3))) {
+		// NaN: kept whole in fpx (a fraction of zero, without the explicit
+		// integer bit, is an infinity)
+		floatx80 x;
+		x.high = (uae_u16)(wrd1 >> 16);
+		x.low = ((uae_u64)wrd2 << 32) | wrd3;
+		fp_set_nan(fpd, x);
+		return;
+	}
 #if SOFTFLOAT_CONVERSIONS
 	if (!currprefs.cachesize || !currprefs.compfpu) {
 		floatx80 fx80;
@@ -423,12 +564,8 @@ static void fp_to_exten(fpdata *fpd, uae_u32 wrd1, uae_u32 wrd2, uae_u32 wrd3)
 			return;
 		}
 		if ((wrd1 & 0x7fff0000) == 0x7fff0000) {
-			// infinity if the fraction (without the explicit integer bit) is zero, else NaN
-			if ((wrd2 & 0x7fffffff) == 0 && wrd3 == 0) {
-				fpd->fp = copysign(INFINITY, (wrd1 & 0x80000000) ? -1.0 : 1.0);
-			} else {
-				fpd->fp = copysign(NAN, (wrd1 & 0x80000000) ? -1.0 : 1.0);
-			}
+			// infinity (NaNs were taken above)
+			fpd->fp = copysign(INFINITY, (wrd1 & 0x80000000) ? -1.0 : 1.0);
 			return;
 		}
 		frac = ((double)wrd2 + ((double)wrd3 / twoto32)) / 2147483648.0;
@@ -444,12 +581,8 @@ static void fp_to_exten(fpdata *fpd, uae_u32 wrd1, uae_u32 wrd2, uae_u32 wrd3)
 			return;
 		}
 		if ((wrd1 & 0x7fff0000) == 0x7fff0000) {
-			// infinity if the fraction (without the explicit integer bit) is zero, else NaN
-			if ((wrd2 & 0x7fffffff) == 0 && wrd3 == 0) {
-				fpd->fp = copysign(INFINITY, (wrd1 & 0x80000000) ? -1.0 : 1.0);
-			} else {
-				fpd->fp = copysign(NAN, (wrd1 & 0x80000000) ? -1.0 : 1.0);
-			}
+			// infinity (NaNs were taken above)
+			fpd->fp = copysign(INFINITY, (wrd1 & 0x80000000) ? -1.0 : 1.0);
 			return;
 		}
 		frac = ((double)wrd2 + ((double)wrd3 / twoto32)) / 2147483648.0;
@@ -461,6 +594,13 @@ static void fp_to_exten(fpdata *fpd, uae_u32 wrd1, uae_u32 wrd2, uae_u32 wrd3)
 }
 static void fp_from_exten(fpdata *fpd, uae_u32 *wrd1, uae_u32 *wrd2, uae_u32 *wrd3)
 {
+	if (unlikely(fp_is_nan(fpd))) {
+		const floatx80 x = fp_get_nan(fpd);
+		*wrd1 = (uae_u32)x.high << 16;
+		*wrd2 = (uae_u32)(x.low >> 32);
+		*wrd3 = (uae_u32)x.low;
+		return;
+	}
 #if SOFTFLOAT_CONVERSIONS
 	if (!currprefs.cachesize || !currprefs.compfpu) {
 		uae_u32 w1, w2;
@@ -478,11 +618,6 @@ static void fp_from_exten(fpdata *fpd, uae_u32 *wrd1, uae_u32 *wrd2, uae_u32 *wr
 			*wrd1 = signbit(fpd->fp) ? 0x80000000 : 0;
 			*wrd2 = 0;
 			*wrd3 = 0;
-			return;
-		} else if (fp_is_nan(fpd)) {
-			*wrd1 = (signbit(fpd->fp) ? 0x80000000 : 0) | 0x7fff0000;
-			*wrd2 = 0xffffffff;
-			*wrd3 = 0xffffffff;
 			return;
 		} else if (fp_is_infinity(fpd)) {
 			*wrd1 = (signbit(fpd->fp) ? 0x80000000 : 0) | 0x7fff0000;
@@ -518,12 +653,7 @@ static void fp_from_exten(fpdata *fpd, uae_u32 *wrd1, uae_u32 *wrd2, uae_u32 *wr
 		*wrd3 = 0;
 		return;
 	}
-	else if (fp_is_nan(fpd)) {
-		*wrd1 = (signbit(fpd->fp) ? 0x80000000 : 0) | 0x7fff0000;
-		*wrd2 = 0xffffffff;
-		*wrd3 = 0xffffffff;
-		return;
-	} else if (fp_is_infinity(fpd)) {
+	else if (fp_is_infinity(fpd)) {
 		*wrd1 = (signbit(fpd->fp) ? 0x80000000 : 0) | 0x7fff0000;
 		*wrd2 = 0;
 		*wrd3 = 0;
@@ -768,8 +898,20 @@ static void fp_reset_normal_prec(void)
 
 /* Arithmetic functions */
 
+// A libm result from an operand that is not a NaN: NaN for an invalid
+// operation
+static void fp_libm_result(fpdata *a)
+{
+	if (unlikely(isnan(a->fp))) {
+		fp_make_nan(a, NULL, NULL);
+		return;
+	}
+	fp_round(a);
+}
+
 static void fp_move(fpdata *a, fpdata *b, int prec)
 {
+	FP_NAN_OPERAND(a, b);
 	fp_set_prec(prec);
 	a->fp = b->fp;
 	fp_reset_prec(a);
@@ -777,6 +919,7 @@ static void fp_move(fpdata *a, fpdata *b, int prec)
 
 static void fp_int(fpdata *a, fpdata *b)
 {
+	FP_NAN_OPERAND(a, b);
 	fptype bb = b->fp;
 #if USE_HOST_ROUNDING
 	a->fp = rintl(bb);
@@ -804,6 +947,11 @@ static void fp_int(fpdata *a, fpdata *b)
 static void fp_getexp(fpdata *a, fpdata *b)
 {
     int expon;
+	FP_NAN_OPERAND(a, b);
+	if (isinf(b->fp)) {
+		fp_make_nan(a, NULL, NULL);
+		return;
+	}
 	fp_normal_prec();
 	frexpl(b->fp, &expon);
 	a->fp = (fptype)expon - 1;
@@ -812,19 +960,33 @@ static void fp_getexp(fpdata *a, fpdata *b)
 static void fp_getman(fpdata *a, fpdata *b)
 {
     int expon;
+	FP_NAN_OPERAND(a, b);
+	if (isinf(b->fp)) {
+		fp_make_nan(a, NULL, NULL);
+		return;
+	}
 	fp_normal_prec();
 	a->fp = frexpl(b->fp, &expon) * 2.0;
 	fp_reset_normal_prec();
 }
 static void fp_div(fpdata *a, fpdata *b, int prec)
 {
+	const fptype v = a->fp / b->fp;
+	if (unlikely(isnan(v))) {
+		fp_make_nan(a, a, b);
+		return;
+	}
 	fp_set_prec(prec);
-	a->fp = a->fp / b->fp;
+	a->fp = v;
 	fp_reset_prec(a);
 }
 static void fp_mod(fpdata *a, fpdata *b, uae_u64 *q, uae_u8 *s)
 {
     fptype quot;
+	if (unlikely(isnan(a->fp) || isnan(b->fp))) {
+		fp_make_nan(a, a, b);
+		return;
+	}
 #if USE_HOST_ROUNDING
     quot = truncl(a->fp / b->fp);
 #else
@@ -838,12 +1000,21 @@ static void fp_mod(fpdata *a, fpdata *b, uae_u64 *q, uae_u8 *s)
     }
     *q = (uae_u64)quot;
     a->fp = fmodl(a->fp, b->fp);
+	if (unlikely(isnan(a->fp))) {
+		// infinite dividend or zero divisor
+		fp_make_nan(a, NULL, NULL);
+		return;
+	}
 	fp_round(a);
 }
 
 static void fp_rem(fpdata *a, fpdata *b, uae_u64 *q, uae_u8 *s)
 {
     fptype quot;
+	if (unlikely(isnan(a->fp) || isnan(b->fp))) {
+		fp_make_nan(a, a, b);
+		return;
+	}
 #if USE_HOST_ROUNDING
     quot = roundl(a->fp / b->fp);
 #else
@@ -857,11 +1028,24 @@ static void fp_rem(fpdata *a, fpdata *b, uae_u64 *q, uae_u8 *s)
     }
     *q = (uae_u64)quot;
     a->fp = remainderl(a->fp, b->fp);
+	if (unlikely(isnan(a->fp))) {
+		// infinite dividend or zero divisor
+		fp_make_nan(a, NULL, NULL);
+		return;
+	}
 	fp_round(a);
 }
 
 static void fp_scale(fpdata *a, fpdata *b)
 {
+	if (unlikely(isnan(a->fp) || isnan(b->fp))) {
+		fp_make_nan(a, a, b);
+		return;
+	}
+	if (isinf(b->fp)) {
+		fp_make_nan(a, NULL, NULL);
+		return;
+	}
 	fp_normal_prec();
 	a->fp = ldexpl(a->fp, (int)b->fp);
 	fp_reset_normal_prec();
@@ -870,13 +1054,15 @@ static void fp_scale(fpdata *a, fpdata *b)
 
 static void fp_sinh(fpdata *a, fpdata *b)
 {
+	FP_NAN_OPERAND(a, b);
 	fp_normal_prec();
 	a->fp = sinhl(b->fp);
 	fp_reset_normal_prec();
-	fp_round(a);
+	fp_libm_result(a);
 }
 static void fp_intrz(fpdata *a, fpdata *b)
 {
+	FP_NAN_OPERAND(a, b);
 #if USE_HOST_ROUNDING
     a->fp = truncl(b->fp);
 #else
@@ -886,167 +1072,211 @@ static void fp_intrz(fpdata *a, fpdata *b)
 }
 static void fp_sqrt(fpdata *a, fpdata *b, int prec)
 {
+	const fptype v = sqrtl(b->fp);
+	if (unlikely(isnan(v))) {
+		fp_make_nan(a, NULL, b);
+		return;
+	}
 	fp_set_prec(prec);
-	a->fp = sqrtl(b->fp);
+	a->fp = v;
 	fp_reset_prec(a);
 }
 static void fp_lognp1(fpdata *a, fpdata *b)
 {
+	FP_NAN_OPERAND(a, b);
 	fp_normal_prec();
 	a->fp = log1pl(b->fp);
 	fp_reset_normal_prec();
-	fp_round(a);
+	fp_libm_result(a);
 }
 static void fp_etoxm1(fpdata *a, fpdata *b)
 {
+	FP_NAN_OPERAND(a, b);
 	fp_normal_prec();
 	a->fp = expm1l(b->fp);
 	fp_reset_normal_prec();
-	fp_round(a);
+	fp_libm_result(a);
 }
 static void fp_tanh(fpdata *a, fpdata *b)
 {
+	FP_NAN_OPERAND(a, b);
 	fp_normal_prec();
 	a->fp = tanhl(b->fp);
 	fp_reset_normal_prec();
-	fp_round(a);
+	fp_libm_result(a);
 }
 static void fp_atan(fpdata *a, fpdata *b)
 {
+	FP_NAN_OPERAND(a, b);
 	fp_normal_prec();
 	a->fp = atanl(b->fp);
 	fp_reset_normal_prec();
-	fp_round(a);
+	fp_libm_result(a);
 }
 static void fp_atanh(fpdata *a, fpdata *b)
 {
+	FP_NAN_OPERAND(a, b);
 	fp_normal_prec();
 	a->fp = atanhl(b->fp);
 	fp_reset_normal_prec();
-	fp_round(a);
+	fp_libm_result(a);
 }
 static void fp_sin(fpdata *a, fpdata *b)
 {
+	FP_NAN_OPERAND(a, b);
 	fp_normal_prec();
 	a->fp = sinl(b->fp);
 	fp_reset_normal_prec();
-	fp_round(a);
+	fp_libm_result(a);
 }
 static void fp_asin(fpdata *a, fpdata *b)
 {
+	FP_NAN_OPERAND(a, b);
 	fp_normal_prec();
 	a->fp = asinl(b->fp);
 	fp_reset_normal_prec();
-	fp_round(a);
+	fp_libm_result(a);
 }
 static void fp_tan(fpdata *a, fpdata *b)
 {
+	FP_NAN_OPERAND(a, b);
 	fp_normal_prec();
 	a->fp = tanl(b->fp);
 	fp_reset_normal_prec();
-	fp_round(a);
+	fp_libm_result(a);
 }
 static void fp_etox(fpdata *a, fpdata *b)
 {
+	FP_NAN_OPERAND(a, b);
 	fp_normal_prec();
 	a->fp = expl(b->fp);
 	fp_reset_normal_prec();
-	fp_round(a);
+	fp_libm_result(a);
 }
 static void fp_twotox(fpdata *a, fpdata *b)
 {
+	FP_NAN_OPERAND(a, b);
 	fp_normal_prec();
 	a->fp = powl(2.0, b->fp);
 	fp_reset_normal_prec();
-	fp_round(a);
+	fp_libm_result(a);
 }
 static void fp_tentox(fpdata *a, fpdata *b)
 {
+	FP_NAN_OPERAND(a, b);
 	fp_normal_prec();
 	a->fp = powl(10.0, b->fp);
 	fp_reset_normal_prec();
-	fp_round(a);
+	fp_libm_result(a);
 }
 static void fp_logn(fpdata *a, fpdata *b)
 {
+	FP_NAN_OPERAND(a, b);
 	fp_normal_prec();
 	a->fp = logl(b->fp);
 	fp_reset_normal_prec();
-	fp_round(a);
+	fp_libm_result(a);
 }
 static void fp_log10(fpdata *a, fpdata *b)
 {
+	FP_NAN_OPERAND(a, b);
 	fp_normal_prec();
 	a->fp = log10l(b->fp);
 	fp_reset_normal_prec();
-	fp_round(a);
+	fp_libm_result(a);
 }
 static void fp_log2(fpdata *a, fpdata *b)
 {
+	FP_NAN_OPERAND(a, b);
 	fp_normal_prec();
 	a->fp = log2l(b->fp);
 	fp_reset_normal_prec();
-	fp_round(a);
+	fp_libm_result(a);
 }
 static void fp_abs(fpdata *a, fpdata *b, int prec)
 {
+	FP_NAN_OPERAND(a, b);
 	fp_set_prec(prec);
 	a->fp = fabsl(b->fp);
 	fp_reset_prec(a);
 }
 static void fp_cosh(fpdata *a, fpdata *b)
 {
+	FP_NAN_OPERAND(a, b);
 	fp_normal_prec();
 	a->fp = coshl(b->fp);
 	fp_reset_normal_prec();
-	fp_round(a);
+	fp_libm_result(a);
 }
 static void fp_neg(fpdata *a, fpdata *b, int prec)
 {
+	FP_NAN_OPERAND(a, b);
 	fp_set_prec(prec);
 	a->fp = -b->fp;
 	fp_reset_prec(a);
 }
 static void fp_acos(fpdata *a, fpdata *b)
 {
+	FP_NAN_OPERAND(a, b);
 	fp_normal_prec();
 	a->fp = acosl(b->fp);
 	fp_reset_normal_prec();
-	fp_round(a);
+	fp_libm_result(a);
 }
 static void fp_cos(fpdata *a, fpdata *b)
 {
+	FP_NAN_OPERAND(a, b);
 	fp_normal_prec();
 	a->fp = cosl(b->fp);
 	fp_reset_normal_prec();
-	fp_round(a);
+	fp_libm_result(a);
 }
 static void fp_sincos(fpdata *a, fpdata *b, fpdata *c)
 {
+	if (unlikely(isnan(b->fp))) {
+		fp_make_nan(c, NULL, b);
+		fp_make_nan(a, NULL, b);
+		return;
+	}
 	fp_normal_prec();
 	c->fp = cosl(b->fp);
 	a->fp = sinl(b->fp);
 	fp_reset_normal_prec();
-	fp_round(a);
-	fp_round(c);
+	fp_libm_result(a);
+	fp_libm_result(c);
 }
 
 static void fp_sub(fpdata *a, fpdata *b, int prec)
 {
+	const fptype v = a->fp - b->fp;
+	if (unlikely(isnan(v))) {
+		fp_make_nan(a, a, b);
+		return;
+	}
 	fp_set_prec(prec);
-	a->fp = a->fp - b->fp;
+	a->fp = v;
 	fp_reset_prec(a);
 }
 static void fp_add(fpdata *a, fpdata *b, int prec)
 {
+	const fptype v = a->fp + b->fp;
+	if (unlikely(isnan(v))) {
+		fp_make_nan(a, a, b);
+		return;
+	}
 	fp_set_prec(prec);
-	a->fp = a->fp + b->fp;
+	a->fp = v;
 	fp_reset_prec(a);
 }
 static void fp_mul(fpdata *a, fpdata *b, int prec)
 {
+	const fptype v = a->fp * b->fp;
+	if (unlikely(isnan(v))) {
+		fp_make_nan(a, a, b);
+		return;
+	}
 	fp_set_prec(prec);
-	a->fp = a->fp * b->fp;
+	a->fp = v;
 	fp_reset_prec(a);
 }
 static void fp_sglmul(fpdata *a, fpdata *b)
@@ -1056,6 +1286,10 @@ static void fp_sglmul(fpdata *a, fpdata *b)
     int expon;
     /* FIXME: truncate mantissa of a and b to single precision */
     z = a->fp * b->fp;
+	if (unlikely(isnan(z))) {
+		fp_make_nan(a, a, b);
+		return;
+	}
 
     mant = (float)(frexpl(z, &expon) * 2.0);
     a->fp = ldexpl((fptype)mant, expon - 1);
@@ -1066,6 +1300,10 @@ static void fp_sgldiv(fpdata *a, fpdata *b)
     float mant;
     int expon;
     z = a->fp / b->fp;
+	if (unlikely(isnan(z))) {
+		fp_make_nan(a, a, b);
+		return;
+	}
     
     mant = (float)(frexpl(z, &expon) * 2.0);
     a->fp = ldexpl((fptype)mant, expon - 1);
@@ -1077,6 +1315,7 @@ static void fp_normalize(fpdata *a)
 
 static void fp_cmp(fpdata *a, fpdata *b)
 {
+	const fptype d = a->fp;
 	fptype v = 1.0;
 	if (currprefs.fpu_strict) {
 		fp_is_init(a);
@@ -1140,11 +1379,19 @@ static void fp_cmp(fpdata *a, fpdata *b)
 		}
 		fp_clear_status();
 	}
+	if (unlikely(isnan(d) || isnan(b->fp))) {
+		fpdata dst = *a;
+		dst.fp = d;
+		fp_signal_nan(&dst);
+		fp_signal_nan(b);
+	}
 	a->fp = v;
 }
 
 static void fp_tst(fpdata *a, fpdata *b)
 {
+	if (unlikely(isnan(b->fp)))
+		fp_signal_nan(b);
 	a->fp = b->fp;
 }
 

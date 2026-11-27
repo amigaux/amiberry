@@ -17,12 +17,13 @@ The softfloat runs are checked against the MC68881/MC68882 behaviour:
 FMOVE.X keeps the value and the NaN payload, a signalling NaN is loaded
 quiet (fraction bit 62 set) with SNAN and IOP, FMOVEM.X moves the 96 bits
 untouched and leaves the FPSR alone, an infinity is stored with a zero
-fraction. The native code keeps values in host doubles, so it is checked
-against what a double can hold: a NaN keeps its sign but not its payload
-(stored as fraction all ones), a signalling NaN is not detected, an extended
-denormal is below the double range and becomes zero, pi is rounded to 53
-bits, FMOVEM.X converts like FMOVE.X. Infinities, zeros, NaN-ness, signs and
-the condition codes must be exact in every run.
+fraction. The native code keeps values in host doubles and NaNs whole beside
+them, so its NaNs are checked against the same MC68881/MC68882 behaviour
+(a NaN loaded as a double gets its explicit integer bit set), and the rest
+against what a double can hold: an extended denormal is below the double
+range and becomes zero, pi is rounded to 53 bits, FMOVEM.X of a number
+converts like FMOVE.X. Infinities, zeros, NaN-ness, signs and the condition
+codes must be exact in every run.
 With AMIBERRY_BASELINE_BIN set, the cases whose results differ from that
 binary's are listed (informational).
 
@@ -69,9 +70,10 @@ X_OPS = [
     ("+inf (integer bit set)", (0x7fff0000, 0x80000000, 0x00000000),
      (0x7fff0000, 0x80000000, 0x00000000), INF, CC_I, CC_I),
     ("quiet NaN c1234567 89abcdef", (0x7fff0000, 0xc1234567, 0x89abcdef),
-     (0x7fff0000, 0xc1234567, 0x89abcdef), DNAN, CC_NAN, CC_NAN),
+     (0x7fff0000, 0xc1234567, 0x89abcdef), (0x7fff0000, 0xc1234567, 0x89abcdef), CC_NAN, CC_NAN),
     ("signalling NaN a1234567 89abcdef", (0x7fff0000, 0xa1234567, 0x89abcdef),
-     (0x7fff0000, 0xe1234567, 0x89abcdef), DNAN, CC_NAN | EX_SNAN | AE_IOP, CC_NAN),
+     (0x7fff0000, 0xe1234567, 0x89abcdef), (0x7fff0000, 0xe1234567, 0x89abcdef),
+     CC_NAN | EX_SNAN | AE_IOP, CC_NAN | EX_SNAN | AE_IOP),
     ("NaN ffffffff ffffffff", DNAN, DNAN, DNAN, CC_NAN, CC_NAN),
     ("-NaN ffffffff ffffffff", NDNAN, NDNAN, NDNAN, CC_N | CC_NAN, CC_N | CC_NAN),
     ("+0", ZERO, ZERO, ZERO, CC_Z, CC_Z),
@@ -89,8 +91,8 @@ X_OPS = [
 D_OPS = [
     ("+inf", INF, INF, CC_I),
     ("-inf", NINF, NINF, CC_N | CC_I),
-    ("NaN", (0x7fff0000, 0x7fffffff, 0xfffff800), DNAN, CC_NAN),
-    ("-NaN", (0xffff0000, 0x7fffffff, 0xfffff800), NDNAN, CC_N | CC_NAN),
+    ("NaN", (0x7fff0000, 0x7fffffff, 0xfffff800), (0x7fff0000, 0xffffffff, 0xfffff800), CC_NAN),
+    ("-NaN", (0xffff0000, 0x7fffffff, 0xfffff800), (0xffff0000, 0xffffffff, 0xfffff800), CC_N | CC_NAN),
     ("+0", ZERO, ZERO, CC_Z),
     ("-0", NZERO, NZERO, CC_N | CC_Z),
     ("-1.5", (0xbfff0000, 0xc0000000, 0x00000000), (0xbfff0000, 0xc0000000, 0x00000000), CC_N),
@@ -152,7 +154,8 @@ def expected(block, n, native):
             "fpsr": fpsr_nat if native else fpsr_ext,
             "fmove": nat if native else ext,
             "fpsr.m": 0,
-            "fmovem": nat if native else mem,
+            # FMOVEM.X moves a NaN's 96 bits untouched in the native code too
+            "fmovem": nat if native and not is_nan(mem) else mem,
         }
     _, ext, nat, fpsr = D_OPS[n]
     return {"fpsr": fpsr, "fmove": nat if native else ext, "fpsr.m": 0, "fmovem": nat if native else ext}
@@ -173,6 +176,10 @@ def fmt(v):
 def case_name(block, n, field):
     ops = X_OPS if block == "x" else D_OPS
     return f"{ops[n][0]}: {FIELD_NAMES[block][field]}"
+
+
+def is_nan(v):
+    return (v[0] & 0x7fff0000) == 0x7fff0000 and bool((v[1] & 0x7fffffff) | v[2])
 
 
 def dont_care_integer_bit(v):
