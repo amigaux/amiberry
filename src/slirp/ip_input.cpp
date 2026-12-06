@@ -236,6 +236,14 @@ bad:
 	return;
 }
 
+/*
+ * The reassembly links of a queue header (struct ipq) and of its fragments (struct
+ * ipasfrag) are the same struct qlink, written through struct ipasfrag pointers in
+ * ip_enq()/ip_deq(). Read and write the header's links through struct qlink too, so
+ * that type-based alias analysis cannot treat the two kinds of access as unrelated.
+ */
+#define FRAG_LINK(fp) ((struct qlink *)(void *)(fp))
+
 #define iptofrag(P) ((struct ipasfrag *)(((char*)(P)) - sizeof(struct qlink)))
 #define fragtoip(P) ((struct ip*)(((char*)(P)) + sizeof(struct qlink)))
 
@@ -276,7 +284,7 @@ struct ip *ip_reass(struct ip *ip, struct ipq *fp)
 	  fp->ipq_ttl = IPFRAGTTL;
 	  fp->ipq_p = ip->ip_p;
 	  fp->ipq_id = ip->ip_id;
-	  fp->frag_link.next = fp->frag_link.prev = &fp->frag_link;
+	  FRAG_LINK(fp)->next = FRAG_LINK(fp)->prev = &fp->frag_link;
 	  fp->ipq_src = ip->ip_src;
 	  fp->ipq_dst = ip->ip_dst;
 	  q = (struct ipasfrag *)fp;
@@ -286,7 +294,7 @@ struct ip *ip_reass(struct ip *ip, struct ipq *fp)
 	/*
 	 * Find a segment which begins after this one does.
 	 */
-	for (q = (struct ipasfrag*)fp->frag_link.next; q != (struct ipasfrag *)&fp->frag_link; q = (struct ipasfrag*)(q->ipf_next)) {
+	for (q = (struct ipasfrag*)FRAG_LINK(fp)->next; q != (struct ipasfrag *)&fp->frag_link; q = (struct ipasfrag*)(q->ipf_next)) {
 		if (q->ipf_off > ip->ip_off)
 			break;
 	}
@@ -333,7 +341,7 @@ insert:
 	 */
 	ip_enq(iptofrag(ip), (struct ipasfrag*)(q->ipf_prev));
 	next = 0;
-	for (q = (struct ipasfrag*)(fp->frag_link.next); q != (struct ipasfrag*)&fp->frag_link; q = (struct ipasfrag*)(q->ipf_next)) {
+	for (q = (struct ipasfrag*)(FRAG_LINK(fp)->next); q != (struct ipasfrag*)&fp->frag_link; q = (struct ipasfrag*)(q->ipf_next)) {
 		if (q->ipf_off != next)
 			return 0;
 		next += q->ipf_len;
@@ -344,7 +352,7 @@ insert:
 	/*
 	 * Reassembly is complete; concatenate fragments.
 	 */
-	q = (struct ipasfrag*)(fp->frag_link.next);
+	q = (struct ipasfrag*)(FRAG_LINK(fp)->next);
 	m = dtom(q);
 
 	q = (struct ipasfrag *) q->ipf_next;
@@ -360,7 +368,7 @@ insert:
 	 * dequeue and discard fragment reassembly header.
 	 * Make header visible.
 	 */
-	q = (struct ipasfrag*)(fp->frag_link.next);
+	q = (struct ipasfrag*)(FRAG_LINK(fp)->next);
 
 	/*
 	 * If the fragments concatenated to an mbuf that's
@@ -404,7 +412,7 @@ void ip_freef(struct ipq *fp)
 {
 	struct ipasfrag *q, *p;
 
-	for (q = (struct ipasfrag*)(fp->frag_link.next); q != (struct ipasfrag*)&fp->frag_link; q = p) {
+	for (q = (struct ipasfrag*)(FRAG_LINK(fp)->next); q != (struct ipasfrag*)&fp->frag_link; q = p) {
 		p = (struct ipasfrag*)(q->ipf_next);
 		ip_deq(q);
 		m_freem(dtom(q));
