@@ -1190,6 +1190,10 @@ static int hdf_write_2(struct hardfiledata *hfd, const void *buffer, uae_u64 off
 	if (hfd->handle_valid == HDF_HANDLE_LINUX)
 	{
 		outlen = fwrite(hfd->cache, 1, len, hfd->handle->h);
+		// Hand the data to the OS now: a completed write must not wait in
+		// the stdio buffer, where it is lost if the process is killed.
+		if (fflush(hfd->handle->h) != 0)
+			outlen = 0;
 		const auto* const name = hfd->emptyname == nullptr ? _T("<unknown>") : hfd->emptyname;
 		if (offset == 0)
 		{
@@ -1254,7 +1258,7 @@ int hdf_resize_target(struct hardfiledata* hfd, uae_u64 newsize)
 		write_log("hdf_resize_target: fseek failed errno %d\n", errno);
 		return 0;
 	}
-	if (fwrite("", 1, 1, hfd->handle->h) != 1) {
+	if (fwrite("", 1, 1, hfd->handle->h) != 1 || fflush(hfd->handle->h) != 0) {
 		write_log("hdf_resize_target: failed to write byte at position "
 			"%lld errno %d\n", newsize - 1, errno);
 		return 0;
