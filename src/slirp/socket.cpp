@@ -285,7 +285,7 @@ int sosendoob(struct socket *so)
 	
 	if (sb->sb_rptr < sb->sb_wptr) {
 		/* We can send it directly */
-		n = send(so->s, sb->sb_rptr, urgc, (MSG_OOB)); /* |MSG_DONTWAIT)); */
+		n = send(so->s, sb->sb_rptr, urgc, MSG_OOB | SLIRP_MSG_NOSIGNAL); /* |MSG_DONTWAIT)); */
 	} else {
 		/* 
 		 * Since there's no sendv or sendtov like writev,
@@ -302,7 +302,7 @@ int sosendoob(struct socket *so)
 			memcpy((buff + len), sb->sb_data, n);
 			len += n;
 		}
-		n = send(so->s, buff, len, (MSG_OOB)); /* |MSG_DONTWAIT)); */
+		n = send(so->s, buff, len, MSG_OOB | SLIRP_MSG_NOSIGNAL); /* |MSG_DONTWAIT)); */
 #ifdef DEBUG
 		if (n != len)
 		   DEBUG_ERROR(("Didn't send all data urgently XXXXX\n"));
@@ -388,7 +388,7 @@ int sowrite(struct socket *so)
 	
 	DEBUG_MISC(("  ... wrote nn = %d bytes\n", nn));
 #else
-	nn = send(so->s, iov[0].iov_base, (int)iov[0].iov_len,0);
+	nn = send(so->s, iov[0].iov_base, (int)iov[0].iov_len, SLIRP_MSG_NOSIGNAL);
 #endif
 	/* This should never happen, but people tell me it does *shrug* */
 	if (nn < 0) {
@@ -408,7 +408,7 @@ int sowrite(struct socket *so)
 #ifndef HAVE_READV
 	if (n == 2 && nn == iov[0].iov_len) {
             int ret;
-            ret = send(so->s, iov[1].iov_base, (int)iov[1].iov_len,0);
+            ret = send(so->s, iov[1].iov_base, (int)iov[1].iov_len, SLIRP_MSG_NOSIGNAL);
             if (ret > 0)
                 nn += ret;
         }
@@ -752,3 +752,18 @@ void sofwdrain(struct socket *so)
 		sofcantsendmore(so);
 }
 
+/*
+ * Make a host TCP socket report a vanished peer to send() as EPIPE instead
+ * of raising SIGPIPE, on platforms that have no MSG_NOSIGNAL flag but the
+ * SO_NOSIGPIPE socket option (macOS). Elsewhere SLIRP_MSG_NOSIGNAL on each
+ * send() does this and the call is a no-op.
+ */
+void so_nosigpipe(SLIRP_SOCKET s)
+{
+#ifdef SO_NOSIGPIPE
+	int opt = 1;
+	setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, (char *)&opt, sizeof(opt));
+#else
+	(void)s;
+#endif
+}

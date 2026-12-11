@@ -73,6 +73,20 @@ struct socket {
 
 extern struct socket tcb;
 
+/*
+ * A host peer that has gone away must come back from send() as an error
+ * (EPIPE/ECONNRESET), which tears the connection down, and never as
+ * SIGPIPE, which ends the process. Every send() on a host socket passes
+ * SLIRP_MSG_NOSIGNAL; where the platform has no MSG_NOSIGNAL, the host
+ * TCP sockets get SO_NOSIGPIPE from so_nosigpipe() instead (macOS).
+ * Windows has no SIGPIPE.
+ */
+#ifdef MSG_NOSIGNAL
+#define SLIRP_MSG_NOSIGNAL MSG_NOSIGNAL
+#else
+#define SLIRP_MSG_NOSIGNAL 0
+#endif
+
 
 #if defined(DECLARE_IOVEC) && !defined(HAVE_READV)
 struct iovec {
@@ -100,5 +114,6 @@ void sofcantrcvmore(struct  socket *);
 void sofcantsendmore(struct socket *);
 void soisfdisconnected(struct socket *);
 void sofwdrain(struct socket *);
+void so_nosigpipe(SLIRP_SOCKET);
 
 #endif /* _SOCKET_H_ */
