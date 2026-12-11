@@ -32,6 +32,7 @@ BEHAVIORAL_TESTS=(
 	"test_fpu_fcmp.sh"
 	"test_fpu_exten.sh"
 	"test_fpu_nan.sh"
+	"test_cpu_cache040.sh"
 )
 
 behavioral_only=0
