@@ -109,7 +109,7 @@ cycle_exact=false
 
 explicitly, with a DO-NOT-REMOVE comment naming the trap. The three hand-written
 Amix configs in this checkout's gitignored `testdata/` — `z3660-test.uae`,
-`z3660-a4000.uae` and `.amiberry-amix.z3660-test.uae` — now carry it. Because
+`z3660-a4000.uae` and a third hand-written config — now carry it. Because
 `testdata/` is gitignored, those fixes do not survive a `git clean`; this doc is
 the durable artifact, and re-applying the key is the first thing to do when
 regenerating them.
@@ -118,14 +118,12 @@ None of this is an emulator defect to fix here. Changing `default_prefs()` would
 be an upstream-facing behaviour change affecting every user, and is a separate
 decision.
 
-## Where the evidence is
+## The evidence
 
-The single-variable ablation that identified the key — 10 boots, same image and
+The key was identified by a single-variable ablation: 10 boots, same image and
 same kernel throughout, including the run that added `cycle_exact=false` to the
-hand-written config **and nothing else** and reached multiuser — is
-`docs/piscsi-rig.md` §3 in the amix-kerntools repository (commit `c1cd679`). The
-same commit corrects two earlier runs in `docs/kernel-52550-hang.md` §5.3 that
-were explained by this key.
+hand-written config **and nothing else** and reached multiuser. The same work
+found that two earlier runs were explained by this key as well.
 
 Sibling trap in the same configs, from the same rig: sizing the guest's RAM
 window — [`z3660-amix-guest-ram.md`](z3660-amix-guest-ram.md).

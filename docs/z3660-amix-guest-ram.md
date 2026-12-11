@@ -65,6 +65,5 @@ The same cap applies to any other knob that hands the guest memory, not just
 `debugmem_size` — `z3mem_size` reaches the ceiling faster, since a Zorro III
 fastmem board *is* AutoConfig RAM and is counted directly from the memory list.
 
-Full analysis, including the disassembly and the six-run ablation that
-identified the mechanism: `docs/kernel-52550-hang.md` in the amix-kerntools
-repository.
+The mechanism was identified from a disassembly of the failing path and a
+six-run ablation; the reasoning above is their summary.

@@ -78,9 +78,10 @@ What is left to record is the opcode word and the operand accesses — a handful
 The sibling emulator is a UAE-derived 68030 PMMU that boots Amiga Unix on real
 hardware, and states its own provenance as this codebase's v5.6.0 core (= WinUAE
 4.4.0). Its thirteen MMU commits are therefore directly comparable. The dominant
-finding is structural: that port had **stripped the format-`$B` frame builder down to
-storing zeros**, and most of its campaign was putting upstream back. Those are not
-defects here — this tree still has the upstream code.
+observation is structural: in the version of that port we compared, the format-`$B`
+frame builder stored zeros in fields where upstream stores internal state, and most of
+its MMU commits bring upstream's behaviour back. Those are not defects here — this tree
+still has the upstream code.
 
 | # | sibling fix | what it restored/changed | here? | evidence |
 |---|---|---|---|---|
@@ -165,9 +166,9 @@ Two compiler proofs, either sufficient on its own:
   `m68k_getpc()` and its store — 1276 → 1260 bytes, with no other symbol's size or
   content moved.
 
-Both assignments were landed on `d245-writelog` and then taken out again: `5e9cc51`
-added the re-sample and `a742a14` carried the RTE-side store; two corrective commits
-remove them, with the reasoning in their messages.
+Both assignments were landed on the investigation branch (not published) and then
+taken out again: one commit added the re-sample, another carried the RTE-side store,
+and two corrective commits removed them.
 
 Why the sibling's finding was real anyway — this is the part worth keeping. That port
 states its provenance as this codebase's v5.6.0 core, i.e. **WinUAE 4.4.0**, and it
@@ -278,7 +279,7 @@ not execute here. Defect C was confirmed to exist in both variants
 bench runs. A was afterwards shown to be no defect in either (§A); B's fix is
 deliberately not applied to the `mmu030c` twin.
 
-## The plan for 1.1d
+## The plan
 
 Ordered so that the cheapest disconfirming evidence comes first.
 
@@ -308,7 +309,7 @@ Ordered so that the cheapest disconfirming evidence comes first.
    unconditionally, or make the overflow a hard stop rather than a silent write). Doing
    it earlier would mask the high-water-mark measurement from step 1.
 
-## What 1.1d measured
+## What was measured
 
 Steps 1–4 were carried out on 2026-07-25. The counters are `AMIBERRY_D245_MMUSTATS`
 (`src/d245_mmustats.cpp`); the workload is the standard D245 relink at 8 MB against

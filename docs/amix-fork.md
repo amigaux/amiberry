@@ -158,8 +158,11 @@ carrying a patch:
 * **The a2065 hsync receive poll.** Merged upstream on 2026-07-08 as `9890eec`
   (PR #2153). The only local `a2065` change left is the TX log gating above.
 * **The 68030 MMU fault-resume fixes.** Found here, fixed upstream on 2026-07-26
-  as `e1fc1c7` and `135c94d`, both in `v8.3.0`. This tree carries no local MMU
-  patch; the notes above are the investigation, not a patch set.
+  as `e1fc1c7` and `135c94d`, both in `v8.3.0`; the D245 notes above are the
+  investigation, not a patch set. Since then this tree carries two later MMU
+  patches of its own: `1621e26` (undo the RTE fixup on the A7 the resumed
+  instruction used), merged upstream as #2622 (`94ec8e8`), and `6cb3876` (undo
+  the register fixups of a held back prefetch fault), open upstream as #2823.
 
 ## History
 

@@ -3,7 +3,7 @@
 The D245 fix changed how the 68030 MMU resumes a faulted instruction — masking
 the frame word that packs `wb3_status` beside `mmu030_state[2]`, written up in
 [`d245-fixup-defect.md`](d245-fixup-defect.md). The run below measured the form
-landed on the investigation branch as `5291157`; this branch carries upstream's
+landed on the investigation branch (not published); this branch carries upstream's
 byte-identical form instead (`e1fc1c7`, `cpummu30.cpp:2999`).
 
 That is not a peripheral code path: every guest memory access on this branch's
@@ -42,7 +42,7 @@ Emulator, built from this branch with no instrumentation enabled:
 ```
 binary   build/amiberry
 sha256   d337dc1238d34e3818517f52728ac8a85ad658d1a03ce5fbda452a7270572633
-commit   1cebba9 (d245-writelog), Release, no extra defines
+commit   on the investigation branch, not published; Release, no extra defines
 ```
 
 The capture, MMU-counter and fixup-event instrumentation added on this branch is
