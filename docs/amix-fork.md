@@ -29,7 +29,8 @@ Fixes found here are offered to upstream.
 
 ## Branch of record
 
-**`amix-v842`.** It is `amix-v830` with upstream tag `v8.4.2` (`46ffefa`,
+**`amix`** on the published fork; in the working clone the same branch is named
+`amix-v842`. It is `amix-v830` with upstream tag `v8.4.2` (`46ffefa`,
 2026-10-19) merged in as `bbb676c`, the same merge-not-rebase practice as
 before. `amix-v830` started as upstream `v8.3.0` (`110ab1b`, 2026-08-05) plus
 the fork's own commits, rebased onto that tag on 2026-08-13, and took one
@@ -66,8 +67,8 @@ Two upstream changes matter to the bench:
   Z3660 RTG board runs the JIT's slower indirect addressing; MMU configs, which
   run the interpreter, are not affected.
 
-`master` is a stale copy of upstream's branch and is not used; take upstream from
-`origin/master`.
+`master` on the published fork follows upstream and carries none of the fork's
+work.
 
 ## What it carries over upstream
 
