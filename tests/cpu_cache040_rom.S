@@ -13,12 +13,12 @@
 |   VSTK 0x07024000 -> P_STK 0x07034000   supervisor stack
 |   VH   0x07030000 -> P_H   0x07031000   a trap handler, at the virtual
 |                                         address that is P_J's physical one
-| Cases 0-9, results at RESULTS + n * 0x10, each at its own offset in P_A:
+| Cases 0-11, results at RESULTS + n * 0x10, each at its own offset in P_A:
 |   +0x0 code "moveq #1,d0; rts" written by V2, ICache emptied, run by V1
 |   +0x4 the code made "moveq #2" by V2, run by V2 (same physical line)
 |   +0x8 run by V1 again
 |   +0xc run by V1 after the case's cache operation, An = physical address
-| Case 10 (RESULTS + 0xa0): "moveq #1" written at P_J, ICache emptied, a trap
+| Case 12 (RESULTS + 0xc0): "moveq #1" written at P_J, ICache emptied, a trap
 | taken to VH, P_J made "moveq #2", then P_J run by VJ.
 | DONE (0xfff4) is set to 0x600df00d at the end; UNEXP (0xfff0) is set by any
 | exception (vector offset in the low word) and the ROM stops.
@@ -117,7 +117,7 @@ start:
 	move.l	#0x8000,%d0		| instruction cache on, data cache off
 	movec	%d0,%cacr
 
-	| cases 0-9: the cache operation is run with %a0 = physical address
+	| cases 0-11: the cache operation is run with %a0 = physical address
 	.macro	CASE n, insn, ops:vararg
 	moveq	#\n,%d3
 	bsr	case_pre
@@ -134,8 +134,10 @@ start:
 	CASE	7, cpusha, %ic
 	CASE	8, cinvl, %dc,(%a0)	| the data cache only: the old code stays
 	CASE	9, nop, 			| none: the old code stays
+	CASE	10, cinvl, %bc,(%a0)
+	CASE	11, cinvp, %bc,(%a0)
 
-	| case 10: a trap to VH must not cache the line at physical VH (= P_J)
+	| case 12: a trap to VH must not cache the line at physical VH (= P_J)
 	lea	VJ+0x100,%a1
 	lea	VH+0x100,%a2
 	move.l	#OLD,(%a1)
@@ -145,7 +147,7 @@ start:
 	trap	#1
 	move.l	#NEW,(%a1)
 	jsr	(%a1)
-	move.l	%d0,RESULTS+0xa0
+	move.l	%d0,RESULTS+0xc0
 	lea	unexp,%a1
 	move.l	%a1,VVEC+33*4
 

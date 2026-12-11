@@ -1750,25 +1750,26 @@ static void flush_cpu_caches_040_2(int cache, int scope, uaecptr addr, bool push
 					// line
 					pagesize = 16;
 				}
-				addr &= ~(pagesize - 1);
-				for (uae_u32 j = 0; j < pagesize; j += 16, addr += 16) {
+				// each cache's pass starts at the same page or line
+				uaecptr a = addr & ~(pagesize - 1);
+				for (uae_u32 j = 0; j < pagesize; j += 16, a += 16) {
 					int index;
 					uae_u32 tag;
 					uae_u32 tagmask;
 					struct cache040 *c;
 					if (k) {
 						tagmask = cacheitag04060mask;
-						index = (addr >> 4) & cacheisets04060mask;
+						index = (a >> 4) & cacheisets04060mask;
 						c = &icaches040[index];
 #ifdef DEBUGGER
-						flush_cpu_cache_debug(addr, 16);
+						flush_cpu_cache_debug(a, 16);
 #endif
 					} else {
 						tagmask = cachedtag04060mask;
-						index = (addr >> 4) & cachedsets04060mask;
+						index = (a >> 4) & cachedsets04060mask;
 						c = &dcaches040[index];
 					}
-					tag = addr & tagmask;
+					tag = a & tagmask;
 					for (int i = 0; i < CACHELINES040; i++) {
 						if (c->valid[i] && c->tag[i] == tag) {
 							// only the data cache has lines to push; CPUSH
