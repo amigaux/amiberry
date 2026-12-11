@@ -79,6 +79,26 @@ behaviour, output or timing changes. Nothing in the list above is enabled by a
 default build except the Z3660 board, which is compiled in (`WITH_Z3660`) but
 inert until a config asks for it.
 
+## slirp and upstream's CPU thread
+
+**slirp survives a host client that hangs up** (`6c092ad`). With the built-in
+slirp network (`a2065=slirp` with port redirects), a host client that closed
+its connection while the guest was still sending made slirp's next `send()` on
+the host socket raise SIGPIPE, and the emulator ended with exit status 141 and
+no log line, typically within a few aborted downloads from a guest server.
+Every `send()` on a slirp host socket now passes `MSG_NOSIGNAL` (on macOS the
+host TCP sockets get `SO_NOSIGPIPE` instead), so the write fails, slirp closes
+that connection and the guest sees it reset. TAP back ends were not affected.
+`tests/test_slirp_host_send_sigpipe.sh` covers it; the change applies unchanged
+to upstream `master`.
+
+**Upstream's automatic CPU thread is not in this branch.** Upstream `3aba140`
+(#2641, 2026-11-14) runs the CPU on its own thread by default for every CPU
+model and mode; this branch's upstream base, `v8.4.2`, predates it. In runs of
+upstream source with that change, Amix guests on 68030 and 68040 MMU
+configurations halted with `CPU halted: reason = 11`. Upstream reads
+`cpu_threaded=false` from a config to turn the thread off.
+
 ## Building the bench binary
 
 Out-of-tree, Ninja:
