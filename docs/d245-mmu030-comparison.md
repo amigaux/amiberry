@@ -173,9 +173,9 @@ and two corrective commits removed them.
 Why the sibling's finding was real anyway — this is the part worth keeping. That port
 states its provenance as this codebase's v5.6.0 core, i.e. **WinUAE 4.4.0**, and it
 root-caused this defect on real Amiga Unix hardware under fork/exec load, at a constant
-wild PC. Both can be true: either its own `m68k_setpci` had lost the `instruction_pc`
-assignment, or the assignment reached `m68k_setpci` upstream after 4.4.0. Against
-current source there is nothing to fix. The *Limits* section below flagged precisely
+wild PC. Both can be true: that finding was made against the version of the port
+that was compared here, and this note does not establish what in that code differs
+from current source on this path. Against current source there is nothing to fix. The *Limits* section below flagged precisely
 this risk — "every 'present' verdict is a reading of the current source, not of history"
 — and A is the entry where it bit.
 
@@ -373,8 +373,8 @@ factor of two. Nothing here names a mechanism for D245.
 
 ### Phase 2 — the fixes, and the ablation
 
-All three were fixed anyway, on their own merits (three commits on
-`d245-writelog`). Then a 40-round rate run of the fixed build, and — because the
+All three were fixed anyway, on their own merits (three commits on an
+investigation branch, not published). Then a 40-round rate run of the fixed build, and — because the
 existing pre-fix baselines were measured hours earlier in a different build
 directory — a matched pre-fix control immediately afterwards: same arm, same
 `.uae`, same golden, the same binary with only the three fix commits reverted.

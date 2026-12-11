@@ -12,6 +12,21 @@ instrumentation for one investigation) or something upstream should simply have,
 in which case the right destination is upstream — see *Already upstream* below
 for how much of that has already happened.
 
+## Getting and building this branch
+
+This fork lives at <https://github.com/amigaux/amiberry>. Its default branch,
+`amix`, is the emulator the Amiga UNIX project develops and tests on; `master`
+follows upstream. Build it as upstream documents in
+[`README.md`](../README.md#building-from-source) (*Building from Source*):
+
+```sh
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j$(nproc)
+```
+
+The Ninja build used for the bench is under *Building the bench binary* below.
+Fixes found here are offered to upstream.
+
 ## Branch of record
 
 **`amix-v842`.** It is `amix-v830` with upstream tag `v8.4.2` (`46ffefa`,
