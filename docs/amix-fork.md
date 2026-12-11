@@ -105,15 +105,19 @@ no log line, typically within a few aborted downloads from a guest server.
 Every `send()` on a slirp host socket now passes `MSG_NOSIGNAL` (on macOS the
 host TCP sockets get `SO_NOSIGPIPE` instead), so the write fails, slirp closes
 that connection and the guest sees it reset. TAP back ends were not affected.
-`tests/test_slirp_host_send_sigpipe.sh` covers it; the change applies unchanged
-to upstream `master`.
+`tests/test_slirp_host_send_sigpipe.sh` covers it. Upstream `master` has since
+reworked the slirp write path for active FTP (`d75323a`, #2829, 2026-12-08),
+adding two more `send()` calls; this branch does not have that FTP path, so the
+change was redone for current upstream and is being offered there.
 
 **Upstream's automatic CPU thread is not in this branch.** Upstream `3aba140`
 (#2641, 2026-11-14) runs the CPU on its own thread by default for every CPU
-model and mode; this branch's upstream base, `v8.4.2`, predates it. In runs of
-upstream source with that change, Amix guests on 68030 and 68040 MMU
-configurations halted with `CPU halted: reason = 11`. Upstream reads
-`cpu_threaded=false` from a config to turn the thread off.
+model and mode. Upstream source from that commit until `e7a2b00` (#2816,
+2026-12-08, "preserve translated MMU PC across thread handoffs") halted Amix
+guests on 68030 and 68040 MMU configurations with `CPU halted: reason = 11`;
+`e7a2b00` fixed that upstream. This branch's upstream base, `v8.4.2`, predates
+both and has neither. A build of upstream from between the two needs
+`cpu_threaded=false` in the config.
 
 ## Building the bench binary
 
