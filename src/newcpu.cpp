@@ -10871,7 +10871,9 @@ void fill_prefetch ()
 		return;
 	reset_pipeline_state();
 	if (currprefs.cpu_model >= 68040) {
-		if (currprefs.cpu_compatible || currprefs.cpu_memory_cycle_exact) {
+		// The 68040/060 MMU cores fetch through the MMU: a fill here
+		// would cache the line at the untranslated PC.
+		if ((currprefs.cpu_compatible || currprefs.cpu_memory_cycle_exact) && !currprefs.mmu_model) {
 			fill_icache040(m68k_getpc() + 16);
 			fill_icache040(m68k_getpc());
 		}
