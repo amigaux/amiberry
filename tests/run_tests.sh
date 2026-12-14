@@ -46,6 +46,7 @@ BEHAVIORAL_TESTS=(
 	"test_fpu_fcmp.sh"
 	"test_fpu_exten.sh"
 	"test_fpu_nan.sh"
+	"test_fpu_state.sh"
 	"test_settings_roundtrip.sh"
 	"test_settings_presets.sh"
 	"test_settings_apply.sh"

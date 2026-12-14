@@ -156,6 +156,34 @@ MMU PC across thread handoffs") halted Amix guests on 68030 and 68040 MMU
 configurations with `CPU halted: reason = 11`; this branch has both. A build of
 upstream from between the two needs `cpu_threaded=false` in the config.
 
+## FPU state a guest kernel saves
+
+`tests/test_fpu_state.sh` boots a small test Kickstart on a 68030 with a
+68881 or 68882, a 68040 and a 68060 and checks what a kernel's FPU context
+switch depends on. Before the 2026-12-14 merge the default FPU code held a
+host double: an FMOVEM.X load and store with the FPCR rounding toward plus
+infinity moved the low mantissa bits (`3fff0000 80000000 12300000` came back
+as `...12300800`, and `...12320000` after 64 cycles), values needing more
+than 53 mantissa bits or the extended exponent range were lost, and no
+enabled arithmetic exception (DZ, OPERR, OVFL, ...) was ever taken.
+`fpu_softfloat=true` avoided all of it. The default is now the exact core,
+which passes; `fpu_core=host` still holds a double and still takes no enabled
+exception (its conversions are exact on x86-64 since upstream `cdf202e`).
+
+Two behaviours a guest may find surprising are the real chips', and the
+emulation is left as it is:
+
+* **FPIAR.** The 68881/68882 loads FPIAR for an arithmetic instruction only
+  when an arithmetic exception is enabled in the FPCR (MC68881/MC68882 User's
+  Manual, 2.4: "before the instruction is executed (unless all arithmetic
+  exceptions are disabled)"); the 68040 and 68060 load it for every
+  instruction that can raise one (MC68040UM 9.2.4, MC68060UM 6.1.4). FMOVEM
+  and control register moves never load it.
+* **The null FSAVE frame of a 68881/68882** is `00180000` / `00380000`: the
+  version byte 0 makes it null, and the size byte of a null frame is
+  undefined and ignored by FRESTORE (MC68881UM 6.4.2, 6.4.2.1). A guest must
+  test the version byte only.
+
 ## Building the bench binary
 
 Out-of-tree, Ninja:
