@@ -35,6 +35,7 @@
 #include "gdb_server.h"
 #endif
 #include "buserror_region.h"
+#include "a2091.h"
 #include <dirent.h>
 
 #include <array>
@@ -667,6 +668,21 @@ static std::string HandleGetConfig(const std::vector<std::string>& args)
 	else if (optname == "buserror_region_hits") {
 		value = buserror_region_list(&currprefs, true);
 	}
+#ifdef A2091
+	// WD33C93 fault injection and the DMAC's answer to nodma memory
+	else if (optname == "wd33c93_busfree") {
+		TCHAR tmp[64];
+		wd33c93_busfree_format(currprefs.wd33c93_busfree ? currprefs.wd33c93_busfree_id : -1, currprefs.wd33c93_busfree_n,
+			currprefs.wd33c93_busfree_stage, tmp, sizeof tmp / sizeof(TCHAR));
+		value = tmp;
+	}
+	else if (optname == "wd33c93_busfree_hits") {
+		value = std::to_string(wd33c93_busfree_hits());
+	}
+	else if (optname == "dmac_nodma") {
+		value = currprefs.dmac_nodma ? "stall" : "ignore";
+	}
+#endif
 	// Input options
 	else if (optname == "tablet_mode") {
 		switch (changed_prefs.input_tablet) {
@@ -906,6 +922,30 @@ static std::string HandleSetConfig(const std::vector<std::string>& args)
 			}
 			buserror_region_commit();
 		}
+#ifdef A2091
+		// WD33C93: arm (or with "none" disarm) an injected bus free; the
+		// command count starts again from here
+		else if (optname == "wd33c93_busfree") {
+			int id, n, stage;
+			if (!wd33c93_busfree_parse(optval.c_str(), &id, &n, &stage))
+				return make_response(false, {"Invalid wd33c93_busfree value (use none or <id>[,<n>[,cdb|select]])"});
+			currprefs.wd33c93_busfree = changed_prefs.wd33c93_busfree = id >= 0;
+			currprefs.wd33c93_busfree_id = changed_prefs.wd33c93_busfree_id = id;
+			currprefs.wd33c93_busfree_n = changed_prefs.wd33c93_busfree_n = n;
+			currprefs.wd33c93_busfree_stage = changed_prefs.wd33c93_busfree_stage = stage;
+			wd33c93_busfree_rearm();
+		}
+		else if (optname == "dmac_nodma") {
+			int v;
+			if (optval == "ignore")
+				v = 0;
+			else if (optval == "stall")
+				v = 1;
+			else
+				return make_response(false, {"Invalid dmac_nodma value (use ignore|stall)"});
+			currprefs.dmac_nodma = changed_prefs.dmac_nodma = v;
+		}
+#endif
 		else if (optname == "buserror_region_clear") {
 			currprefs.buserror_region_num = 0;
 			buserror_region_commit();

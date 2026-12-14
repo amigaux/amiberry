@@ -290,6 +290,9 @@ static struct wd_state *scsi_units[MAX_SCSI_UNITS + 1];
 
 static void wd_init(void);
 static void wd_addreset(void);
+#ifdef AMIBERRY
+static void dmac_unstall(struct wd_state *wd);
+#endif
 
 static void stop_scsi_thread(struct wd_state *wd)
 {
@@ -393,6 +396,9 @@ static void reset_dmac(struct wd_state *wd)
 		wd->cdmac.dmac_dma = 0;
 		wd->cdmac.dmac_istr = 0;
 		wd->cdmac.dmac_cntr = 0;
+#ifdef AMIBERRY
+		dmac_unstall(wd);
+#endif
 		break;
 	}
 }
@@ -526,6 +532,9 @@ void scsi_dmac_a2091_start_dma (struct wd_state *wd)
 	write_log (_T("DMAC DMA started, ADDR=%08X, LEN=%08X words\n"), wd->cdmac.dmac_acr, wd->cdmac.dmac_wtc);
 #endif
 	wd->cdmac.dmac_dma = 1;
+#ifdef AMIBERRY
+	dmac_unstall(wd);
+#endif
 }
 void scsi_dmac_a2091_stop_dma (struct wd_state *wd)
 {
@@ -540,6 +549,9 @@ static void dmac_reset (struct wd_state *wd)
 		write_log (_T("A3000 %s SCSI reset\n"), WD33C93);
 	else if (wd->dmac_type == COMMODORE_DMAC)
 		write_log (_T("A2091 %s SCSI reset\n"), WD33C93);
+#endif
+#ifdef AMIBERRY
+	dmac_unstall(wd);
 #endif
 }
 
@@ -675,6 +687,202 @@ static void setphase(struct wd_chip_state *wd, uae_u8 phase)
 	wd->wdregs[WD_COMMAND_PHASE] = phase;
 }
 
+#ifdef AMIBERRY
+/* Fault injection: an unexpected bus free (status 0x41) on a chosen
+ * Select-and-Transfer, as a target that drops off the bus does. */
+static int wd_busfree_seen[8];
+static int wd_busfree_injected;
+
+bool wd33c93_busfree_parse(const TCHAR *s, int *id, int *n, int *stage)
+{
+	*id = -1;
+	*n = 1;
+	*stage = 0;
+	if (!s || !s[0] || !_tcsicmp(s, _T("none")))
+		return true;
+	TCHAR *end;
+	long v = _tcstol(s, &end, 10);
+	if (end == s || v < 0 || v > 7)
+		return false;
+	*id = (int)v;
+	if (*end == ',') {
+		const TCHAR *q = end + 1;
+		v = _tcstol(q, &end, 10);
+		if (end == q || v < 0 || v > 1000000)
+			return false;
+		*n = (int)v;
+		if (*end == ',') {
+			if (!_tcsicmp(end + 1, _T("cdb")))
+				*stage = 0;
+			else if (!_tcsicmp(end + 1, _T("select")))
+				*stage = 1;
+			else
+				return false;
+			end += _tcslen(end);
+		}
+	}
+	return *end == 0;
+}
+
+void wd33c93_busfree_format(int id, int n, int stage, TCHAR *out, int len)
+{
+	if (id < 0)
+		_sntprintf(out, len, _T("none"));
+	else
+		_sntprintf(out, len, _T("%d,%d,%s"), id, n, stage ? _T("select") : _T("cdb"));
+}
+
+void wd33c93_busfree_rearm(void)
+{
+	memset(wd_busfree_seen, 0, sizeof wd_busfree_seen);
+	wd_busfree_injected = 0;
+}
+
+int wd33c93_busfree_hits(void)
+{
+	return wd_busfree_injected;
+}
+
+/* A new Select-and-Transfer to <id>: the stage to drop the bus at, or -1. */
+static int wd_busfree_due(int id)
+{
+	if (!currprefs.wd33c93_busfree || currprefs.wd33c93_busfree_id != id)
+		return -1;
+	int n = ++wd_busfree_seen[id & 7];
+	if (currprefs.wd33c93_busfree_n && n != currprefs.wd33c93_busfree_n)
+		return -1;
+	return currprefs.wd33c93_busfree_stage;
+}
+
+static void wd_busfree(struct wd_chip_state *wd)
+{
+	wd_busfree_injected++;
+	write_log(_T("%s: injected bus free (0x41), target %d, CP %02X\n"), WD33C93,
+		wd->wdregs[WD_DESTINATION_ID] & 7, wd->wdregs[WD_COMMAND_PHASE]);
+	wd->wd_selected = 0;
+	wd->wd_phase = CSR_UNEXP_DISC;
+	set_status(wd, CSR_UNEXP_DISC, 1);
+}
+
+/* dmac_nodma=stall: the (S)DMAC cannot complete a cycle to memory that does
+ * not take DMA. The transfer stops with the address register on that
+ * location and what the WD already handed over held in the FIFO. */
+#define DMAC_FIFO_BYTES 16
+
+static bool dmac_nodma_stall(struct wd_state *wd, uaecptr addr)
+{
+	if (currprefs.dmac_nodma != 1)
+		return false;
+	if (!(get_mem_bank(addr).flags & ABFLAG_NODMA))
+		return false;
+	if (!wd->cdmac.dma_stalled)
+		write_log(_T("%s: DMA to %08X stalls: the memory does not take DMA\n"), WD33C93, addr);
+	wd->cdmac.dma_stalled = true;
+	return true;
+}
+
+static void dmac_unstall(struct wd_state *wd)
+{
+	wd->cdmac.dma_stalled = false;
+	wd->cdmac.fifo_held = 0;
+}
+
+/* Count overrun: the transfer count ran out while the target was still in
+ * DATA IN (status 0x49, CP 0x46; see wd_cmd_sel_xfer). The target keeps
+ * the bus and presents the rest of its data. With ATN asserted it goes to
+ * MESSAGE OUT at the next block boundary; without, to STATUS when its data
+ * is done. Measured on an A3000 with a 2048-byte-block CD: Assert ATN and
+ * Negate ACK give 0x89, the PIO drain takes the 1536 bytes left in the
+ * block, then MESSAGE OUT; an ABORT message ends in bus free, 0x41. */
+static int wd_overrun_phase(struct wd_chip_state *wd)
+{
+	struct scsi_data *scsi = wd->scsi;
+	int left = scsi ? scsi->data_len - scsi->offset : 0;
+	int bs = scsi && scsi->blocksize > 0 ? scsi->blocksize : 512;
+	if (wd->atn_asserted && (left <= 0 || (scsi->offset % bs) == 0))
+		return PHS_MESS_OUT;
+	return left > 0 ? PHS_DATA_IN : PHS_STATUS;
+}
+
+static void wd_overrun_end(struct wd_chip_state *wd)
+{
+	wd->data_in_left = false;
+	wd->overrun_xfer = 0;
+	wd->wd_data_avail = 0;
+}
+
+/* Transfer Info in the overrun state; false = not handled here. */
+static bool wd_overrun_trans_info(struct wd_state *wds, struct scsi_data *scsi)
+{
+	struct wd_chip_state *wd = &wds->wc;
+	int phase = wd_overrun_phase(wd);
+	if (wd->wdregs[WD_COMMAND] & 0x80)
+		settc(wd, 1);
+	if (phase == PHS_STATUS) {
+		// the data is done: the plain model takes the status phase at CP 0x46
+		wd_overrun_end(wd);
+		return false;
+	}
+	if (phase == PHS_DATA_IN && canwddma(wds) > 0) {
+		// DMA: the rest of the data, then status, as an ordinary transfer
+		wd_overrun_end(wd);
+		scsi->direction = -1;
+		wd->wd_dataoffset = 0;
+		wd->wd_busy = true;
+		wd->wd_data_avail = -1;
+		return true;
+	}
+	if (gettc(wd) == 0)
+		settc(wd, 1);
+	wd->wd_busy = true;
+	wd->overrun_xfer = phase == PHS_DATA_IN ? 1 : 2;
+	wd->wd_data_avail = 1;
+	return true;
+}
+
+/* A data register read during the PIO drain of the overrun. */
+static uae_u8 wd_overrun_datain(struct wd_chip_state *wd)
+{
+	uae_u8 v = 0;
+	scsi_receive_data(wd->scsi, &v, true);
+	wd->wdregs[WD_DATA] = v;
+	bool tc0 = decreasetc(wd);
+	int phase = wd_overrun_phase(wd);
+	if (phase != PHS_DATA_IN) {
+		wd->overrun_xfer = 0;
+		wd->wd_data_avail = 0;
+		if (phase == PHS_STATUS)
+			wd->data_in_left = false;
+		set_status(wd, (tc0 ? CSR_XFER_DONE : CSR_UNEXP) | phase, 1);
+	} else if (tc0) {
+		wd->overrun_xfer = 0;
+		wd->wd_data_avail = 0;
+		set_status(wd, CSR_XFER_DONE | PHS_DATA_IN, 1);
+	}
+	return v;
+}
+
+/* The message byte the host sends after ATN, during the overrun. */
+static void wd_overrun_msgout(struct wd_chip_state *wd, uae_u8 msg)
+{
+	decreasetc(wd);
+	wd->overrun_xfer = 0;
+	wd->wd_data_avail = 0;
+	wd->atn_asserted = false;	// ATN drops with the last message byte
+	if (msg == 0x06 || msg == 0x0c || msg == 0x0d || msg == 0x0e) {
+		// ABORT, BUS DEVICE RESET, ABORT TAG, CLEAR QUEUE: the target goes bus free
+		wd_overrun_end(wd);
+		wd->wd_selected = false;
+		scsi_start_transfer(wd->scsi);
+		wd->wd_phase = CSR_UNEXP_DISC;
+		set_status(wd, CSR_UNEXP_DISC, 1);
+		return;
+	}
+	// any other message: the target carries on where it was
+	set_status(wd, CSR_XFER_DONE | wd_overrun_phase(wd), 1);
+}
+#endif
+
 static bool dmacheck_a2091(struct wd_state *wd, int size)
 {
 	if (!wd->cdmac.old_dmac && size == 4 && (wd->cdmac.dmac_acr & 2)) {
@@ -792,6 +1000,10 @@ static bool do_dma_commodore(struct wd_state *wd, struct scsi_data *scsi, bool s
 	}
 	int size = sdmac && wd->cdmac.old_dmac ? 4 : 2;
 
+#ifdef AMIBERRY
+	if (wd->cdmac.dma_stalled)
+		return true;
+#endif
 	if (scsi->direction < 0) {
 #if WD33C93_DEBUG || XT_DEBUG > 0
 		uaecptr odmac_acr = wd->cdmac.dmac_acr;
@@ -816,6 +1028,22 @@ static bool do_dma_commodore(struct wd_state *wd, struct scsi_data *scsi, bool s
 					}
 				}
 			}
+#ifdef AMIBERRY
+			if (got && dmac_nodma_stall(wd, wd->cdmac.dmac_acr & wd->dma_mask)) {
+				// the WD fills the FIFO, then waits for it to drain
+				wd->cdmac.fifo_held = got;
+				while (run && wd->cdmac.fifo_held < DMAC_FIFO_BYTES) {
+					uae_u8 b;
+					int status = scsi_receive_data(scsi, &b, true);
+					if (status < 0)
+						break;
+					wd->cdmac.fifo_held++;
+					if (decreasetc(&wd->wc) || status > 0)
+						run = false;
+				}
+				return true;
+			}
+#endif
 			if (got == size) {
 				if (size == 2) {
 					dma_put_word(wd->cdmac.dmac_acr & wd->dma_mask, (data[0] << 8) | (data[1] << 0));
@@ -843,6 +1071,10 @@ static bool do_dma_commodore(struct wd_state *wd, struct scsi_data *scsi, bool s
 		bool run = true;
 		while (run) {
 			uae_u8 data[4];
+#ifdef AMIBERRY
+			if (dmac_nodma_stall(wd, wd->cdmac.dmac_acr & wd->dma_mask))
+				break;
+#endif
 			if (size == 2) {
 				uae_u16 v = dma_get_word(wd->cdmac.dmac_acr & wd->dma_mask);
 				data[0] = v >> 8;
@@ -1170,11 +1402,27 @@ static void wd_cmd_sel_xfer (struct wd_chip_state *wd, struct wd_state *wds, boo
 #endif
 		return;
 	}
+#ifdef AMIBERRY
+	int busfree = -1;
+	wd->data_in_left = false;
+	wd->atn_asserted = false;
+	wd->overrun_xfer = 0;
+	if (!wd->wd_selected)
+		busfree = wd_busfree_due(wd->wdregs[WD_DESTINATION_ID] & 7);
+#endif
 	if (!wd->wd_selected) {
 		scsi->message[0] = 0x80;
 		wd->wd_selected = true;
 		wd->wdregs[WD_COMMAND_PHASE] = 0x10;
 	}
+#ifdef AMIBERRY
+	if (busfree == 1) {
+		// the target leaves the bus right after selection
+		wd->wdregs[WD_COMMAND_PHASE] = atn ? 0x20 : 0x10;
+		wd_busfree(wd);
+		return;
+	}
+#endif
 #if WD33C93_DEBUG > 0
 	write_log (_T("* %s select and transfer%s, ID=%d PHASE=%02X TC=%d wddma=%d dmac=%d\n"),
 		WD33C93, atn ? _T(" with atn") : _T(""), wd->wdregs[WD_DESTINATION_ID] & 0x7, wd->wdregs[WD_COMMAND_PHASE], tmp_tc, wd->wdregs[WD_CONTROL] >> 5, wds->cdmac.dmac_dma);
@@ -1207,6 +1455,13 @@ static void wd_cmd_sel_xfer (struct wd_chip_state *wd, struct wd_state *wds, boo
 		}
 		wd->wdregs[WD_COMMAND_PHASE] = 0x30 + gettc (wd);
 		settc (wd, 0);
+#ifdef AMIBERRY
+		if (busfree == 0) {
+			// the target takes the CDB and leaves the bus without a message
+			wd_busfree(wd);
+			return;
+		}
+#endif
 		if (scsi->direction <= 0) {
 			scsi_emulate_cmd (scsi);
 		}
@@ -1268,8 +1523,19 @@ static void wd_cmd_sel_xfer (struct wd_chip_state *wd, struct wd_state *wds, boo
 			if (canwddma (wds) > 0) {
 				if (scsi->direction <= 0) {
 					do_dma(wds);
+#ifdef AMIBERRY
+					if (wds->cdmac.dma_stalled)
+						return;	// no completion: the DMA cannot go on
+#endif
 					if (scsi->offset < scsi->data_len) {
 						// buffer not completely retrieved?
+#ifdef AMIBERRY
+						// The count ran out with the target still in DATA IN:
+						// the WD33C93A has completed the transfer it was given
+						// and reads CP 0x46 (measured on an A3000).
+						setphase(wd, 0x46);
+						wd->data_in_left = true;
+#endif
 						wd->wd_phase = CSR_UNEXP | PHS_DATA_IN;
 						set_status (wd, wd->wd_phase, 1);
 						return;
@@ -1284,6 +1550,10 @@ static void wd_cmd_sel_xfer (struct wd_chip_state *wd, struct wd_state *wds, boo
 					setphase (wd, 0x46);
 				} else {
 					if (do_dma(wds)) {
+#ifdef AMIBERRY
+						if (wds->cdmac.dma_stalled)
+							return;
+#endif
 						setphase (wd, 0x46);
 						if (scsi->offset < scsi->data_len) {
 							// not enough data?
@@ -1346,6 +1616,10 @@ static void wd_cmd_sel_xfer (struct wd_chip_state *wd, struct wd_state *wds, boo
 static void wd_cmd_trans_info (struct wd_state *wds, struct scsi_data *scsi, bool pad)
 {
 	struct wd_chip_state *wd = &wds->wc;
+#ifdef AMIBERRY
+	if (wd->data_in_left && !pad && wd_overrun_trans_info(wds, scsi))
+		return;
+#endif
 	if (wd->wdregs[WD_COMMAND_PHASE] == 0x20) {
 		wd->wdregs[WD_COMMAND_PHASE] = 0x30;
 		scsi->status = 0;
@@ -1467,6 +1741,9 @@ static void wd_cmd_reset (struct wd_chip_state *wd, bool irq, bool fast)
 	wd->wdregs[0x18] = 0;
 	wd->sasr = 0;
 	wd->wd_selected = false;
+	wd->data_in_left = false;
+	wd->atn_asserted = false;
+	wd->overrun_xfer = 0;
 	wd->scsi = NULL;
 	for (int j = 0; j < WD_STATUS_QUEUE; j++) {
 		memset(&wd->status[j], 0, sizeof(status_data));
@@ -1568,6 +1845,10 @@ static void scsi_hsync_check_dma(struct wd_state *wds)
 	if (wd->wd_data_avail < 0 && is_dma_enabled(wds)) {
 		bool v;
 		do_dma(wds);
+#ifdef AMIBERRY
+		if (wds->cdmac.dma_stalled)
+			return;
+#endif
 		if (wd->scsi->direction < 0) {
 			v = wd_do_transfer_in (wd, wds, wd->scsi, false);
 		} else if (wd->scsi->direction > 0) {
@@ -1687,6 +1968,13 @@ void wdscsi_put (struct wd_chip_state *wd, struct wd_state *wds, uae_u8 d)
 #if WD33C93_DEBUG_PIO
 		write_log (_T("%s WD_DATA WRITE %02x %d/%d\n"), WD33C93, d, wd->scsi->offset, wd->scsi->data_len);
 #endif
+#ifdef AMIBERRY
+		if (wd->overrun_xfer == 2 && wd->wd_data_avail) {
+			wd_overrun_msgout(wd, d);
+			incsasr (wd, 1);
+			return;
+		}
+#endif
 		if (!wd->wd_data_avail) {
 			write_log (_T("%s WD_DATA WRITE without data request!? %08x\n"), WD33C93, M68K_GETPC);
 			return;
@@ -1743,6 +2031,13 @@ uae_u8 wdscsi_get (struct wd_chip_state *wd, struct wd_state *wds)
 			write_log (_T("%s WD_DATA READ without data request!? %08x\n"), WD33C93, M68K_GETPC);
 			return 0;
 		}
+#ifdef AMIBERRY
+		if (wd->overrun_xfer == 1) {
+			v = wd_overrun_datain(wd);
+			incsasr (wd, 0);
+			return v;
+		}
+#endif
 		int status = scsi_receive_data(wd->scsi, &v, true);
 #if WD33C93_DEBUG_PIO
 		write_log (_T("%s WD_DATA READ %02x %d/%d\n"), WD33C93, v, wd->scsi->offset, wd->scsi->data_len);
@@ -2290,6 +2585,10 @@ static uae_u32 dmac_a2091_read_word (struct wd_state *wd, uaecptr addr)
 			if ((v & (ISTR_E_INT | ISTR_INTS)) && (wd->cdmac.dmac_cntr & CNTR_INTEN))
 				v |= ISTR_INT_P;
 			wd->cdmac.dmac_istr &= ~0xf;
+#ifdef AMIBERRY
+			if (wd->cdmac.fifo_held)
+				v &= ~ISTR_FE_FLG;
+#endif
 			break;
 		case 0x42:
 			v = wd->cdmac.dmac_cntr;
@@ -2327,8 +2626,8 @@ static uae_u32 dmac_a2091_read_word (struct wd_state *wd, uaecptr addr)
 			dmac_a2091_cint (wd);
 			break;
 		case 0xe8:
-			/* FLUSH (new only) */
-			if (!wd->cdmac.old_dmac && wd->cdmac.dmac_dma > 0)
+			/* FLUSH (new only); a stalled FIFO cannot drain */
+			if (!wd->cdmac.old_dmac && wd->cdmac.dmac_dma > 0 && !wd->cdmac.fifo_held)
 				wd->cdmac.dmac_istr |= ISTR_FE_FLG;
 			break;
 		}
@@ -2539,8 +2838,9 @@ static void dmac_a2091_write_word (struct wd_state *wd, uaecptr addr, uae_u32 b)
 			dmac_a2091_cint (wd);
 			break;
 		case 0xe8:
-			/* FLUSH */
-			wd->cdmac.dmac_istr |= ISTR_FE_FLG;
+			/* FLUSH; a stalled FIFO cannot drain */
+			if (!wd->cdmac.fifo_held)
+				wd->cdmac.dmac_istr |= ISTR_FE_FLG;
 			break;
 		}
 	}
@@ -3687,8 +3987,9 @@ static void mbdmac_write_word (struct wd_state *wd, uae_u32 addr, uae_u32 val)
 		break;
 	case 0x16:
 		if (wd->cdmac.dmac_dma) {
-			/* FLUSH */
-			wd->cdmac.dmac_istr |= ISTR_FE_FLG;
+			/* FLUSH; a stalled FIFO cannot drain */
+			if (!wd->cdmac.fifo_held)
+				wd->cdmac.dmac_istr |= ISTR_FE_FLG;
 			wd->cdmac.dmac_dma = 0;
 		}
 		break;
@@ -3805,11 +4106,16 @@ static uae_u32 mbdmac_read_word (struct wd_state *wd, uae_u32 addr)
 		wd->cdmac.dmac_istr &= ~15;
 		if (!wd->cdmac.dmac_dma)
 			v |= ISTR_FE_FLG;
+#ifdef AMIBERRY
+		if (wd->cdmac.fifo_held)
+			v &= ~ISTR_FE_FLG;	// bytes the stalled DMA could not store
+#endif
 		break;
 	case 0x3e:
 		if (wd->cdmac.dmac_dma) {
 			scsi_dmac_a2091_stop_dma (wd);
-			wd->cdmac.dmac_istr |= ISTR_FE_FLG;
+			if (!wd->cdmac.fifo_held)
+				wd->cdmac.dmac_istr |= ISTR_FE_FLG;
 		}
 		v = 0;
 		break;
@@ -3981,6 +4287,14 @@ static void wd_execute_cmd(struct wd_state *wds, int cmd, int msg, int unit)
 			wd_cmd_abort (wd);
 			break;
 		case WD_CMD_ASSERT_ATN:
+#ifdef AMIBERRY
+			// a Level I command: no interrupt, done at once
+			wd->wd_busy = false;
+			if (wd->wd_selected)
+				wd->atn_asserted = true;
+			if (wd->data_in_left)
+				break;
+#endif
 			// gvpscsi v5
 			wd->wdregs[WD_COMMAND_PHASE] = 0x10;
 			break;
@@ -4003,8 +4317,20 @@ static void wd_execute_cmd(struct wd_state *wds, int cmd, int msg, int unit)
 			wd_cmd_trans_addr(wd, wds);
 			break;
 		case WD_CMD_NEGATE_ACK:
+#ifdef AMIBERRY
+			if (wd->data_in_left && wd->wd_selected) {
+				// the target asserts REQ in its next phase
+				wd->wd_busy = false;
+				set_status(wd, CSR_SRV_REQ | wd_overrun_phase(wd), 1);
+				break;
+			}
+#endif
 			if (wd->wd_phase == CSR_MSGIN && wd->wd_selected)
 				wd_do_transfer_in(wd, wds, wd->scsi, false);
+#ifdef AMIBERRY
+			else
+				wd->wd_busy = false;
+#endif
 			break;
 		case WD_CMD_TRANSFER_PAD:
 			wd_cmd_trans_info (wds, wd->scsi, true);
@@ -4197,6 +4523,10 @@ static void a2090_reset_device(struct wd_state *wd)
 
 static void a2091_reset(int hardreset)
 {
+#ifdef AMIBERRY
+	if (hardreset)
+		wd33c93_busfree_rearm();
+#endif
 	for (int i = 0; i < MAX_DUPLICATE_EXPANSION_BOARDS; i++) {
 		a2091_reset_device(wd_a2091[i]);
 		a2090_reset_device(wd_a2090[i]);

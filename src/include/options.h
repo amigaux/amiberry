@@ -950,6 +950,14 @@ struct uae_prefs {
 	/* physical ranges whose CPU data accesses bus-error (buserror_region.h) */
 	struct buserror_region_pref buserror_regions[BUSERROR_REGION_MAX];
 	int buserror_region_num;
+	/* WD33C93 boards: inject an unexpected bus free (a2091.h), off by default */
+	bool wd33c93_busfree;
+	int wd33c93_busfree_id;
+	int wd33c93_busfree_n;		/* the n-th command to that target, 0 = every */
+	int wd33c93_busfree_stage;	/* 0 after the CDB, 1 after selection */
+	/* Commodore DMAC/SDMAC meeting memory flagged nodma: 0 ignore (the cycle
+	 * completes, the data is lost), 1 stall (the DMA stops there) */
+	int dmac_nodma;
 #endif
 	TCHAR ne2000pciname[MAX_DPATH];
 	TCHAR ne2000pcmcianame[MAX_DPATH];

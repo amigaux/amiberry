@@ -41,6 +41,7 @@
 #endif
 #include "ide.h"
 #include "buserror_region.h"
+#include "a2091.h"
 #include "android_shared_media.h"
 
 #ifdef AMIBERRY
@@ -346,6 +347,7 @@ static const TCHAR *uaeboard_off[] = {
 static const TCHAR *xsurf100_word_lanes[] = { _T("hi"), _T("lo"), nullptr };
 static const TCHAR *xsurf100_byte_writes[] = { _T("accept"), _T("ignore"), nullptr };
 static const TCHAR *xsurf100_windows_modes[] = { _T("ok"), _T("drop"), _T("corrupt"), nullptr };
+static const TCHAR *dmac_nodma_modes[] = { _T("ignore"), _T("stall"), nullptr };
 #endif
 
 static const TCHAR *serialcrlf[] = {
@@ -2978,6 +2980,16 @@ void cfgfile_save_options (struct zfile *f, struct uae_prefs *p, int type)
 		buserror_region_format(&p->buserror_regions[i], tmp, sizeof tmp / sizeof(TCHAR));
 		cfgfile_write_str(f, _T("buserror_region"), tmp);
 	}
+#ifdef A2091
+	if (p->wd33c93_busfree) {
+		TCHAR tmp[64];
+		wd33c93_busfree_format(p->wd33c93_busfree_id, p->wd33c93_busfree_n, p->wd33c93_busfree_stage,
+			tmp, sizeof tmp / sizeof(TCHAR));
+		cfgfile_write_str(f, _T("wd33c93_busfree"), tmp);
+	}
+	if (p->dmac_nodma)
+		cfgfile_write_strarr(f, _T("dmac_nodma"), dmac_nodma_modes, p->dmac_nodma);
+#endif
 #endif
 
 	{
@@ -6739,6 +6751,22 @@ static int cfgfile_parse_hardware (struct uae_prefs *p, const TCHAR *option, TCH
 		return 1;
 	if (cfgfile_yesno(option, value, _T("xsurf100_log"), &p->xsurf100_log))
 		return 1;
+#ifdef A2091
+	if (!_tcscmp(option, _T("wd33c93_busfree"))) {
+		int id, n, stage;
+		if (!wd33c93_busfree_parse(value, &id, &n, &stage)) {
+			write_log(_T("wd33c93_busfree: '%s' is not none or <id>[,<n>[,cdb|select]], ignored\n"), value);
+		} else {
+			p->wd33c93_busfree = id >= 0;
+			p->wd33c93_busfree_id = id;
+			p->wd33c93_busfree_n = n;
+			p->wd33c93_busfree_stage = stage;
+		}
+		return 1;
+	}
+	if (cfgfile_strval(option, value, _T("dmac_nodma"), &p->dmac_nodma, dmac_nodma_modes, 0))
+		return 1;
+#endif
 	if (!_tcscmp(option, _T("buserror_region"))) {
 		struct buserror_region_pref r;
 		if (!buserror_region_parse(value, &r))
@@ -10132,6 +10160,8 @@ static void buildin_default_prefs (struct uae_prefs *p)
 	p->xsurf100_windows = 0;
 	p->xsurf100_log = false;
 	p->buserror_region_num = 0;
+	p->wd33c93_busfree = false;
+	p->dmac_nodma = 0;
 #endif
 
 	p->prtname[0] = 0;

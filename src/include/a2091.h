@@ -29,6 +29,13 @@ struct wd_chip_state {
 	int wd33c93_ver;// 0 or 1
 	bool resetnodelay;
 	bool resetnodelay_active;
+	/* the target is still in DATA IN after the count ran out (status 0x49
+	 * with CP 0x46) and keeps the bus: see wd_overrun_phase() */
+	bool data_in_left;
+	/* ATN asserted by the host while connected, and the PIO transfer that
+	 * the overrun state above is in: 0 none, 1 DATA IN, 2 MESSAGE OUT */
+	bool atn_asserted;
+	int overrun_xfer;
 };
 
 #define COMMODORE_8727 0
@@ -56,6 +63,11 @@ struct commodore_dmac
 	int xt_datalen;
 	uae_u8 xt_cmd[6];
 	uae_u8 xt_statusbyte;
+
+	/* dmac_nodma=stall: a DMA cycle that met memory flagged nodma stopped
+	 * there; the bytes it held stay in the FIFO */
+	bool dma_stalled;
+	int fifo_held;
 
 	uae_u8 c8727_pcss;
 	uae_u8 c8727_pcsd;
@@ -174,5 +186,14 @@ extern int add_wd_scsi_tape (struct wd_state *wd, int ch, const TCHAR *tape_dire
 void gvp_accelerator_set_dma_bank(uae_u8);
 
 #endif /* A2091 */
+
+#ifdef AMIBERRY
+/* wd33c93_busfree=<id>[,<n>[,cdb|select]]: an unexpected bus free (WD
+ * status 0x41) on the n-th Select-and-Transfer to target <id>, n 0 = every */
+bool wd33c93_busfree_parse(const TCHAR *s, int *id, int *n, int *stage);
+void wd33c93_busfree_format(int id, int n, int stage, TCHAR *out, int len);
+void wd33c93_busfree_rearm(void);
+int wd33c93_busfree_hits(void);
+#endif
 
 #endif /* UAE_A2091_H */
