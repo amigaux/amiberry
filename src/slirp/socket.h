@@ -51,6 +51,7 @@ struct socket {
   struct sbuf so_rcv;		/* Receive buffer */
   struct sbuf so_snd;		/* Send buffer */
   void * extra;			/* Extra pointer */
+  struct ftp_control *ftp;	       /* Active FTP control or its pending callback */
 };
 
 
@@ -73,20 +74,6 @@ struct socket {
 
 extern struct socket tcb;
 
-/*
- * A host peer that has gone away must come back from send() as an error
- * (EPIPE/ECONNRESET), which tears the connection down, and never as
- * SIGPIPE, which ends the process. Every send() on a host socket passes
- * SLIRP_MSG_NOSIGNAL; where the platform has no MSG_NOSIGNAL, the host
- * TCP sockets get SO_NOSIGPIPE from so_nosigpipe() instead (macOS).
- * Windows has no SIGPIPE.
- */
-#ifdef MSG_NOSIGNAL
-#define SLIRP_MSG_NOSIGNAL MSG_NOSIGNAL
-#else
-#define SLIRP_MSG_NOSIGNAL 0
-#endif
-
 
 #if defined(DECLARE_IOVEC) && !defined(HAVE_READV)
 struct iovec {
@@ -106,6 +93,9 @@ int sowrite(struct socket *);
 void sorecvfrom(struct socket *);
 int sosendto(struct socket *, struct mbuf *);
 struct socket * solisten(u_int, u_int32_t, u_int, int);
+void so_ftp_enable(struct socket *);
+bool so_ftp_can_write(const struct socket *);
+bool so_ftp_accept(struct socket *, struct in_addr);
 void sorwakeup(struct socket *);
 void sowwakeup(struct socket *);
 void soisfconnecting(struct socket *);
@@ -114,6 +104,5 @@ void sofcantrcvmore(struct  socket *);
 void sofcantsendmore(struct socket *);
 void soisfdisconnected(struct socket *);
 void sofwdrain(struct socket *);
-void so_nosigpipe(SLIRP_SOCKET);
 
 #endif /* _SOCKET_H_ */

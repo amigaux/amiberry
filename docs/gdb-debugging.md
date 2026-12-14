@@ -1,24 +1,41 @@
 # GDB remote debugging
 
 Amiberry can expose the emulated 68k CPU to a GDB client through the GDB
-remote serial protocol. The server is part of the built-in debugger, is off by
-default, and is controlled only by configuration options. It comes from
-WinUAE.
+remote serial protocol. The server is part of the built-in debugger and is off
+by default. It comes from WinUAE.
 
 ## Enabling the server
 
-Add these lines to a `.uae` configuration:
+In the settings window, open the Miscellaneous panel, tick **GDB server** and
+set the **Port**. Save the configuration to keep the setting. While the
+emulation runs, the panel shows whether the server is listening, has a client,
+or could not open the port. A change made while the emulation runs applies when
+it resumes. The native macOS, iOS, Android and Windows apps have no such
+control; use the configuration options below there.
+
+In a `.uae` configuration the same settings are:
 
 ```ini
 debugging_features=gdbserver
 gdb_port=2345
 ```
 
-or pass them on the command line:
+or on the command line:
 
 ```sh
 amiberry -s debugging_features=gdbserver -s gdb_port=2345
 ```
+
+A controller can also switch the server on and off while Amiberry runs, over
+IPC (see [IPC](#ipc)). That needs no settings window and no restart:
+
+```text
+GDB_SERVER_ENABLE 2345
+GDB_SERVER_STATUS
+```
+
+Like the checkbox, this changes the running preference only; save the
+configuration to keep it.
 
 `gdb_port` defaults to 2345. Amiberry logs
 `WinUAE GDB: listening on 127.0.0.1:<port>` when the server starts.
@@ -26,10 +43,9 @@ amiberry -s debugging_features=gdbserver -s gdb_port=2345
 The standalone application and libretro core build the server when both
 `DEBUGGER` and `GDBSERVER` are defined. Both poll it from `handle_events()`.
 
-The server is not available with the threaded CPU option
-(`cpu_threaded=true`). In that mode Amiberry logs
-`WinUAE GDB: not available with the threaded CPU (cpu_threaded=true)` and does
-not listen.
+While the server is enabled, the CPU emulation runs on the main thread
+instead of a CPU thread of its own (see `docs/cpu-threading.md`). Enabling it
+at run time restarts the CPU loop that way before the server listens.
 
 
 `gdb_server_poll()` runs from Amiberry's `handle_events()` loop. It never
@@ -139,6 +155,14 @@ input sequences may be submitted while the guest runs.
 that are unavailable in the active build or configuration.
 
 ## IPC
+
+`GDB_SERVER_STATUS`, `GDB_SERVER_ENABLE [port]` and `GDB_SERVER_DISABLE` turn
+the server on and off and report whether it is listening and has a client.
+Poll `GDB_SERVER_STATUS` for `listening=1` after enabling, because the
+listener opens on the next server poll. `GDB_SERVER_DISABLE` disconnects an
+attached client and resumes the emulation. If the port is taken,
+`GDB_SERVER_STATUS` shows `listening=0` and an `error=` field. The commands
+are in `docs/ipc.md`.
 
 The same monitor text is available on the IPC socket as `MONITOR`, without a
 GDB client. The command, the stop behaviour, and the ownership rule are

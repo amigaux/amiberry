@@ -10,6 +10,7 @@
 #define UAE_MEMORY_H
 
 extern void memory_reset(void);
+extern bool memory_address_space_rebuild_needed(void);
 extern void memory_restore(void);
 extern void a1000_reset(void);
 
@@ -30,6 +31,11 @@ bool preinit_shm (void);
 extern bool rom_write_enabled;
 extern bool canbang;
 extern bool jit_direct_compatible_memory;
+// The configuration asks for JIT direct memory access.
+extern bool jit_direct_wanted(const struct uae_prefs *p);
+// Direct access is asked for but the memory is laid out for indirect access
+// until the next reset.
+extern bool jit_direct_pending(const struct uae_prefs *p);
 extern uaecptr highest_ram;
 
 #define Z3BASE_UAE 0x10000000
@@ -459,6 +465,9 @@ extern void rtarea_free(void);
 extern void rtarea_init_mem(void);
 extern void rtarea_setup(void);
 extern void expamem_reset(int);
+#ifdef AMIBERRY
+extern void expamem_bring_in_boards(void);
+#endif
 extern void expamem_next(addrbank *mapped, addrbank *next);
 extern void expamem_shutup(addrbank *mapped);
 extern bool expamem_z3hack(struct uae_prefs*);
@@ -521,6 +530,11 @@ extern addrbank *get_mem_bank_real(uaecptr);
 extern void memory_init (void);
 extern void memory_cleanup(void);
 extern void restore_banks(void);
+// Which banks the CPU's memory map uses: the plain ones, the CPU thread's
+// (hand-offs to the main thread), or counting ones on the main thread while a
+// request flood holds the CPU there (newcpu.cpp cpu_thread_check_flood()).
+enum { CPU_BANKS_PLAIN, CPU_BANKS_THREAD, CPU_BANKS_COUNT };
+extern void memory_set_cpu_thread_banks(int mode);
 extern void map_banks (addrbank *bank, int first, int count, int realsize);
 extern bool map_banks_z2(addrbank *bank, int first, int count);
 extern uae_u32 map_banks_z2_autosize(addrbank *bank, int first);
@@ -537,6 +551,12 @@ extern void free_fastmemory (int);
 extern void set_roms_modified (void);
 extern void reload_roms(void);
 extern bool read_kickstart_version(struct uae_prefs *p);
+// The built-in AROS Kickstart replacement: the ROM file name that selects it
+// (also as the end of an RP9's "<file>:AROS"), and the two files it loads
+// from a ROM directory.
+inline constexpr const char aros_rom_token[] = ":AROS";
+inline constexpr const char aros_main_rom_file[] = "aros-rom.bin";
+inline constexpr const char aros_ext_rom_file[] = "aros-ext.bin";
 extern void chipmem_setindirect(void);
 extern void initramboard(addrbank *ab, struct ramboard *rb);
 extern void loadboardfile(addrbank *ab, struct boardloadfile *lf);
@@ -548,70 +568,123 @@ uae_u32 memory_get_byte(uaecptr);
 uae_u32 memory_get_longi(uaecptr);
 uae_u32 memory_get_wordi(uaecptr);
 
+// Banks with direct backing are read and written here, others go to their handlers.
+#define MEMORY_DIRECT_GET(func, type, getter) \
+	addrbank *ab = &get_mem_bank(addr); \
+	if (ab->baseaddr_direct_r) \
+		return getter((type *)(ab->baseaddr_direct_r + ((addr - ab->startaccessmask) & ab->mask))); \
+	return call_mem_get_func(ab->func, addr);
+#define MEMORY_DIRECT_PUT(func, type, putter) \
+	addrbank *ab = &get_mem_bank(addr); \
+	if (ab->baseaddr_direct_w) \
+		putter((type *)(ab->baseaddr_direct_w + ((addr - ab->startaccessmask) & ab->mask)), v); \
+	else \
+		call_mem_put_func(ab->func, addr, v);
+
+STATIC_INLINE uae_u32 memory_get_byte_direct(uae_u8 *m) { return *m; }
+STATIC_INLINE void memory_put_byte_direct(uae_u8 *m, uae_u32 v) { *m = (uae_u8)v; }
+
+// MOVEM.L fast paths (gencpu). movem_bank() returns the bank if the 64 bytes
+// (16 longs) from addr are in one 64K bank, so every access would pick the same
+// bank; movem_direct() returns a host pointer if they are also contiguous in its
+// direct backing. Otherwise the generated code calls the bank handler (RAM banks
+// only, their handlers don't remap memory) or falls back to get_long/put_long.
+#if defined(__GNUC__)
+#define MOVEM_INLINE static inline __attribute__((always_inline))
+#else
+#define MOVEM_INLINE STATIC_INLINE
+#endif
+#define MOVEM_DIRECT_WINDOW 64
+MOVEM_INLINE addrbank *movem_bank(uaecptr addr)
+{
+	if ((addr & 0xffff) > 0x10000 - MOVEM_DIRECT_WINDOW)
+		return NULL;
+	return &get_mem_bank(addr);
+}
+MOVEM_INLINE uae_u8 *movem_direct(addrbank *ab, uae_u8 *base, uaecptr addr)
+{
+	if (!base)
+		return NULL;
+	uae_u32 off = (addr - ab->startaccessmask) & ab->mask;
+	if ((uae_u64)off + MOVEM_DIRECT_WINDOW > (uae_u64)ab->mask + 1)
+		return NULL;
+	return base + off;
+}
+MOVEM_INLINE int movem_ctz(uae_u32 v)
+{
+#ifdef _MSC_VER
+	unsigned long r;
+	_BitScanForward(&r, v);
+	return (int)r;
+#else
+	return __builtin_ctz(v);
+#endif
+}
+
 STATIC_INLINE uae_u32 get_long(uaecptr addr)
 {
-	return memory_get_long(addr);
+	MEMORY_DIRECT_GET(lget, uae_u32, do_get_mem_long)
 }
 STATIC_INLINE uae_u32 get_word (uaecptr addr)
 {
-	return memory_get_word(addr);
+	MEMORY_DIRECT_GET(wget, uae_u16, do_get_mem_word)
 }
 STATIC_INLINE uae_u32 get_byte (uaecptr addr)
 {
-	return memory_get_byte(addr);
+	MEMORY_DIRECT_GET(bget, uae_u8, memory_get_byte_direct)
 }
 STATIC_INLINE uae_u32 get_longi(uaecptr addr)
 {
-	return memory_get_longi(addr);
+	MEMORY_DIRECT_GET(lgeti, uae_u32, do_get_mem_long)
 }
 STATIC_INLINE uae_u32 get_wordi(uaecptr addr)
 {
-	return memory_get_wordi(addr);
+	MEMORY_DIRECT_GET(wgeti, uae_u16, do_get_mem_word)
 }
 
 // do split memory access if it can cross memory banks
 STATIC_INLINE uae_u32 get_long_compatible(uaecptr addr)
 {
 	if ((addr &0xffff) < 0xfffd) {
-		return memory_get_long(addr);
+		return get_long(addr);
 	} else if (addr & 1) {
-		uae_u8 v0 = memory_get_byte(addr + 0);
-		uae_u16 v1 = memory_get_word(addr + 1);
-		uae_u8 v3 = memory_get_byte(addr + 3);
+		uae_u8 v0 = get_byte(addr + 0);
+		uae_u16 v1 = get_word(addr + 1);
+		uae_u8 v3 = get_byte(addr + 3);
 		return (v0 << 24) | (v1 << 8) | (v3 << 0);
 	} else {
-		uae_u16 v0 = memory_get_word(addr + 0);
-		uae_u16 v1 = memory_get_word(addr + 2);
+		uae_u16 v0 = get_word(addr + 0);
+		uae_u16 v1 = get_word(addr + 2);
 		return (v0 << 16) | (v1 << 0);
 	}
 }
 STATIC_INLINE uae_u32 get_word_compatible(uaecptr addr)
 {
 	if ((addr & 0xffff) < 0xffff) {
-		return memory_get_word(addr);
+		return get_word(addr);
 	} else {
-		uae_u8 v0 = memory_get_byte(addr + 0);
-		uae_u8 v1 = memory_get_byte(addr + 1);
+		uae_u8 v0 = get_byte(addr + 0);
+		uae_u8 v1 = get_byte(addr + 1);
 		return (v0 << 8) | (v1 << 0);
 	}
 }
 STATIC_INLINE uae_u32 get_byte_compatible(uaecptr addr)
 {
-	return memory_get_byte(addr);
+	return get_byte(addr);
 }
 STATIC_INLINE uae_u32 get_longi_compatible(uaecptr addr)
 {
 	if ((addr & 0xffff) < 0xfffd) {
-		return memory_get_longi(addr);
+		return get_longi(addr);
 	} else {
-		uae_u16 v0 = memory_get_wordi(addr + 0);
-		uae_u16 v1 = memory_get_wordi(addr + 2);
+		uae_u16 v0 = get_wordi(addr + 0);
+		uae_u16 v1 = get_wordi(addr + 2);
 		return (v0 << 16) | (v1 << 0);
 	}
 }
 STATIC_INLINE uae_u32 get_wordi_compatible(uaecptr addr)
 {
-	return memory_get_wordi(addr);
+	return get_wordi(addr);
 }
 
 
@@ -659,10 +732,6 @@ STATIC_INLINE uae_u32 get_wordi_jit(uaecptr addr)
 /*
 * Read a host pointer from addr
 */
-#if SIZEOF_VOID_P == 4
-# define get_pointer(addr) ((void *)get_long (addr))
-#else
-# if SIZEOF_VOID_P == 8
 STATIC_INLINE void *get_pointer (uaecptr addr)
 {
 	const unsigned int n = SIZEOF_VOID_P / 4;
@@ -681,10 +750,6 @@ STATIC_INLINE void *get_pointer (uaecptr addr)
 	}
 	return p.ptr;
 }
-# else
-#  error "Unknown or unsupported pointer size."
-# endif
-#endif
 
 void dma_put_long(uaecptr addr, uae_u32 v);
 uae_u32 dma_get_long(uaecptr addr);
@@ -697,45 +762,45 @@ void memory_put_long(uaecptr, uae_u32);
 void memory_put_word(uaecptr, uae_u32);
 void memory_put_byte(uaecptr, uae_u32);
 
-STATIC_INLINE void put_long (uaecptr addr, uae_u32 l)
+STATIC_INLINE void put_long (uaecptr addr, uae_u32 v)
 {
-	memory_put_long(addr, l);
+	MEMORY_DIRECT_PUT(lput, uae_u32, do_put_mem_long)
 }
-STATIC_INLINE void put_word (uaecptr addr, uae_u32 w)
+STATIC_INLINE void put_word (uaecptr addr, uae_u32 v)
 {
-	memory_put_word(addr, w);
+	MEMORY_DIRECT_PUT(wput, uae_u16, do_put_mem_word)
 }
-STATIC_INLINE void put_byte (uaecptr addr, uae_u32 b)
+STATIC_INLINE void put_byte (uaecptr addr, uae_u32 v)
 {
-	memory_put_byte(addr, b);
+	MEMORY_DIRECT_PUT(bput, uae_u8, memory_put_byte_direct)
 }
 
 // do split memory access if it can cross memory banks
 STATIC_INLINE void put_long_compatible(uaecptr addr, uae_u32 l)
 {
 	if ((addr & 0xffff) < 0xfffd) {
-		memory_put_long(addr, l);
+		put_long(addr, l);
 	} else if (addr & 1) {
-		memory_put_byte(addr + 0, l >> 24);
-		memory_put_word(addr + 1, l >>  8);
-		memory_put_byte(addr + 3, l >>  0);
+		put_byte(addr + 0, l >> 24);
+		put_word(addr + 1, l >>  8);
+		put_byte(addr + 3, l >>  0);
 	} else {
-		memory_put_word(addr + 0, l >> 16);
-		memory_put_word(addr + 2, l >>  0);
+		put_word(addr + 0, l >> 16);
+		put_word(addr + 2, l >>  0);
 	}
 }
 STATIC_INLINE void put_word_compatible(uaecptr addr, uae_u32 w)
 {
 	if ((addr & 0xffff) < 0xffff) {
-		memory_put_word(addr, w);
+		put_word(addr, w);
 	} else {
-		memory_put_byte(addr + 0, w >> 8);
-		memory_put_byte(addr + 1, w >> 0);
+		put_byte(addr + 0, w >> 8);
+		put_byte(addr + 1, w >> 0);
 	}
 }
 STATIC_INLINE void put_byte_compatible(uaecptr addr, uae_u32 b)
 {
-	memory_put_byte(addr, b);
+	put_byte(addr, b);
 }
 
 
@@ -767,10 +832,6 @@ STATIC_INLINE void put_byte_jit(uaecptr addr, uae_u32 l)
 /*
 * Store host pointer v at addr
 */
-#if SIZEOF_VOID_P == 4
-# define put_pointer(addr, p) (put_long ((addr), (uae_u32)(p)))
-#else
-# if SIZEOF_VOID_P == 8
 STATIC_INLINE void put_pointer (uaecptr addr, void *v)
 {
 	const unsigned int n = SIZEOF_VOID_P / 4;
@@ -790,16 +851,16 @@ STATIC_INLINE void put_pointer (uaecptr addr, void *v)
 #endif
 	}
 }
-# endif
-#endif
 
 bool real_address_allowed(void);
-uae_u8 *memory_get_real_address(uaecptr);
 int memory_valid_address(uaecptr, uae_u32);
 
 STATIC_INLINE uae_u8 *get_real_address (uaecptr addr)
 {
-	return memory_get_real_address(addr);
+	addrbank *ab = &get_mem_bank(addr);
+	if (!ab->baseaddr_direct_r)
+		return ab->xlateaddr(addr);
+	return ab->baseaddr_direct_r + ((addr - ab->startaccessmask) & ab->mask);
 }
 
 STATIC_INLINE int valid_address (uaecptr addr, uae_u32 size)

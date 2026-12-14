@@ -959,4 +959,217 @@ static inline bool amiberry_auto_crop_expand_to_visible_content(
 	return changed;
 }
 
+// Columns that showed picture data (bitplane words, sprites 1-7) while the
+// register window stayed the same. BPLCON1 scrolling moves the span a few
+// pixels each frame; keeping the union stops the crop from following it.
+struct AmiberryAutoCropPictureSpan {
+	int base_left;
+	int base_right;
+	int left;
+	int right;
+	bool base_valid;
+	bool span_valid;
+};
+
+// Narrow the register window [left, right) to the columns that showed picture
+// data. A display window wider than the bitplane fetch shows COLOR00 in the
+// extra columns, which reads as border when it matches the border colour, so
+// the picture would otherwise sit off-centre.
+static inline void amiberry_auto_crop_limit_to_picture_span(
+	AmiberryAutoCropPictureSpan& span, int& left, int& right,
+	const bool picture_valid, const int picture_left, const int picture_right)
+{
+	if (!span.base_valid || span.base_left != left || span.base_right != right) {
+		span = {left, right, 0, 0, true, false};
+	}
+	if (picture_valid && picture_right > picture_left) {
+		span.left = span.span_valid ? std::min(span.left, picture_left) : picture_left;
+		span.right = span.span_valid ? std::max(span.right, picture_right) : picture_right;
+		span.span_valid = true;
+	}
+	if (!span.span_valid) {
+		return;
+	}
+	const int narrowed_left = std::max(left, span.left);
+	const int narrowed_right = std::min(right, span.right);
+	if (narrowed_right > narrowed_left) {
+		left = narrowed_left;
+		right = narrowed_right;
+	}
+}
+
+// The columns between the narrowed base and the register window show only
+// COLOR00 and sprite 0, the mouse pointer. A content scan that grew into them
+// without reaching past the window found the pointer: keep the base edge
+// there. Growth past the window (raster effects in the border) still counts.
+static inline void amiberry_auto_crop_ignore_growth_inside_window(
+	int& left, int& right, const int base_left, const int base_right,
+	const int window_left, const int window_right)
+{
+	if (left < base_left && left >= window_left) {
+		left = base_left;
+	}
+	if (right > base_right && right <= window_right) {
+		right = base_right;
+	}
+}
+
+// Visible content outside the register window, kept per side (left, top,
+// right, bottom) between scans. A side grows only after looks spanning
+// persist_frames kept finding content past it, none further apart than
+// gap_frames; it grows to the extent every one of those looks reached. A look
+// is a scan, or a frame whose outside signature still matches a scan that saw
+// the content. Short effects (Pinball Illusions' 0.3 s full-width flashes)
+// therefore never resize the picture. A side shrinks back once no scan has
+// shown content past the register window on that side for expiry_frames, so
+// content that comes and goes (a scroller in the side borders, gaps and all)
+// keeps the crop still while an effect that ended releases it.
+struct AmiberryAutoCropOutsideTiming {
+	unsigned persist_frames;
+	unsigned gap_frames;
+	unsigned expiry_frames;
+};
+
+struct AmiberryAutoCropOutsideRetention {
+	int kept[4];
+	// Growth not yet persisted: the extent every look reached, and when the
+	// first and the latest look saw it.
+	int pending[4];
+	unsigned pending_first[4];
+	unsigned pending_last[4];
+	bool pending_valid[4];
+	// Last scan that showed content past the register window on a side.
+	unsigned seen_frame[4];
+	// The scan (or confirmation) whose picture the outside signature holds.
+	unsigned scan_frame;
+	bool valid;
+};
+
+static inline void amiberry_auto_crop_rect_to_edges(const AmiberryAutoCropRect& rect,
+	int edges[4])
+{
+	edges[0] = rect.x;
+	edges[1] = rect.y;
+	edges[2] = rect.x + rect.w;
+	edges[3] = rect.y + rect.h;
+}
+
+static inline AmiberryAutoCropRect amiberry_auto_crop_rect_from_edges(const int edges[4])
+{
+	return { edges[0], edges[1], edges[2] - edges[0], edges[3] - edges[1] };
+}
+
+// Left and top edges grow towards smaller values, right and bottom to larger.
+static inline bool amiberry_auto_crop_edge_beyond(const int side, const int edge,
+	const int reference)
+{
+	return side < 2 ? edge < reference : edge > reference;
+}
+
+// Start over with rect as the kept content, seen now on every side.
+static inline void amiberry_auto_crop_retention_reset(
+	AmiberryAutoCropOutsideRetention& state, const AmiberryAutoCropRect& rect,
+	const unsigned frame)
+{
+	state = {};
+	amiberry_auto_crop_rect_to_edges(rect, state.kept);
+	for (unsigned& seen : state.seen_frame) {
+		seen = frame;
+	}
+	state.scan_frame = frame;
+	state.valid = true;
+}
+
+// A look at frame saw pending growth on side again; adopt it once it has
+// persisted. Returns true when the kept edge moved.
+static inline bool amiberry_auto_crop_retention_persist(
+	AmiberryAutoCropOutsideRetention& state, const int side, const unsigned frame,
+	const AmiberryAutoCropOutsideTiming& timing)
+{
+	state.pending_last[side] = frame;
+	if (frame - state.pending_first[side] < timing.persist_frames) {
+		return false;
+	}
+	state.kept[side] = state.pending[side];
+	state.pending_valid[side] = false;
+	return true;
+}
+
+// Fold a fresh scan (visible, never inside source) into the kept rect and
+// return the kept rect in visible.
+static inline void amiberry_auto_crop_retain_outside_content(
+	AmiberryAutoCropOutsideRetention& state, const AmiberryAutoCropRect& source,
+	AmiberryAutoCropRect& visible, const unsigned frame,
+	const AmiberryAutoCropOutsideTiming& timing)
+{
+	if (!state.valid) {
+		amiberry_auto_crop_retention_reset(state, source, frame);
+	}
+	int source_edges[4];
+	int fresh[4];
+	amiberry_auto_crop_rect_to_edges(source, source_edges);
+	amiberry_auto_crop_rect_to_edges(visible, fresh);
+	for (int side = 0; side < 4; side++) {
+		int& kept = state.kept[side];
+		if (amiberry_auto_crop_edge_beyond(side, fresh[side], source_edges[side])) {
+			state.seen_frame[side] = frame;
+		}
+		const bool pending_live = state.pending_valid[side]
+			&& frame - state.pending_last[side] <= timing.gap_frames;
+		if (amiberry_auto_crop_edge_beyond(side, fresh[side], kept)) {
+			if (pending_live) {
+				if (amiberry_auto_crop_edge_beyond(side, state.pending[side], fresh[side])) {
+					state.pending[side] = fresh[side];
+				}
+			} else {
+				state.pending[side] = fresh[side];
+				state.pending_first[side] = frame;
+				state.pending_valid[side] = true;
+			}
+			amiberry_auto_crop_retention_persist(state, side, frame, timing);
+		} else {
+			if (!pending_live) {
+				state.pending_valid[side] = false;
+			}
+			if (amiberry_auto_crop_edge_beyond(side, kept, fresh[side])
+				&& frame - state.seen_frame[side] > timing.expiry_frames) {
+				kept = amiberry_auto_crop_edge_beyond(side, fresh[side],
+					source_edges[side]) ? fresh[side] : source_edges[side];
+			}
+		}
+	}
+	state.scan_frame = frame;
+	visible = amiberry_auto_crop_rect_from_edges(state.kept);
+}
+
+// A frame after a scan found the outside regions unchanged from the picture
+// the signature holds, so growth that picture showed is still there: another
+// look. Returns true when the kept rect (in kept_rect) grew; the caller then
+// re-baselines the signature on this frame.
+static inline bool amiberry_auto_crop_retention_confirm_unchanged(
+	AmiberryAutoCropOutsideRetention& state, const unsigned frame,
+	const AmiberryAutoCropOutsideTiming& timing, AmiberryAutoCropRect& kept_rect)
+{
+	if (!state.valid || frame == state.scan_frame) {
+		return false;
+	}
+	bool grew = false;
+	for (int side = 0; side < 4; side++) {
+		// Only growth the signature's picture showed counts: its latest look
+		// was at or after that picture, and the looks have not lapsed.
+		if (state.pending_valid[side]
+			&& frame - state.pending_last[side] <= frame - state.scan_frame
+			&& frame - state.pending_last[side] <= timing.gap_frames
+			&& amiberry_auto_crop_retention_persist(state, side, frame, timing)) {
+			state.seen_frame[side] = frame;
+			grew = true;
+		}
+	}
+	if (grew) {
+		state.scan_frame = frame;
+	}
+	kept_rect = amiberry_auto_crop_rect_from_edges(state.kept);
+	return grew;
+}
+
 #endif // AMIBERRY_AUTOCROP_HELPERS_H

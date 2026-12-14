@@ -46,6 +46,9 @@
 #include "posixfile.h"
 #include "osdcore.h"
 #include "unicode.h"
+#if defined(__ANDROID__) && !defined(LIBRETRO)
+#include "android_shared_media.h"
+#endif
 
 #include <cassert>
 #include <cerrno>
@@ -225,12 +228,14 @@ namespace {
 std::error_condition osd_file::open(std::string const& path, std::uint32_t openflags, ptr& file, std::uint64_t& filesize) noexcept
 {
 	std::string dst;
+#if !defined(AMIBERRY_NO_CHD_SPECIAL_FILES)
 	if (posix_check_socket_path(path))
 		return posix_open_socket(path, openflags, file, filesize);
 	else if (posix_check_ptty_path(path))
 		return posix_open_ptty(openflags, file, filesize, dst);
 	else if (posix_check_domain_path(path))
 		return posix_open_domain(path, openflags, file, filesize);
+#endif
 
 	// select the file open modes
 	int access;
@@ -251,22 +256,33 @@ std::error_condition osd_file::open(std::string const& path, std::uint32_t openf
 	access |= O_BINARY;
 #endif
 
-	// convert the path into something compatible
-	dst = path;
-#if defined(_WIN32)
-	for (auto it = dst.begin(); it != dst.end(); ++it)
-		*it = (INVPATHSEPCH == *it) ? PATHSEPCH : *it;
-#endif
-	try { osd_subst_env(dst, dst); }
-	catch (...) { return std::errc::not_enough_memory; }
-
-	// attempt to open the file
 	int fd = -1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__HAIKU__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__bsdi__) || defined(__DragonFly__) || defined(__HAIKU__) || defined(_WIN32) || defined(SDLMAME_NO64BITIO) || defined(__ANDROID__)
-	fd = ::open(dst.c_str(), access, 0666);
-#else
-	fd = ::open64(dst.c_str(), access, 0666);
+#if defined(__ANDROID__) && !defined(LIBRETRO)
+	if (android_shared_media::is_path(path.c_str()))
+	{
+		fd = android_shared_media::open(path.c_str(), access);
+		if (fd < 0)
+			return std::error_condition(errno, std::generic_category());
+	}
+	else
 #endif
+	{
+		// convert the path into something compatible
+		dst = path;
+#if defined(_WIN32)
+		for (auto it = dst.begin(); it != dst.end(); ++it)
+			*it = (INVPATHSEPCH == *it) ? PATHSEPCH : *it;
+#endif
+		try { osd_subst_env(dst, dst); }
+		catch (...) { return std::errc::not_enough_memory; }
+
+		// attempt to open the file
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__HAIKU__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__bsdi__) || defined(__DragonFly__) || defined(__HAIKU__) || defined(_WIN32) || defined(SDLMAME_NO64BITIO) || defined(__ANDROID__)
+		fd = ::open(dst.c_str(), access, 0666);
+#else
+		fd = ::open64(dst.c_str(), access, 0666);
+#endif
+	}
 
 	if (fd < 0)
 	{
@@ -337,8 +353,12 @@ std::error_condition osd_file::open(std::string const& path, std::uint32_t openf
 
 std::error_condition osd_file::openpty(ptr& file, std::string& name) noexcept
 {
+#if defined(AMIBERRY_NO_CHD_SPECIAL_FILES)
+	return std::errc::not_supported;
+#else
 	std::uint64_t filesize;
 	return posix_open_ptty(OPEN_FLAG_READ | OPEN_FLAG_WRITE, file, filesize, name);
+#endif
 }
 
 

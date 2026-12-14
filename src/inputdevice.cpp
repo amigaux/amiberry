@@ -30,12 +30,16 @@
 #include "gdb_server.h"
 #ifdef AMIBERRY
 #include "amiberry_input_helpers.h"
+#ifdef __ANDROID__
+#include "osdep/android_overlay.h"
+#endif
 #endif
 
-#include <algorithm>
 #include "inputrecord.h"
+#include "joyport_input.h"
 #include "keybuf.h"
 #include "custom.h"
+#include "rtc.h"
 #include "xwin.h"
 #include "drawing.h"
 #include "memory.h"
@@ -50,6 +54,7 @@
 #include "ar.h"
 #include "gui.h"
 #include "disk.h"
+#include "gayle.h"
 #include "sounddep/sound.h"
 #include "savestate.h"
 #ifdef ARCADIA
@@ -79,6 +84,7 @@
 #include "amiberry_gfx.h"
 #include "amiberry_input.h"
 #include "imgui_osk.h"
+#include "native_ui_host.h"
 #endif
 
 // 01 = host events
@@ -515,6 +521,12 @@ static uae_s16 lightpen_deltanoreset[2][2];
 static int lightpen_trigger2;
 static int joybutton[MAX_JPORTS];
 static int joydir[MAX_JPORTS];
+static Amiberry::Input::JoyportInput joyport_input;
+static_assert(MAX_JPORTS == 4 && DIR_LEFT == 1 && DIR_RIGHT == 2 && DIR_UP == 4 && DIR_DOWN == 8);
+static_assert(JOYBUTTON_1 == 0 && JOYBUTTON_2 == 1
+	&& JOYBUTTON_CD32_RED == 8 && JOYBUTTON_CD32_BLUE == 9
+	&& JOYBUTTON_CD32_GREEN == 6 && JOYBUTTON_CD32_YELLOW == 7
+	&& JOYBUTTON_CD32_RWD == 4 && JOYBUTTON_CD32_FFW == 5 && JOYBUTTON_CD32_PLAY == 3);
 static int joydirpot[MAX_JPORTS][2];
 static uae_s16 mouse_frame_x[MAX_JPORTS], mouse_frame_y[MAX_JPORTS];
 
@@ -610,6 +622,34 @@ struct stored_jport
 };
 static struct stored_jport stored_jports[MAX_JPORTS][MAX_STORED_JPORTS];
 static uae_u32 stored_jport_cnt;
+
+struct inputdevice_port_memory
+{
+	int default_keyboard_layout[MAX_JPORTS];
+	struct stored_jport stored_jports[MAX_JPORTS][MAX_STORED_JPORTS];
+	uae_u32 stored_jport_cnt;
+};
+
+struct inputdevice_port_memory *inputdevice_port_memory_save(void)
+{
+	auto *saved = static_cast<struct inputdevice_port_memory *>(malloc(sizeof(struct inputdevice_port_memory)));
+	if (!saved)
+		return nullptr;
+	memcpy(saved->default_keyboard_layout, default_keyboard_layout, sizeof default_keyboard_layout);
+	memcpy(saved->stored_jports, stored_jports, sizeof stored_jports);
+	saved->stored_jport_cnt = stored_jport_cnt;
+	return saved;
+}
+
+void inputdevice_port_memory_restore(struct inputdevice_port_memory *saved)
+{
+	if (!saved)
+		return;
+	memcpy(default_keyboard_layout, saved->default_keyboard_layout, sizeof default_keyboard_layout);
+	memcpy(stored_jports, saved->stored_jports, sizeof stored_jports);
+	stored_jport_cnt = saved->stored_jport_cnt;
+	free(saved);
+}
 
 static uae_u32 inputdevice_get_unplugged_ports(void)
 {
@@ -1843,6 +1883,25 @@ void read_inputdevice_config (struct uae_prefs *pr, const TCHAR *option, TCHAR *
 		return;
 	idf = &idev[devtype];
 
+	// A device's mapping data can begin without the header lines
+	// (name/empty/...) that set its identity, as hand-written and foreign
+	// configs do. Without a header the kind recorded in tid is stale (the
+	// previous device's, or joystick 0 after a reset), so a keyboard line
+	// would take the missing-device path of another kind. Adopt the kind
+	// and number the option itself spells whenever they change.
+	if (devnum != tid->devnum || devtype != tid->devtype) {
+		xfree(temp_uid.configname);
+		xfree(temp_uid.name);
+		temp_uid.name = NULL;
+		temp_uid.configname = NULL;
+		temp_uid.custom = false;
+		temp_uid.empty = false;
+		temp_uid.disabled = false;
+		tid->devnum = devnum;
+		tid->devtype = devtype;
+		tid->joystick = joystick;
+	}
+
 	if (devtype != tid->lastdevtype) {
 		tid->lastdevtype = devtype;
 #if 0
@@ -2008,10 +2067,12 @@ void read_inputdevice_config (struct uae_prefs *pr, const TCHAR *option, TCHAR *
 			set_kbr_default(pr, idnum, devnum, keyboard_default);
 		}
 		tid->initialized = true;
-		// device didn't exist but keep the data
-		if (newmissingdev && tid->nonmatcheddevices[tid->devtype] >= 0) {
-			id->configname = my_strdup(tid->configname);
-			id->name = my_strdup(tid->name);
+		// Device didn't exist but keep the data. newmissingdev implies
+		// nonmatcheddevices[devnum] was just written above; the names are
+		// NULL when the block had no header lines, so guard the copies.
+		if (newmissingdev) {
+			id->configname = tid->configname ? my_strdup(tid->configname) : NULL;
+			id->name = tid->name ? my_strdup(tid->name) : NULL;
 		}
 		xfree(tid->configname);
 		xfree(tid->name);
@@ -3232,12 +3293,13 @@ static void inputdevice_mh_abs (int x, int y, uae_u32 buttonbits)
 #endif
 {
 #ifdef AMIBERRY
+	x -= amiberry_input_mousehack_pointer_prefs_adjust(mousehack_host_cursor_uses_hotspot,
+		mousehack_position_is_native, mouseoffset_x, amiberry_mousehack_pointer_bias_x);
+	y -= amiberry_input_mousehack_pointer_prefs_adjust(mousehack_host_cursor_uses_hotspot,
+		mousehack_position_is_native, mouseoffset_y, amiberry_mousehack_pointer_bias_y);
 	if (mousehack_host_cursor_uses_hotspot) {
-		x -= mousehack_host_cursor_residual_x + mouseoffset_x + 1;
-		y -= mousehack_host_cursor_residual_y + mouseoffset_y;
-	} else {
-		x -= mouseoffset_x + 1;
-		y -= mouseoffset_y;
+		x -= mousehack_host_cursor_residual_x;
+		y -= mousehack_host_cursor_residual_y;
 	}
 	int screen_offset_x = 0;
 	int screen_offset_y = 0;
@@ -3960,6 +4022,36 @@ static void joymousecounter (int joy)
 		mouse_frame_x[joy] = mouse_x[joy];
 		mouse_frame_y[joy] = mouse_y[joy];
 	}
+}
+
+static void update_joyport_input(int port)
+{
+	const int old_directions = joydir[port];
+	joybutton[port] = joyport_input.buttons(port);
+	joydir[port] = joyport_input.directions(port, false);
+	if (port < NORMAL_JPORTS && old_directions != joydir[port])
+		joymousecounter(port);
+}
+
+bool inputdevice_joystick_is_cd32(int port)
+{
+	return port >= 0 && port < NORMAL_JPORTS && cd32_pad_enabled[port];
+}
+
+void inputdevice_set_joystick_state(uae_u64 client, int port, int directions, int buttons)
+{
+	if (port < 0 || port >= MAX_JPORTS)
+		return;
+	joyport_input.set(client, port, directions,
+		Amiberry::Input::joystick_button_mask(buttons, inputdevice_joystick_is_cd32(port)));
+	update_joyport_input(port);
+}
+
+void inputdevice_release_joystick(uae_u64 client)
+{
+	joyport_input.release(client);
+	for (int port = 0; port < MAX_JPORTS; ++port)
+		update_joyport_input(port);
 }
 
 static int inputread;
@@ -5351,6 +5443,12 @@ static bool inputdevice_handle_inputcode2(int monid, int code, int state, const 
 		changed_prefs.cdslots[0].name[0] = 0;
 		changed_prefs.cdslots[0].inuse = false;
 		break;
+	case AKS_PCMCIA_INSERT:
+		gayle_pcmcia_hotplug(GAYLE_PCMCIA_INSERT);
+		break;
+	case AKS_PCMCIA_EJECT:
+		gayle_pcmcia_hotplug(GAYLE_PCMCIA_REMOVE);
+		break;
 	case AKS_IRQ7:
 		IRQ_forced(7, -1);
 		break;
@@ -5617,16 +5715,24 @@ static bool inputdevice_handle_inputcode2(int monid, int code, int state, const 
 		inputdevice_updateconfig(&changed_prefs, &currprefs);
 		break;
 	case AKS_SHUTDOWN:
+#ifndef __APPLE__
+		// Host poweroff is not possible on macOS/iOS; ignore instead of just quitting.
 		uae_quit();
 		host_poweroff = true;
+#endif
 		break;
 	case AKS_TOGGLE_JIT:
 #ifdef JIT
+		// with the JIT FPU the CC live in regs.fp_result: keep them in the FPSR
+		if (currprefs.fpu_model) {
+			regs.fpsr = fpp_get_fpsr();
+			fpu_fpsr_cc_written = true;
+		}
 		if (currprefs.cachesize == 0)
 		{
 			currprefs.cpu_compatible = changed_prefs.cpu_compatible = false;
 			currprefs.cachesize = changed_prefs.cachesize = MAX_JIT_CACHE;
-			currprefs.compfpu = changed_prefs.compfpu = changed_prefs.fpu_mode <= 0;
+			currprefs.compfpu = changed_prefs.compfpu = changed_prefs.fpu_mode != FPU_MODE_EXACT;
 			currprefs.cpu_cycle_exact = changed_prefs.cpu_cycle_exact = false;
 			currprefs.cpu_memory_cycle_exact = changed_prefs.cpu_memory_cycle_exact = false;
 			currprefs.address_space_24 = changed_prefs.address_space_24 = false;
@@ -5641,6 +5747,10 @@ static bool inputdevice_handle_inputcode2(int monid, int code, int state, const 
 		break;
 	case AKS_TOGGLE_JIT_FPU:
 #ifdef USE_JIT_FPU
+		if (currprefs.fpu_model) {
+			regs.fpsr = fpp_get_fpsr();
+			fpu_fpsr_cc_written = true;
+		}
 		currprefs.compfpu = changed_prefs.compfpu = !currprefs.compfpu;
 #endif
 		break;
@@ -5650,8 +5760,15 @@ static bool inputdevice_handle_inputcode2(int monid, int code, int state, const 
 		set_config_changed();
 		break;
 	case AKS_OSK:
-		if (vkbd_allowed(0))
+		if (vkbd_allowed(0)) {
+#if defined(AMIBERRY_NATIVE_HOST)
+			native_host_toggle_keyboard();
+#elif defined(__ANDROID__)
+			android_osk_toggle();
+#else
 			imgui_osk_toggle();
+#endif
+		}
 		break;
 	case AKS_DISKSWAPPER_NEXT_INSERT0:
 		swapperslot++;
@@ -5909,14 +6026,8 @@ static int handle_input_event2(int nr, int state, int max, int flags, int extra)
 			}
 			else {
 				int old = joybutton[joy] & (1 << ie->data);
-				if (state) {
-					joybutton[joy] |= 1 << ie->data;
-					//gui_gameport_button_change(joy, ie->data, 1);
-				}
-				else {
-					joybutton[joy] &= ~(1 << ie->data);
-					//gui_gameport_button_change(joy, ie->data, 0);
-				}
+				joyport_input.set_host_button(joy, ie->data, state != 0);
+				joybutton[joy] = joyport_input.buttons(joy);
 
 				if (ie->data == 0 && old != (joybutton[joy] & (1 << ie->data)) && currprefs.cpu_cycle_exact) {
 					if (!input_record && !input_play && currprefs.input_contact_bounce) {
@@ -6195,6 +6306,8 @@ static int handle_input_event2(int nr, int state, int max, int flags, int extra)
 					}
 					joydir[joy] |= DIR_DOWN;
 				}
+				joyport_input.set_host_directions(joy, joydir[joy]);
+				joydir[joy] = joyport_input.directions(joy, false);
 				if (joy == 0 || joy == 1)
 					joymousecounter(joy);
 
@@ -6231,12 +6344,27 @@ int send_input_event (int nr, int state, int max, int autofire)
 
 static void inputdevice_checkconfig (void)
 {
+#ifdef AMIBERRY
+	// Amiberry: multi-mouse mode changes the host mouse list. The Input
+	// panel and the GUI exit re-enumerate when it changes; a change made
+	// any other way while running (a settings layer commit) is applied
+	// here. inputdevice_mouse_reinit() copies the mode into currprefs.
+	if (currprefs.input_multi_mouse != changed_prefs.input_multi_mouse) {
+		inputdevice_mouse_reinit(&changed_prefs);
+		// The mice a port can select changed; the settings layer's port
+		// list is rebuilt from this flag, as after the Input panel's toggle.
+		joystick_refresh_needed = true;
+	}
+#endif
 	bool changed = false;
 	for (int i = 0; i < MAX_JPORTS; i++) {
 		if (currprefs.jports[i].id != changed_prefs.jports[i].id ||
 			currprefs.jports[i].mode != changed_prefs.jports[i].mode ||
 			currprefs.jports[i].submode != changed_prefs.jports[i].submode ||
 			currprefs.jports[i].autofire != changed_prefs.jports[i].autofire ||
+#ifdef AMIBERRY
+			currprefs.jports[i].mousemap != changed_prefs.jports[i].mousemap ||
+#endif
 			_tcscmp(currprefs.jports_custom[i].custom, changed_prefs.jports_custom[i].custom))
 				changed = true;
 	}
@@ -6252,6 +6380,9 @@ static void inputdevice_checkconfig (void)
 		currprefs.input_autoswitchleftright != changed_prefs.input_autoswitchleftright ||
 		currprefs.input_device_match_mask != changed_prefs.input_device_match_mask ||
 		currprefs.input_mouse_speed != changed_prefs.input_mouse_speed ||
+#ifdef AMIBERRY
+		currprefs.input_joystick_up_button != changed_prefs.input_joystick_up_button ||
+#endif
 		currprefs.input_tablet != changed_prefs.input_tablet) {
 			const bool refresh_tablet_session = input_acquired
 				&& currprefs.input_tablet != changed_prefs.input_tablet
@@ -6269,6 +6400,9 @@ static void inputdevice_checkconfig (void)
 			currprefs.input_autoswitch = changed_prefs.input_autoswitch;
 			currprefs.input_autoswitchleftright = changed_prefs.input_autoswitchleftright;
 			currprefs.input_device_match_mask = changed_prefs.input_device_match_mask;
+#ifdef AMIBERRY
+			currprefs.input_joystick_up_button = changed_prefs.input_joystick_up_button;
+#endif
 
 			if (currprefs.input_tablet != changed_prefs.input_tablet) {
 				currprefs.input_tablet = changed_prefs.input_tablet;
@@ -6350,6 +6484,9 @@ void inputdevice_vsync (void)
 
 void inputdevice_reset (void)
 {
+	joyport_input.clear_injected();
+	for (int port = 0; port < MAX_JPORTS; ++port)
+		update_joyport_input(port);
 	magicmouse_ibase = 0;
 	magicmouse_gfxbase = 0;
 	mousehack_reset();
@@ -7180,6 +7317,20 @@ static void scanevents (struct uae_prefs *p)
 			analog_port[i][j] = 0;
 			joydirpot[i][j] = 128 / (312 * 100 / currprefs.input_analog_joystick_mult) + (128 * currprefs.input_analog_joystick_mult / 100) + currprefs.input_analog_joystick_offset;
 		}
+		// A configured virtual pad works even without a mapped host device.
+		if (p->jports[i].mode == JSEM_MODE_JOYSTICK_CD32)
+			cd32_pad_enabled[i] = 1;
+		if (p->jports[i].mode == JSEM_MODE_JOYSTICK
+			|| p->jports[i].mode == JSEM_MODE_GAMEPAD
+			|| p->jports[i].mode == JSEM_MODE_JOYSTICK_CD32) {
+			digital_port[i][1] = 1;
+			if (p->jports[i].id < 0)
+				joymodes[i] = p->jports[i].mode;
+		}
+	}
+	for (i = NORMAL_JPORTS; i < MAX_JPORTS; ++i) {
+		if (p->jports[i].mode == JSEM_MODE_JOYSTICK || p->jports[i].mode == JSEM_MODE_GAMEPAD)
+			parport_joystick_enabled = 1;
 	}
 	lightpen_enabled = false;
 	lightpen_enabled2 = false;
@@ -8553,6 +8704,7 @@ static void resetinput (void)
 {
 	if ((input_play || input_record) && hsync_counter > 0)
 		return;
+	joyport_input.reset();
 	cd32_shifter[0] = cd32_shifter[1] = 8;
 	for (int i = 0; i < MAX_JPORTS; i++) {
 		oleft[i] = 0;
@@ -9070,24 +9222,19 @@ int inputdevice_iskeymapped (int keyboard, int scancode)
 int inputdevice_synccapslock (int oldcaps, int *capstable)
 {
 	struct uae_input_device *na = &keyboards[0];
-	int j, i;
-	
+
 	if (!keyboards)
 		return -1;
-	for (j = 0; na->extra[j]; j++) {
+	for (int j = 0; na->extra[j]; j++) {
 		if (na->extra[j] == INPUTEVENT_KEY_CAPS_LOCK) {
-			for (i = 0; capstable[i]; i += 2) {
-				if (na->extra[j] == capstable[i]) {
-					if (oldcaps != capstable[i + 1]) {
-						oldcaps = capstable[i + 1];
-						inputdevice_translatekeycode (0, capstable[i], oldcaps ? -1 : 0, false);
-					}
-					return i;
-				}
+			if (oldcaps != capstable[1]) {
+				oldcaps = capstable[1];
+				inputdevice_translatekeycode(0, capstable[0], -1, false);
 			}
+			break;
 		}
 	}
-	return -1;
+	return oldcaps;
 }
 
 static void rqualifiers (uae_u64 flags, bool release)
@@ -10673,6 +10820,7 @@ void bootwarpmode(void)
 
 void warpmode(int mode)
 {
+	rtc_rebase();
 	if (mode < 0) {
 		if (currprefs.turbo_emulation) {
 			changed_prefs.gfx_framerate = currprefs.gfx_framerate = 1;
@@ -10785,6 +10933,10 @@ static bool fixjport(struct jport *port, int add, bool always)
 		} else if (vv >= JSEM_MICE && vv < JSEM_END) {
 			_tcsncpy(port->idc.name, inputdevice_get_device_name (IDTYPE_MOUSE, vv - JSEM_MICE), MAX_JPORT_NAME - 1);
 			_tcsncpy(port->idc.configname, inputdevice_get_device_unique_name (IDTYPE_MOUSE, vv - JSEM_MICE), MAX_JPORT_CONFIG - 1);
+		} else if (vv == JPORT_NONE && (port->mode == JSEM_MODE_JOYSTICK
+			|| port->mode == JSEM_MODE_GAMEPAD || port->mode == JSEM_MODE_JOYSTICK_CD32)) {
+			// Keep an explicitly configured virtual pad matchable on later fixup passes.
+			_tcscpy(port->idc.shortid, _T("none"));
 		} else if (vv >= JSEM_KBDLAYOUT && vv < JSEM_CUSTOM) {
 			_sntprintf(port->idc.shortid, sizeof port->idc.shortid, _T("kbd%d"), vv - JSEM_KBDLAYOUT + 1);
 		} else if (vv >= JSEM_CUSTOM && vv < JSEM_JOYS) {
@@ -10841,7 +10993,8 @@ static void inputdevice_get_previous_joy(struct uae_prefs *p, int portnum, bool 
 	}
 }
 
-void inputdevice_validate_jports (struct uae_prefs *p, int changedport, bool *fixedports)
+static void validate_jports (struct uae_prefs *p, int changedport, bool *fixedports,
+	bool record_usage)
 {
 	for (int i = 0; i < MAX_JPORTS; i++) {
 		fixjport (&p->jports[i], 0, changedport == i);
@@ -10891,7 +11044,8 @@ void inputdevice_validate_jports (struct uae_prefs *p, int changedport, bool *fi
 						memcpy(&p->jports[k].id, jp, sizeof(struct jport));
 						if (fixjport(&p->jports[k], 0, false))
 							continue;
-						inputdevice_set_newest_used_device(k, &p->jports[k]);
+						if (record_usage)
+							inputdevice_set_newest_used_device(k, &p->jports[k]);
 						break;
 					}
 					if (jp)
@@ -10903,6 +11057,21 @@ void inputdevice_validate_jports (struct uae_prefs *p, int changedport, bool *fi
 		}
 	}
 }
+
+void inputdevice_validate_jports (struct uae_prefs *p, int changedport, bool *fixedports)
+{
+	validate_jports (p, changedport, fixedports, true);
+}
+
+#ifdef AMIBERRY
+// Amiberry: the shared settings layer stores edits in session copies of
+// the configuration, which must not touch global device state, so this
+// variant validates without updating the usage history.
+void inputdevice_validate_jports_prefs_only (struct uae_prefs *p, int changedport)
+{
+	validate_jports (p, changedport, nullptr, false);
+}
+#endif
 
 void inputdevice_joyport_keyboard_default(struct uae_prefs *p, const TCHAR *value, int portnum)
 {
@@ -11262,8 +11431,9 @@ uae_u8 *save_inputstate (size_t *len, uae_u8 *dstptr)
 	else
 		dstbak = dst = xmalloc (uae_u8, 1000);
 	for (int i = 0; i < MAX_JPORTS; i++) {
-		save_u16 (joydir[i]);
-		save_u16 (joybutton[i]);
+		const auto physical = joyport_input.save_host(i);
+		save_u16 (physical.directions);
+		save_u16 (physical.buttons);
 		save_u16 (otop[i]);
 		save_u16 (obot[i]);
 		save_u16 (oleft[i]);
@@ -11290,9 +11460,16 @@ uae_u8 *save_inputstate (size_t *len, uae_u8 *dstptr)
 
 uae_u8 *restore_inputstate (uae_u8 *src)
 {
+	joyport_input.clear_injected();
+	bool refresh_counters[NORMAL_JPORTS]{};
 	for (int i = 0; i < MAX_JPORTS; i++) {
-		joydir[i] = restore_u16 ();
-		joybutton[i] = restore_u16 ();
+		const int saved_directions = restore_u16 ();
+		const int saved_buttons = restore_u16 ();
+		const bool refresh = joyport_input.restore_saved_host(i, saved_directions, saved_buttons);
+		joydir[i] = joyport_input.directions(i, false);
+		joybutton[i] = joyport_input.buttons(i);
+		if (i < NORMAL_JPORTS)
+			refresh_counters[i] = refresh;
 		otop[i] = restore_u16 ();
 		obot[i] = restore_u16 ();
 		oleft[i] = restore_u16 ();
@@ -11312,6 +11489,8 @@ uae_u8 *restore_inputstate (uae_u8 *src)
 		}
 		mouse_frame_x[i] = restore_u16 ();
 		mouse_frame_y[i] = restore_u16 ();
+		if (refresh_counters[i])
+			joymousecounter(i);
 	}
 	return src;
 }

@@ -13,17 +13,12 @@
 #include <cstring>
 #include <vector>
 
-#ifdef USE_OLDGCC
-#include <experimental/filesystem>
-#else
 #include <filesystem>
-#endif
 
 #include "sysconfig.h"
 #include "sysdeps.h"
 
 #include "options.h"
-#include "threaddep/thread.h"
 #include "uae.h"
 #include "gensound.h"
 #include "audio.h"
@@ -46,6 +41,9 @@
 #include "native2amiga.h"
 #include "savestate.h"
 #include "blkdev.h"
+#ifndef LIBRETRO
+#include "osdep/settings/settings_definitions.h"
+#endif
 #include "consolehook.h"
 #include "gfxboard.h"
 #ifdef WITH_LUA
@@ -74,8 +72,6 @@
 #endif
 
 #include "fsdb.h"
-#include "fsdb_host.h"
-#include "keyboard.h"
 #ifndef LIBRETRO
 #include "amiberry_update.h"
 #endif
@@ -330,6 +326,13 @@ void fixup_cpu (struct uae_prefs *p)
 		}
 		p->cpuboardmem1.size = std::max<uae_u32>(p->cpuboardmem1.size, 8 * 1024 * 1024);
 	}
+	// A PPC board always runs the PPC, as on the hardware, and everything
+	// that has to know about the PPC tests ppc_mode: a missing or empty
+	// ppc_model becomes manual.
+	if (!p->ppc_mode && cpuboard_is_ppc_accelerator(p)) {
+		error_log(_T("PPC CPU emulation cannot be disabled while a PPC accelerator board is selected: set to manual."));
+		p->ppc_mode = 2;
+	}
 #endif
 
 	if (p->cachesize_inhibit) {
@@ -368,17 +371,8 @@ void fixup_cpu (struct uae_prefs *p)
 		error_log (_T("JIT is not compatible with unimplemented CPU/FPU instruction emulation."));
 		p->fpu_no_unimplemented = p->int_no_unimplemented = false;
 	}
-	if (p->cachesize && p->compfpu && p->fpu_model && p->fpu_mode > 0) {
-		error_log (_T("JIT FPU emulation is not compatible with softfloat FPU emulation."));
-		p->fpu_mode = 0;
-	}
-
-	// Checked after the CPU options above are final: only the JIT and the plain
-	// 68020+ interpreter have a CPU thread (m68k_run()).
-	if (p->cpu_thread && (p->cpu_compatible || p->ppc_mode || p->cpu_memory_cycle_exact || p->mmu_model || p->cpu_model < 68020)) {
-		p->cpu_thread = false;
-		error_log(_T("Threaded CPU mode is not compatible with PPC emulation, More compatible, Cycle Exact or MMU modes. CPU type must be 68020 or higher."));
-	}
+	// The exact FPU core works with the JIT too: the JIT then compiles FPU
+	// instructions as calls into it instead of to host floating point.
 
 #ifdef JIT
 	if (p->comptrustbyte < 0 || p->comptrustbyte > 3) {
@@ -472,6 +466,9 @@ void fixup_prefs (struct uae_prefs *p, bool userconfig)
 #endif
 	cfgfile_compatibility_romtype(p);
 
+#ifdef AMIBERRY
+	if (!fixup_prefs_preview_active)
+#endif
 	read_kickstart_version(p);
 
 	if (p->cpuboard_type && p->cpuboardmem1.size > cpuboard_maxmemory(p)) {
@@ -668,14 +665,6 @@ void fixup_prefs (struct uae_prefs *p, bool userconfig)
 		p->produce_sound = 0;
 	}
 
-	if ((p->z3fastmem[0].size || p->z3fastmem[1].size || p->z3fastmem[2].size || p->z3fastmem[3].size || p->z3chipmem.size) && p->address_space_24) {
-		error_log (_T("Z3 fast memory can't be used if address space is 24-bit."));
-		p->z3fastmem[0].size = 0;
-		p->z3fastmem[1].size = 0;
-		p->z3fastmem[2].size = 0;
-		p->z3fastmem[3].size = 0;
-		p->z3chipmem.size = 0;
-	}
 	for (auto& rtgboard : p->rtgboards)
 	{
 		if (rtgboard.rtgmem_size > 0 && rtgboard.rtgmem_type == GFXBOARD_UAE_Z3 && p->address_space_24) {
@@ -821,7 +810,7 @@ void fixup_prefs (struct uae_prefs *p, bool userconfig)
 		p->cs_ciaatod = p->ntscmode ? 2 : 1;
 	}
 
-	// PCem does not support max speed.
+	// The 86Box PC side does not support max speed.
 	p->x86_speed_throttle = std::max<float>(p->x86_speed_throttle, 0);
 
 	if (p->cs_hsyncadjust < 2 * 4 * 2) {
@@ -838,14 +827,67 @@ void fixup_prefs (struct uae_prefs *p, bool userconfig)
 	}
 
 	built_in_chipset_prefs (p);
+#ifdef AMIBERRY
+	if (!fixup_prefs_preview_active) {
+#endif
 	blkdev_fix_prefs (p);
 	inputdevice_fix_prefs(p, userconfig);
+#ifdef AMIBERRY
+	}
+#endif
 	target_fixup_options (p);
 #ifndef AMIBERRY
 	// This one caused crashes in some cases, and I don't think it's actually needed in Amiberry
 	cfgfile_createconfigstore(p);
 #endif
 }
+
+#ifdef AMIBERRY
+thread_local bool fixup_prefs_preview_active;
+
+namespace {
+// One preview: sets fixup_prefs_preview_active and, however the preview
+// ends (the settings layer catches exceptions at its C boundary), clears it
+// and puts back the process globals a preview reaches. The target defaults
+// a preset preview applies configure the default ports through
+// inputdevice_joyport_config(), which calls set_config_changed() and
+// records port memory (keyboard-layout fallbacks, recently used devices);
+// a preview must neither make the running emulator process a change nor
+// alter that memory.
+struct preview_scope {
+	const int changed = config_changed;
+	const int changed_flags = config_changed_flags;
+	struct inputdevice_port_memory* const port_memory = inputdevice_port_memory_save();
+	preview_scope() { fixup_prefs_preview_active = true; }
+	~preview_scope()
+	{
+		fixup_prefs_preview_active = false;
+		config_changed = changed;
+		config_changed_flags = changed_flags;
+		inputdevice_port_memory_restore(port_memory);
+	}
+	preview_scope(const preview_scope&) = delete;
+	preview_scope& operator=(const preview_scope&) = delete;
+};
+}
+
+void fixup_prefs_preview(struct uae_prefs *p)
+{
+	// fixup_cpu() can recompute the boot ROM type through need_uae_boot_rom().
+	const int boot_rom_type = uae_boot_rom_type;
+	{
+		preview_scope scope;
+		fixup_prefs(p, true);
+	}
+	uae_boot_rom_type = boot_rom_type;
+}
+
+int built_in_prefs_preview(struct uae_prefs *p, int model, int config, int compa)
+{
+	preview_scope scope;
+	return built_in_prefs(p, model, config, compa, 0);
+}
+#endif
 
 int quit_program = 0;
 static int restart_program;
@@ -883,11 +925,40 @@ void uae_quit (void)
 	target_quit ();
 }
 
+// The configuration a restart with the pending configuration starts with.
+// Kept apart until the old emulation has shut down, which it does with the
+// active configuration it was built from.
+static struct uae_prefs restart_pending_prefs;
+static bool restart_with_pending;
+
+void uae_restart_with_pending_prefs (void)
+{
+	uae_restart (&currprefs, 0, nullptr);
+	copy_prefs (&changed_prefs, &restart_pending_prefs);
+	restart_with_pending = true;
+}
+
+bool uae_restart_pending (void)
+{
+	return restart_program != 0;
+}
+
+void uae_cancel_restart (void)
+{
+	restart_program = 0;
+	restart_with_pending = false;
+}
+
 /* 0 = normal, 1 = nogui, -1 = disable nogui, -2 = autorestart */
 void uae_restart(struct uae_prefs *p, int opengui, const TCHAR *cfgfile)
 {
-	uae_quit ();
+	// A later restart decides what it starts with.
+	restart_with_pending = false;
+	// Set restart_program before uae_quit() so target_quit() can tell a
+	// restart from a real quit and avoid blocking work that only a quit
+	// needs (for example waiting for the update check's thread).
 	restart_program = opengui == -2 ? 4 : (opengui > 0 ? 1 : (opengui == 0 ? 2 : 3));
+	uae_quit ();
 	restart_config[0] = 0;
 	default_config = 0;
 	if (cfgfile)
@@ -1023,13 +1094,25 @@ void usage()
 	std::cout << " --dump-paths               Resolve startup paths, print them, and exit." << '\n';
 	std::cout << " --dump-config              Print the resolved configuration (defaults, config file and" << '\n';
 	std::cout << "                            command line options, after fixup_prefs) and exit." << '\n';
-	std::cout << " --download-whdboot         Download/update WHDBooter files and exit." << '\n';
+	std::cout << " --settings-schema[=<file>] Print the shared settings layer's options (only the IDs" << '\n';
+	std::cout << "                            listed in <file>), presets, resolution, availability and" << '\n';
+	std::cout << "                            transition tables as JSON and exit." << '\n';
+#ifdef AMIBERRY_NATIVE_UI_TESTS
+	std::cout << " --native-ui-tests=<bundle> Run the native UI bridge tests (an XCTest bundle) where" << '\n';
+	std::cout << "                            the GUI would open, and exit with their result." << '\n';
+#endif
+	std::cout << " --download-whdboot         Download/update the WHDBooter files and exit. WHDLoad" << '\n';
+	std::cout << "                            comes from whdload.de; the RTB files, JST and the" << '\n';
+	std::cout << "                            optional Amiga libraries from Aminet." << '\n';
 	std::cout << " -f <file>                  Load a configuration file." << '\n';
 	std::cout << " --config <file>            " << '\n';
+	std::cout << " --apply-preset <preset>[:<config>[:<compatibility>]]" << '\n';
+	std::cout << "                            Apply a Quickstart preset (for example a1200:1:1) through" << '\n';
+	std::cout << "                            the shared settings layer. Combine with --dump-config." << '\n';
 	std::cout << " --model <Amiga Model>      Amiga model to emulate, from the QuickStart options." << '\n';
 	std::cout << "                            Available options are: A1000, A500, A500P, A600, A2000, A3000, A1200, A4000, CD32 and CDTV.\n" <<
 		'\n';
-	std::cout << " --autoload <file>          Load an RP9 package, an .lha WHDLoad game, or a CD image." << '\n';
+	std::cout << " --autoload <file>          Load an RP9 package, a WHDLoad game (.lha, .lzh, .lzx), or a CD image." << '\n';
 	std::cout << " --cdimage <file>           Load the CD image provided when starting emulation." << '\n';
 	std::cout << " --statefile <file>         Load a save state file." << '\n';
 	std::cout << " -s <option>=<value>        Set one or more configuration options directly, without loading a file." <<
@@ -1038,7 +1121,7 @@ void usage()
 		'\n';
 	std::cout << "\nAdditional options:" << '\n';
 	std::cout << "amiberry <file>             Auto-detect the type of file and use the default action for it." << '\n';
-	std::cout << "                            Supported file types are: .uae configs, .rp9 packages, .lha WHDLoad, CD and disk images." << '\n';
+	std::cout << "                            Supported file types are: .uae configs, .rp9 packages, .lha WHDLoad games, CD and disk images." << '\n';
 	std::cout << " -0 <disk.adf>              Insert specified ADF image into emulated floppy drive 0-3." << '\n';
 	std::cout << " -1 <disk.adf>              " << '\n';
 	std::cout << " -2 <disk.adf>              " << '\n';
@@ -1066,7 +1149,7 @@ void usage()
 	std::cout << " -F <value>                 Fastmem size, value in 1MB blocks, i.e. 2=2MB." << '\n';
 	std::cout << " -b <value>                 Bogomem size, value in 256KB blocks, i.e. 2=512KB." << '\n';
 	std::cout << " -c <value>                 Size of chip memory (in number of 512 KBytes chunks)." << '\n';
-	std::cout << " -I <value>                 Set keyboard layout language. Possible values: de, dk, us, se, fr, it, es." <<
+	std::cout << " -l <value>                 Set keyboard layout language. Possible values: de, dk, us, se, fr, it, es." <<
 		'\n';
 	std::cout << " -O <value>                 Set graphics specs." << '\n';
 	std::cout << " -H <value>                 Color mode." << '\n';
@@ -1203,6 +1286,17 @@ static TCHAR *parsetextpath (const TCHAR *s)
 	}
 #endif
 	return s3;
+}
+
+// The archive types --autoload sends to WHDBooter: it mounts the archive itself
+// as the game drive, and the archive filesystem reads LHA (.lha/.lzh) and LZX
+// alike. --autoload names WHDLoad content explicitly; a positional .lzh/.lzx
+// may be a packed disk image instead.
+static bool is_whdload_archive_extension(const std::string& extension)
+{
+	return _tcsicmp(extension.c_str(), ".lha") == 0
+		|| _tcsicmp(extension.c_str(), ".lzh") == 0
+		|| _tcsicmp(extension.c_str(), ".lzx") == 0;
 }
 
 #ifdef AMIBERRY
@@ -1450,6 +1544,64 @@ static void parse_cmdline (int argc, TCHAR **argv)
 				}
 			}
 		}
+#ifndef LIBRETRO
+		// Applies a Quickstart preset (model[:config[:compatibility]], for
+		// example a1200:1:1) through the shared settings layer; combined
+		// with --dump-config it shows the configuration the preset produces.
+		// The libretro core has no settings layer; RetroArch chooses models
+		// through its own core options.
+		else if (_tcscmp(argv[i], _T("--apply-preset")) == 0) {
+			if (i + 1 == argc) {
+				write_log(_T("Missing argument for '--apply-preset' option.\n"));
+				cmdline_missing_operand = true;
+			}
+			else
+			{
+				auto* const txt = parsetextpath(argv[++i]);
+				TCHAR spec[64] = {};
+				_tcsncpy(spec, txt, sizeof spec / sizeof(TCHAR) - 1);
+				xfree(txt);
+				TCHAR original[64];
+				_tcscpy(original, spec);
+				// model[:config[:compatibility]]: every part must parse
+				// completely and lie within the preset's ranges, so a typo
+				// cannot silently produce another machine.
+				auto parse_part = [](const TCHAR* text, int& out) {
+					if (!text[0])
+						return false;
+					TCHAR* end = nullptr;
+					const long value = _tcstol(text, &end, 10);
+					if (*end || value < 0 || value > 255)
+						return false;
+					out = static_cast<int>(value);
+					return true;
+				};
+				TCHAR* config_part = _tcschr(spec, ':');
+				TCHAR* compa_part = nullptr;
+				if (config_part) {
+					*config_part++ = 0;
+					compa_part = _tcschr(config_part, ':');
+					if (compa_part)
+						*compa_part++ = 0;
+				}
+				const amiberry_settings_preset* preset = amiberry_settings_preset_find(spec);
+				int config = 0;
+				int compatibility = preset ? std::min(1, preset->compatibility_max) : 0;
+				int model = -1;
+				const bool valid = preset
+					&& (!config_part || parse_part(config_part, config))
+					&& (!compa_part || parse_part(compa_part, compatibility))
+					&& amiberry_settings::check_preset(spec, config, compatibility, model) == AMIBERRY_SETTINGS_OK;
+				if (!valid) {
+					write_log(_T("Invalid preset '%s' for '--apply-preset' (model[:config[:compatibility]] within the preset's ranges).\n"),
+						original);
+					cmdline_missing_operand = true;
+				} else {
+					amiberry_settings::apply_preset(currprefs, model, config, compatibility, false);
+				}
+			}
+		}
+#endif
 		else if (_tcscmp(argv[i], _T("--statefile")) == 0) {
 			if (i + 1 == argc) {
 				write_log(_T("Missing argument for '--statefile' option.\n"));
@@ -1500,7 +1652,7 @@ static void parse_cmdline (int argc, TCHAR **argv)
 					else
 						cmdline_config_source_failed = true;
 				}
-				else if (_tcsicmp(txt2.c_str(), ".lha") == 0)
+				else if (is_whdload_archive_extension(txt2))
 				{
 					write_log("WHDLoad... %s\n", txt);
 					add_file_to_mru_list(lstMRUWhdloadList, std::string(txt));
@@ -1535,6 +1687,12 @@ static void parse_cmdline (int argc, TCHAR **argv)
 		{
 			// already handled during the early platform startup scan
 		}
+#ifdef AMIBERRY_NATIVE_UI_TESTS
+		else if (_tcsncmp(argv[i], _T("--native-ui-tests="), 18) == 0)
+		{
+			// handled in amiberry_main(); the tests run in gui_init()
+		}
+#endif
 		else if (_tcscmp(argv[i], _T("-s")) == 0)
 		{
 			if (i + 1 == argc) {
@@ -1592,6 +1750,7 @@ static void parse_cmdline (int argc, TCHAR **argv)
 				else
 					cmdline_config_source_failed = true;
 			}
+			// Only .lha: an LZX- or LZH-packed disk image goes to DF0: below.
 			else if (_tcsicmp(txt2.c_str(), ".lha") == 0)
 			{
 				write_log("WHDLoad... %s\n", txt);
@@ -1869,6 +2028,19 @@ int dump_config_and_exit(int argc, TCHAR* argv[])
 			fprintf(stderr, "; corrections applied to the resolved configuration:\n%s", corrections);
 		xfree(corrections);
 	}
+	// Entries no parser took (the dump echoes them back as they were):
+	// reported, so a key the writer spells differently from the parser
+	// does not pass for a stored setting.
+	bool unknown_reported = false;
+	for (const struct strlist* line = currprefs.all_lines; line; line = line->next) {
+		if (!line->unknown)
+			continue;
+		if (!unknown_reported) {
+			fprintf(stderr, "; unknown configuration entries:\n");
+			unknown_reported = true;
+		}
+		fprintf(stderr, "%s=%s\n", line->option, line->value ? line->value : _T(""));
+	}
 	return 0;
 }
 #endif
@@ -2086,6 +2258,10 @@ void real_main (int argc, TCHAR **argv)
 	default_config = 1;
 
 	while (restart_program) {
+		if (restart_with_pending) {
+			copy_prefs(&restart_pending_prefs, &currprefs);
+			restart_with_pending = false;
+		}
 		copy_prefs(&currprefs, &changed_prefs);
 		const auto ret = real_main2 (argc, argv);
 		if (ret == 0 && quit_to_gui)

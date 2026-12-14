@@ -62,10 +62,88 @@ if grep -q '^joyportdefault0=' "$work/joyport-invalid-default.txt"; then
 	exit 1
 fi
 
+# Input device mappings whose block begins with the mapping line itself,
+# without the name/empty/... header lines the editors write, must load for
+# the device kind the option spells. Without the header the parser used to
+# keep the previous device kind, took the missing-device path for the
+# keyboard and strdup'ed its absent names (SIGSEGV in read_inputdevice_config;
+# configs hand-written after desktop Amiberry/WinUAE examples do this).
+printf 'input.config=1\ninput.1.keyboard.0.button.58=SPC_FLOPPY0\ninput.1.mouse.0.axis.0=MOUSE1_HORIZ.0\ninput.1.joystick.0.button.0=JOY1_FIRE_BUTTON.0\ninput.1.joystick.1.button.0=JOY1_FIRE_BUTTON.0\n' > "$work/headerless-input.uae"
+"$bin" --dump-config -f "$work/headerless-input.uae" > "$work/headerless-input.txt" 2> "$work/headerless-input_err.txt" \
+	|| { echo "headerless input mapping lines crashed config parsing" >&2; exit 1; }
+if grep -q '^input\.1\.' "$work/headerless-input_err.txt"; then
+	echo "headerless input mapping lines were not consumed by the input parser:" >&2
+	grep '^input\.1\.' "$work/headerless-input_err.txt" >&2
+	exit 1
+fi
+
+# Network targets use a backend name, not a hardfile path, and attach only to SCSI.
+printf 'uaehf0=net,rw,:HD_test,0,0,0,512,0,,scsi4_a2091\nuaehf1=net1,rw,:slirp,0,0,0,512,0,,uae0\n' > "$work/scsinet.uae"
+"$bin" --dump-config -f "$work/scsinet.uae" > "$work/scsinet.txt" 2>/dev/null
+check "$work/scsinet.txt" '^uaehf0=net0,rw,:HD_test,0,0,0,512,0,,scsi4_a2091'
+if grep -q '^uaehf[0-9][0-9]*=net1,' "$work/scsinet.txt"; then
+	echo "SCSI network target accepted on a non-SCSI controller" >&2
+	exit 1
+fi
+
 # Defaults-only dump: header present, exits cleanly.
 "$bin" --dump-config > "$work/def.txt" 2> "$work/def_err.txt"
 check "$work/def.txt" '^; --dump-config: resolved configuration'
 check "$work/def.txt" '^; configuration file: (built-in defaults)$'
+check "$work/def.txt" '^amiberry\.slirp_ftp_active=false$'
+
+# The active FTP opt-in must survive loading and saving a .uae config.
+printf 'amiberry.slirp_ftp_active=true\n' > "$work/slirp-ftp-active.uae"
+"$bin" --dump-config -f "$work/slirp-ftp-active.uae" > "$work/slirp-ftp-active.txt" 2>/dev/null
+check "$work/slirp-ftp-active.txt" '^amiberry\.slirp_ftp_active=true$'
+if grep -q '^amiberry\.slirp_ftp_active=false$' "$work/slirp-ftp-active.txt"; then
+	echo "active FTP opt-in was echoed without replacing the default" >&2
+	exit 1
+fi
+
+"$bin" --dump-config -f "$work/slirp-ftp-active.uae" -s amiberry.slirp_ftp_active=false > "$work/slirp-ftp-disabled.txt" 2>/dev/null
+check "$work/slirp-ftp-disabled.txt" '^amiberry\.slirp_ftp_active=false$'
+if grep -q '^amiberry\.slirp_ftp_active=true$' "$work/slirp-ftp-disabled.txt"; then
+	echo "active FTP opt-in was retained after an explicit disable" >&2
+	exit 1
+fi
+
+# The target option is parsed from a config and from -s, then the same
+# serialization path a saved .uae uses retains its explicit false value.
+printf 'amiberry.multithreaded_denise=false\n' > "$work/multithreaded-denise.uae"
+"$bin" --dump-config -f "$work/multithreaded-denise.uae" > "$work/multithreaded-denise.txt" 2>/dev/null
+check "$work/multithreaded-denise.txt" '^amiberry.multithreaded_denise=false$'
+"$bin" --dump-config -s amiberry.multithreaded_denise=false > "$work/multithreaded-denise-cli.txt" 2>/dev/null
+check "$work/multithreaded-denise-cli.txt" '^amiberry.multithreaded_denise=false$'
+
+# PearPC was removed: a configuration that chose it resolves to the
+# automatic PPC implementation, and QEMU still round-trips. The option is
+# written only while PPC is on, and only by builds with PPC support: the
+# QEMU round trip tells whether this build has it.
+ppc='cpu_type=68060\nppc_model=automatic\n'
+printf "${ppc}ppc_implementation=qemu\n" > "$work/qemu.uae"
+"$bin" --dump-config -f "$work/qemu.uae" > "$work/qemu.txt" 2>/dev/null
+if grep -q '^ppc_implementation=' "$work/qemu.txt"; then
+	check "$work/qemu.txt" '^ppc_implementation=qemu$'
+	printf "${ppc}ppc_implementation=pearpc\n" > "$work/pearpc.uae"
+	"$bin" --dump-config -f "$work/pearpc.uae" > "$work/pearpc.txt" 2> "$work/pearpc_err.txt"
+	check "$work/pearpc.txt" '^ppc_implementation=auto$'
+	if grep -q 'Unknown value' "$work/pearpc_err.txt"; then
+		echo "ppc_implementation=pearpc was reported as an unknown value" >&2
+		exit 1
+	fi
+
+	# A PPC board always runs the PPC: without ppc_model, or with an empty one
+	# (Disabled), the PPC is set to manual, saved so, and reported.
+	printf 'cpu_type=68060\ncpuboard_type=CyberStormPPC\n' > "$work/ppc-board.uae"
+	"$bin" --dump-config -f "$work/ppc-board.uae" > "$work/ppc-board.txt" 2> "$work/ppc-board_err.txt"
+	check "$work/ppc-board.txt" '^ppc_model=manual$'
+	check "$work/ppc-board_err.txt" 'cannot be disabled while a PPC accelerator board is selected'
+	printf 'cpu_type=68060\ncpuboard_type=CyberStormPPC\nppc_model=\n' > "$work/ppc-board-off.uae"
+	"$bin" --dump-config -f "$work/ppc-board-off.uae" > "$work/ppc-board-off.txt" 2> "$work/ppc-board-off_err.txt"
+	check "$work/ppc-board-off.txt" '^ppc_model=manual$'
+	check "$work/ppc-board-off_err.txt" 'cannot be disabled while a PPC accelerator board is selected'
+fi
 
 # Deterministic: two runs of the same config are byte-identical, so dumps
 # from two machines can be compared with diff.
@@ -90,6 +168,42 @@ printf 'not-really-an-archive' > "$work/game.lha"
 [ -s "$work/lha.txt" ] || { echo "lha autoload dump produced no output" >&2; exit 1; }
 dir_count="$(find "$work" -type d | wc -l | tr -d ' ')"
 [ "$dir_count" -eq 1 ] || { echo "dump-config created directories during WHDLoad autoload" >&2; exit 1; }
+
+# WHDBooter boots .lzh and .lzx archives the same way: the archive becomes
+# the game drive. --autoload must accept them rather than fail as unknown.
+for ext in lzh lzx; do
+	printf 'not-really-an-archive' > "$work/game.$ext"
+	"$bin" --dump-config --autoload "$work/game.$ext" > "$work/$ext.txt" 2>/dev/null \
+		|| { echo "$ext autoload dump failed" >&2; exit 1; }
+	check "$work/$ext.txt" "^filesystem2=rw,DH1:Games:.*game\\.$ext,0\$"
+done
+
+# A hardfile's filesystem name that needs quotes (here for its comma) is
+# written with minimal escaping and must be read back the same way: a
+# backslash in it stays, as it does in a Windows path, and a quote in it
+# is written as \". Only the name's own part is compared: a Windows build
+# writes the temporary directory in its native form.
+printf 'hardfile2=rw,DH1:%s/disk.hdf,32,1,2,512,0,"%s/fs,dir\\l\\Fast\\"FS",uae0\n' "$work" "$work" > "$work/hdf-filesys.uae"
+"$bin" --dump-config -f "$work/hdf-filesys.uae" > "$work/hdf-filesys.txt" 2>/dev/null
+grep '^hardfile2=' "$work/hdf-filesys.txt" | grep -qF 'fs,dir\l\Fast\"FS",uae0' || {
+	echo "hardfile2 filesystem name did not survive loading:" >&2
+	grep '^hardfile2=' "$work/hdf-filesys.txt" >&2
+	exit 1
+}
+
+# WHDBooter assigns the joystick ports; -s options after --autoload replace
+# its choice (front ends pass the user's port choices this way).
+check "$work/lha.txt" '^joyport0=mouse$'
+"$bin" --dump-config --autoload "$work/game.lha" -s joyport0=kbd2 -s joyport1=kbd3 > "$work/lha-ports.txt" 2>/dev/null
+check "$work/lha-ports.txt" '^joyport0=kbd2$'
+check "$work/lha-ports.txt" '^joyport1=kbd3$'
+
+# A CD32 title gets CD32 pads from WHDBooter; a port device chosen after
+# --autoload replaces the device but keeps the pad mode.
+printf 'not-really-an-archive' > "$work/game_CD32.lha"
+"$bin" --dump-config --autoload "$work/game_CD32.lha" -s joyport1=kbd3 > "$work/cd32-ports.txt" 2>/dev/null
+check "$work/cd32-ports.txt" '^joyport1=kbd3$'
+check "$work/cd32-ports.txt" '^joyport1mode=cd32joy$'
 
 # A config file that fails to load must fail the dump: exit non-zero, no
 # stdout, and a stderr explanation -- never a defaults dump masquerading as

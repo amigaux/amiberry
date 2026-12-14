@@ -49,6 +49,8 @@
 #include "uaeresource.h"
 #include "inputdevice.h"
 #include "clipboard.h"
+#include "keybuf.h"
+#include "keymap_typing.h"
 #include "consolehook.h"
 #include "blkdev.h"
 #include "isofs_api.h"
@@ -634,6 +636,12 @@ int get_filesys_unitconfig (struct uae_prefs *p, int index, struct mountedinfo *
 	memset (mi, 0, sizeof (struct mountedinfo));
 	memset (&uitmp, 0, sizeof uitmp);
 	_tcscpy(mi->rootdir, uci->ci.rootdir);
+	if (uci->ci.type == UAEDEV_NET) {
+		mi->size = -1;
+		mi->ismounted = true;
+		mi->ismedia = true;
+		return FILESYS_NET;
+	}
 	if (!ui) {
 		ui = &uitmp;
 		if (uci->ci.type == UAEDEV_DIR) {
@@ -866,6 +874,9 @@ TCHAR *filesys_createvolname (const TCHAR *volname, const TCHAR *rootdir, struct
 static int set_filesys_volume (const TCHAR *rootdir, int *flags, bool *readonly, bool *emptydrive, struct zvolume **zvp)
 {
 	*emptydrive = 0;
+#ifdef AMIBERRY
+	my_register_mount_root (rootdir);
+#endif
 	if (my_existsfile (rootdir)) {
 		struct zvolume *zv;
 		zv = zfile_fopen_archive (rootdir);
@@ -1190,7 +1201,9 @@ int kill_filesys_unitconfig (struct uae_prefs *p, int nr)
 	} else {
 		pcmcia_disk_reinsert(p, &uci->ci, true);
 	}
-	while (nr < MOUNT_CONFIG_SIZE) {
+	/* The last entry has no successor to move down (reading one would run
+	   past the array). */
+	while (nr < MOUNT_CONFIG_SIZE - 1) {
 		memmove (&p->mountconfig[nr], &p->mountconfig[nr + 1], sizeof (struct uaedev_config_data));
 		nr++;
 	}
@@ -1234,7 +1247,12 @@ static void allocuci (struct uae_prefs *p, int nr, int idx)
 
 static const TCHAR *getunittype(struct uaedev_config_info *uci)
 {
-	return uci->type == UAEDEV_CD ? _T("CD") : (uci->type == UAEDEV_TAPE ? _T("TAPE") : _T("HD"));
+	switch (uci->type) {
+	case UAEDEV_CD: return _T("CD");
+	case UAEDEV_TAPE: return _T("TAPE");
+	case UAEDEV_NET: return _T("NET");
+	default: return _T("HD");
+	}
 }
 
 static int cpuboard_hd;
@@ -2601,23 +2619,9 @@ void filesys_flush_cache (void)
 
 static void update_child_names (Unit *unit, a_inode *a, a_inode *parent)
 {
-	int l0 = uaetcslen (parent->nname) + 2;
-
 	while (a != 0) {
-		TCHAR *name_start;
-		TCHAR *new_name;
-		TCHAR dirsep[2] = { FSDB_DIR_SEPARATOR, '\0' };
-
 		a->parent = parent;
-		name_start = _tcsrchr (a->nname, FSDB_DIR_SEPARATOR);
-		if (name_start == 0) {
-			write_log (_T("malformed file name"));
-		}
-		name_start++;
-		new_name = xmalloc (TCHAR, uaetcslen (name_start) + l0);
-		_tcscpy (new_name, parent->nname);
-		_tcscat (new_name, dirsep);
-		_tcscat (new_name, name_start);
+		TCHAR *new_name = build_nname (parent->nname, nname_begin (a->nname));
 		xfree (a->nname);
 		a->nname = new_name;
 		if (a->child)
@@ -2634,6 +2638,29 @@ static void move_aino_children (Unit *unit, a_inode *from, a_inode *to)
 	from->child = 0;
 	update_child_names (unit, to->child, to);
 }
+/* Dispose of the cached a_inodes below a directory, except those that are
+   still in use, and those above them.  Returns true if none is left.  */
+static bool dispose_children (Unit *unit, a_inode *dir)
+{
+	a_inode **aip = &dir->child;
+	bool all = true;
+
+	if (dir->exnext_count > 0)
+		return dir->child == 0;
+	while (*aip) {
+		a_inode *aino = *aip;
+		aino_test (aino);
+		if (aino->shlock > 0 || aino->elock || !dispose_children (unit, aino)) {
+			all = false;
+			aip = &aino->sibling;
+			continue;
+		}
+		de_recycle_aino (unit, aino);
+		dispose_aino (unit, aip, aino);
+	}
+	return all;
+}
+
 
 static void delete_aino (Unit *unit, a_inode *aino)
 {
@@ -2645,6 +2672,18 @@ static void delete_aino (Unit *unit, a_inode *aino)
 	aino->dirty = 1;
 	aino->deleted = 1;
 	de_recycle_aino (unit, aino);
+	/* A directory that disappeared on the host can still have cached
+	   children, which point back to it as their parent.  Dispose of them
+	   with it, or, if any of them is still in use, keep it.  */
+	if (aino->child && !dispose_children (unit, aino)) {
+		write_log (_T("FILESYS: keeping deleted directory '%s', its contents are in use\n"), aino->nname);
+		return;
+	}
+
+	if (!aino->parent) {
+		write_log(_T("FILESYS: attempting to delete inode '%s' without parent?\n"), aino->nname);
+		return;
+	}
 
 	/* If any ExKeys are currently pointing at us, advance them.  */
 	if (aino->parent->exnext_count > 0) {
@@ -2732,11 +2771,17 @@ static a_inode *aino_from_lock(TrapContext *ctx, Unit *unit, uaecptr lock)
 
 TCHAR *build_nname (const TCHAR *d, const TCHAR *n)
 {
-	TCHAR dsep[2] = { FSDB_DIR_SEPARATOR, 0 };
-	TCHAR *p = xmalloc (TCHAR, uaetcslen (d) + 1 + uaetcslen (n) + 1);
-	_tcscpy (p, d);
-	_tcscat (p, dsep);
-	_tcscat (p, n);
+	size_t len = uaetcslen (d);
+	bool add_separator = len == 0 || !nname_is_separator (d[len - 1]);
+#if defined(_WIN32) && defined(AMIBERRY)
+	if (!add_separator && d[len - 1] == '\\')
+		add_separator = !my_nname_backslash_is_separator (d, len);
+#endif
+	TCHAR *p = xmalloc (TCHAR, len + add_separator + uaetcslen (n) + 1);
+	memcpy (p, d, len * sizeof (TCHAR));
+	if (add_separator)
+		p[len++] = FSDB_DIR_SEPARATOR;
+	_tcscpy (p + len, n);
 	return p;
 }
 
@@ -3078,7 +3123,7 @@ static a_inode *lookup_child_aino_for_exnext (Unit *unit, a_inode *base, TCHAR *
 		int l1 = uaetcslen (c->nname);
 		/* Note: using _tcscmp here.  */
 		if (l0 <= l1 && _tcscmp (rel, c->nname + l1 - l0) == 0
-			&& (l0 == l1 || c->nname[l1-l0-1] == FSDB_DIR_SEPARATOR) && c->mountcount == unit->mountcount)
+			&& (l0 == l1 || nname_is_separator (c->nname[l1-l0-1])) && c->mountcount == unit->mountcount)
 			break;
 		c = c->sibling;
 	}
@@ -3656,15 +3701,15 @@ static Key *new_key (Unit *unit)
 	return k;
 }
 
-static bool filedir_exists(Unit *unit, a_inode *aino)
+static bool filedir_exists_host_directory(Unit *unit, a_inode *aino)
 {
-	struct mystat statbuf;
-	bool ok = true;
-	if (unit->volflags & MYVOLUMEINFO_ARCHIVE)
-		ok = zfile_stat_archive(aino->nname, &statbuf) != 0;
-	else if (unit->volflags & MYVOLUMEINFO_CDFS)
-		ok = isofs_stat(unit->ui.cdfs_superblock, aino->uniq_external, &statbuf);
-	else {
+	bool ok;
+	// check directory filesystem because it can be modified host side.
+	if (unit->volflags & MYVOLUMEINFO_ARCHIVE) {
+		ok = true;
+	} else if (unit->volflags & MYVOLUMEINFO_CDFS) {
+		ok = true;
+	} else {
 		ok = my_existsfiledir(aino->nname);
 	}
 	return ok;
@@ -3964,7 +4009,7 @@ static void action_lock(TrapContext *ctx, Unit *unit, dpacket *packet)
 		err = ERROR_OBJECT_IN_USE;
 	}
 	if (err == 0) {
-		if (!filedir_exists(unit, a)) {
+		if (!filedir_exists_host_directory(unit, a)) {
 			delete_aino(unit, a);
 			err = ERROR_OBJECT_NOT_AROUND;
 		}
@@ -4009,7 +4054,7 @@ static void action_make_link(TrapContext *ctx, Unit *unit, dpacket *packet)
 	int type = GET_PCK_ARG4 (packet);
 	a_inode *a1, *a2;
 	int err;
-	TCHAR tmp[256], tmp2[MAX_DPATH], tmp3[MAX_DPATH];
+	TCHAR tmp[256], tmp3[MAX_DPATH];
 
 	_tcscpy (tmp, bstr(ctx, unit, name));
 	a1 = aino_from_lock(ctx, unit, lock);
@@ -4044,15 +4089,14 @@ static void action_make_link(TrapContext *ctx, Unit *unit, dpacket *packet)
 			a3 = find_aino(ctx, u, 0, link, &err);
 			if (err || !a3)
 				continue;
-			_tcscpy (tmp2, a1->nname);
-			_tcscat (tmp2, FSDB_DIR_SEPARATOR_S);
-			_tcscat (tmp2, tmp);
+			TCHAR *tmp2 = build_nname (a1->nname, tmp);
 			tmp3[0] = 0;
 			action_read_link_add_parent (u, a3, tmp3);
 			if (!my_createshortcut (tmp2, a3->nname, tmp3)) {
 				PUT_PCK_RES1 (packet, DOS_FALSE);
 				PUT_PCK_RES2 (packet, dos_errno ());
 			}
+			xfree (tmp2);
 			return;
 		}
 		// real Amiga softlinks would accept invalid paths too, we won't.
@@ -7359,6 +7403,25 @@ static int filesys_thread (void *unit_v)
 }
 #endif
 
+// The keymap hook in filesys.asm runs for CD_SETKEYMAP (the keymap of one
+// console unit), CD_SETDEFAULTKEYMAP and keymap.library's SetKeyMapDefault.
+// Only the default keymap is the layout the Shell types on. A2 holds the
+// KeyMap; the hook has pushed d0-d7/a0-a6 and 8 bytes of locals before the
+// call that got here, so the A1 it was entered with (console.device's
+// IORequest) is at A7 + 4 + 8 + 8 * 4 + 4. For SetKeyMapDefault that slot
+// holds whatever A1 was, which is not an IORequest for this KeyMap.
+static bool keymap_hook_is_unit_keymap(TrapContext *ctx)
+{
+	const uaecptr slot = trap_get_areg(ctx, 7) + 48;
+	if (!trap_valid_address(ctx, slot, 4))
+		return false;
+	const uaecptr request = trap_get_long(ctx, slot);
+	if (!trap_valid_address(ctx, request, 44))
+		return false;
+	const int command = trap_get_word(ctx, request + 28); // io_Command
+	return command == 10 && trap_get_long(ctx, request + 40) == trap_get_areg(ctx, 2); // CD_SETKEYMAP, io_Data
+}
+
 /* Talk about spaghetti code... */
 static uae_u32 REGPARAM2 filesys_handler(TrapContext *ctx)
 {
@@ -7517,6 +7580,7 @@ static void filesys_reset2 (void)
 
 void filesys_reset (void)
 {
+	keybuf_clear_guest_keymap();
 	exter_added = false;
 	clock_sync_pending = false;
 	if (isrestore ())
@@ -7875,19 +7939,17 @@ static uae_u32 REGPARAM2 filesys_diagentry (TrapContext *ctx)
 #ifdef WITH_TABLETLIBRARY
 	resaddr = tabletlib_startup(ctx, resaddr);
 #endif
-#ifdef RETROPLATFORM
-	if (rp_isactive()) {
-		trap_put_word(ctx, resaddr + 0x0, 0x4afc);
-		trap_put_long(ctx, resaddr + 0x2, resaddr);
-		trap_put_long(ctx, resaddr + 0x6, resaddr + 0x1A);
-		trap_put_word(ctx, resaddr + 0xA, 0x0100); /* RTF_COLDSTART; Version 0 */
-		trap_put_word(ctx, resaddr + 0xC, 0x0000); /* NT_UNKNOWN; pri */
-		trap_put_long(ctx, resaddr + 0xE, keymaphook_name);
-		trap_put_long(ctx, resaddr + 0x12, keymaphook_id);
-		trap_put_long(ctx, resaddr + 0x16, keymaphook_initcode);
-		resaddr += 0x1A;
-	}
-#endif
+	// Reports the guest's keymap, for typing the clipboard on the guest's
+	// keyboard layout (and for RetroPlatform).
+	trap_put_word(ctx, resaddr + 0x0, 0x4afc);
+	trap_put_long(ctx, resaddr + 0x2, resaddr);
+	trap_put_long(ctx, resaddr + 0x6, resaddr + 0x1A);
+	trap_put_word(ctx, resaddr + 0xA, 0x0100); /* RTF_COLDSTART; Version 0 */
+	trap_put_word(ctx, resaddr + 0xC, 0x0000); /* NT_UNKNOWN; pri */
+	trap_put_long(ctx, resaddr + 0xE, keymaphook_name);
+	trap_put_long(ctx, resaddr + 0x12, keymaphook_id);
+	trap_put_long(ctx, resaddr + 0x16, keymaphook_initcode);
+	resaddr += 0x1A;
 
 	last_resident = resaddr;
 
@@ -9295,9 +9357,20 @@ static uae_u32 REGPARAM2 mousehack_done (TrapContext *ctx)
 		// boot rom copy done
 		return boot_rom_copy(ctx, trap_get_dreg(ctx, 2), 1);
 	} else if (mode == 21) {
-		// keymap hook
+		// keymap hook: a1 = flat copy of the keymap, d0 = its size
+		const uaecptr data = trap_get_areg(ctx, 1);
+		const uae_u32 size = trap_get_dreg(ctx, 0);
+		if (keymap_hook_is_unit_keymap(ctx)) {
+			write_log(_T("keymap hook: console unit keymap %08x ignored\n"), trap_get_areg(ctx, 2));
+		} else if (size >= KEYMAP_DATA_MIN && size <= KEYMAP_DATA_MAX && trap_valid_address(ctx, data, size)) {
+			write_log(_T("keymap hook: default keymap %08x, %u bytes\n"), trap_get_areg(ctx, 2), size);
+			std::vector<uae_u8> keymap(size);
+			trap_get_bytes(ctx, keymap.data(), data, size);
+			keybuf_set_guest_keymap(keymap.data(), keymap.size());
+		}
 #ifdef RETROPLATFORM
-		rp_keymap(ctx, trap_get_areg(ctx, 1), trap_get_dreg(ctx, 0));
+		if (rp_isactive())
+			rp_keymap(ctx, data, size);
 #endif
 		return 1;
 	} else if (mode == 101) {
@@ -9818,15 +9891,12 @@ static a_inode *restore_filesys_get_base (Unit *u, TCHAR *npath)
 
 static TCHAR *makenativepath (UnitInfo *ui, TCHAR *apath)
 {
-	TCHAR *pn;
 	/* create native path. FIXME: handle 'illegal' characters */
-	const size_t pn_len = uaetcslen (apath) + 1 + uaetcslen (ui->rootdir) + 1;
-	pn = xcalloc (TCHAR, pn_len);
-	_sntprintf (pn, pn_len, _T("%s/%s"), ui->rootdir, apath);
+	TCHAR *pn = build_nname (ui->rootdir, apath);
 	if (FSDB_DIR_SEPARATOR != '/') {
-		for (int i = 0; i < uaetcslen (pn); i++) {
-			if (pn[i] == '/')
-				pn[i] = FSDB_DIR_SEPARATOR;
+		for (TCHAR *p = pn + uaetcslen (ui->rootdir); *p; ++p) {
+			if (*p == '/')
+				*p = FSDB_DIR_SEPARATOR;
 		}
 	}
 	return pn;

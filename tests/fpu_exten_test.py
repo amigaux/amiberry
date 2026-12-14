@@ -6,24 +6,16 @@ loads +-inf, quiet and signalling NaNs with payloads, +-0, a denormal and two
 normal values in extended precision with FMOVE.X and with FMOVEM.X, stores
 them back the same way, and stores the FPSR after each load; then loads
 +-inf, +-NaN, +-0 and -1.5 as doubles and stores them with FMOVE.X and
-FMOVEM.X. Runs as tests/fpu_fcmp_test.py:
-  - 68030 + 68882, the native FPU code with fpu_strict off and on, and the
-    softfloat code (fpu_softfloat);
-  - 68030 + 68881, native;
-  - 68040 and 68060 with their FPUs, native and softfloat; here with
-    fpu_no_unimplemented off, so the denormal is converted instead of
-    trapping to the (absent) FPSP.
-The softfloat runs are checked against the MC68881/MC68882 behaviour:
-FMOVE.X keeps the value and the NaN payload, a signalling NaN is loaded
-quiet (fraction bit 62 set) with SNAN and IOP, FMOVEM.X moves the 96 bits
-untouched and leaves the FPSR alone, an infinity is stored with a zero
-fraction. The native code keeps values in host doubles and NaNs whole beside
-them, so its NaNs are checked against the same MC68881/MC68882 behaviour
-(a NaN loaded as a double gets its explicit integer bit set), and the rest
-against what a double can hold: an extended denormal is below the double
-range and becomes zero, pi is rounded to 53 bits, FMOVEM.X of a number
-converts like FMOVE.X. Infinities, zeros, NaN-ness, signs and the condition
-codes must be exact in every run.
+FMOVEM.X. Runs as tests/fpu_fcmp_test.py, the 68040 and 68060 with
+fpu_no_unimplemented off, so the denormal is converted instead of trapping
+to the (absent) FPSP. Each run is checked against the MC68881/MC68882
+behaviour: FMOVE.X keeps the value and the NaN payload, a signalling NaN is
+loaded quiet (fraction bit 62 set) with SNAN and IOP, FMOVEM.X moves the 96
+bits untouched and leaves the FPSR alone, an infinity is stored with a zero
+fraction; the explicit integer bit of an infinity or a NaN is not compared.
+A run with fpu_core=host (none by default) is checked against what a host
+double holds instead: an extended denormal becomes zero, pi is rounded to 53
+bits, a NaN loaded as a double gets its explicit integer bit set.
 With AMIBERRY_BASELINE_BIN set, the cases whose results differ from that
 binary's are listed (informational).
 
@@ -232,7 +224,7 @@ def main():
     try:
         rom = rom_image(work)
         for name, cpu, fpu, extra in RUNS:
-            native = "fpu_softfloat=true" not in extra
+            native = "fpu_core=host" in extra
             res = run_one(binary, env, work, rom, name, cpu, fpu, extra, "test")
             check_results(name, res, native)
             if baseline:

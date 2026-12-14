@@ -106,6 +106,8 @@ extern int kb_cd32_retroarch_player4[23];
 
 extern const TCHAR* find_inputevent_name(int key);
 extern int find_inputevent(const TCHAR* key);
+extern int custom_event_of(const TCHAR* value);
+extern const TCHAR* custom_event_name(int event);
 extern int find_in_array(const int arr[], int n, int key);
 extern const int default_button_mapping[];
 extern const int default_axis_mapping[];
@@ -156,6 +158,10 @@ extern void amiberry_preserve_port_joystick_custom_mapping(int portnum,
 	const TCHAR* name, const TCHAR* configname);
 extern void amiberry_clear_port_joystick_custom_mapping(int portnum);
 extern void amiberry_clear_port_joystick_custom_mappings();
+// Applies the custom-control lines a configuration carried for a port that
+// had no joystick while the file parsed, now that the port's device is
+// assigned (the on-screen joystick); see amiberry_input.cpp.
+extern void amiberry_apply_pending_custom_options(int portnum);
 extern bool amiberry_get_port_joystick_custom_mapping(int portnum,
 	const TCHAR* name, const TCHAR* configname, controller_mapping& mapping);
 extern void amiberry_set_port_joystick_custom_mapping(int portnum,

@@ -24,6 +24,8 @@
         <true/>
         <key>NSCameraUsageDescription</key>
         <string>Amiberry uses the camera when it is selected as a genlock capture source.</string>
+        <key>NSMicrophoneUsageDescription</key>
+        <string>Amiberry uses the microphone as the recording input of the sampler and the emulated sound cards.</string>
         <key>CFBundleShortVersionString</key>
         <string>${MACOSX_BUNDLE_SHORT_VERSION_STRING}</string>
         <key>CFBundleVersion</key>
@@ -32,8 +34,12 @@
         <true/>
         <key>NSHumanReadableCopyright</key>
         <string>${MACOSX_BUNDLE_COPYRIGHT}</string>
+        ${AMIBERRY_MACOS_STORE_PLIST_KEYS}
         <key>LSApplicationCategoryType</key>
-        <string>public.app-category.games</string>
+        <string>public.app-category.entertainment</string>
+        <!-- Game Mode came with the games category; Entertainment keeps it this way. -->
+        <key>LSSupportsGameMode</key>
+        <true/>
 		<key>CFBundleDocumentTypes</key>
 		<array>
 			<dict>
@@ -44,7 +50,7 @@
 				<string>uae</string>
 				<string>adf</string>
 				<string>lha</string>
-				<string>ipf</string>
+				${AMIBERRY_PLIST_IPF_EXTENSION}
 				<string>dms</string>
 				<string>cue</string>
 				<string>uss</string>

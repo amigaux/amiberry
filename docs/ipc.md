@@ -58,6 +58,139 @@ in the same emulated frame. A controller that needs the Amiga to observe a
 state, such as a key or mouse button being held down, must wait between the
 press and the release instead of relying on one request per frame.
 
+When the CPU runs on a thread of its own (the default for a 68020 or later at
+the fastest CPU speed, on hosts with more than one CPU core), `READ_MEM`, `WRITE_MEM`, `GET_CPU_REGS` and `DISASSEMBLE`
+temporarily park the CPU worker for each request. Use `PAUSE` when several
+requests must observe the same stopped state. Savestate creation also parks
+the worker while capturing CPU state and RAM. See
+[Multi-threaded CPU](cpu-threading.md) for limitations and diagnostics.
+
+## Joystick and CD32 input
+
+```text
+SEND_JOYSTICK <port> <directions> <buttons>
+```
+
+Send exactly three tab-separated **unsigned decimal integers** (no signs,
+hexadecimal notation, whitespace, or trailing fields). Success is `OK`;
+invalid arguments return `ERROR` with a diagnostic and leave input unchanged.
+
+`port` is an **Amiga port**, not an SDL/host device index:
+
+| Port | Destination |
+| --- | --- |
+| 0 | First Amiga connector, normally the mouse; JOY0DAT, CIA-A fire bit 6 |
+| 1 | Second Amiga connector, normally the joystick; JOY1DAT, CIA-A fire bit 7 |
+| 2 | Parallel joystick adapter, first joystick |
+| 3 | Parallel joystick adapter, second joystick |
+
+`directions` is a complete bitmask: **1=left, 2=right, 4=up, 8=down**.
+Zero is centered; diagonals are sums, for example 5=up-left. Values outside
+0–15 and opposite pairs (left+right or up+down) are errors.
+
+`buttons` is a complete pressed-button bitmask:
+
+| Value | Standard joystick | CD32 pad |
+| --- | --- | --- |
+| 1 | Primary fire | Red |
+| 2 | Secondary fire | Blue |
+| 4 | Not supported | Green |
+| 8 | Not supported | Yellow |
+| 16 | Not supported | Reverse / rewind |
+| 32 | Not supported | Forward |
+| 64 | Not supported | Play / pause |
+
+Zero releases all buttons. Values outside 0–127 are errors. Values above 3
+require an active CD32 pad on port 0 or 1; parallel ports do not support CD32.
+The adapter's secondary fire uses its existing shared spare input line.
+
+The command drives the core's normal joystick direction counters and button
+state. CD32 buttons pass through the existing CIA clock/POT serial shifter;
+they are not substituted into guest register reads. Red and blue also work
+as fire buttons in CD32 two-button mode. Configure the destination with
+`SET_JOYPORT_MODE <port> 3` (joystick), `4` (gamepad), or `7` (CD32); wait for
+`GET_JOYPORT_MODE` to report the new mode before injecting. An explicit mode
+works even with `joyportN=none`; no host controller or keyboard layout is
+required. The command itself does not change modes, device assignments,
+custom mappings, or autofire settings.
+
+Each connection owns an independent state for each port. A request replaces
+that connection's entire state on that port only. Keep the connection open
+while holding input: closing it (including a send-side shutdown once replies
+are drained) releases its injected state. Send
+`SEND_JOYSTICK <port> 0 0` for an explicit release. Emulator resets and input
+configuration reinitialization discard injected holds, including their
+ownership, so later disconnections cannot restore stale presses.
+Rewind/input-recorder snapshots retain legacy physical input state but exclude
+connection-owned holds; restoring one cannot convert injected buttons into
+permanently held physical buttons.
+
+Physical/keyboard-mapped input and other connections are combined with
+injected input, not replaced: releasing one source cannot clear another
+source's hold. Across sources, opposing directions follow the core's normal
+right/down priority. A controller needing an otherwise released port should
+disable physical/keyboard mappings for that port. Commands can run in the
+same emulated frame, so wait between press and release for guest observation.
+
+Example on one persistent connection (fields below are shown with spaces;
+send tabs on the wire):
+
+```text
+SET_JOYPORT_MODE 1 7
+GET_JOYPORT_MODE 1
+# Wait for OK 7 cd32_pad before proceeding.
+SEND_JOYSTICK 1 4 1
+# Wait for the guest to observe up + red.
+SEND_JOYSTICK 1 0 0
+```
+
+Regression checks: `sh tests/test_ipc_joystick.sh` exercises the production
+parser, all masks/ports, CD32 bit mapping, physical-source merging, reset,
+release ownership, and extracted production recorder save/restore paths
+(including negative mutations) without an emulator build. Set `AMIBERRY_BIN` to a
+newly built executable to additionally exercise real JOYDAT, CIA, POT and
+CD32 serial reads over IPC:
+
+```sh
+AMIBERRY_BIN="$PWD/build/amiberry" sh tests/test_ipc_joystick.sh
+```
+
+## Guest clipboard
+
+```text
+SET_CLIPBOARD <base64 of UTF-8 text>
+GET_CLIPBOARD_STATE
+```
+
+`SET_CLIPBOARD` puts text on the guest's clipboard, as Amiberry does when the
+host clipboard changes, and leaves the host clipboard alone. The argument is
+the text as UTF-8 in base64 (standard alphabet, with padding). The guest
+gets it as ISO-8859-1: typographic quotes and dashes become ASCII look-alikes
+and other characters outside Latin-1 become `?`. Text the guest copies reaches
+the host clipboard as UTF-8 the same way. A request is limited to 64 KiB,
+which is about 48 KB of text. The reply is `OK` or `ERROR` with one of these
+reasons:
+
+- `Invalid base64`.
+- `Text too large for the clipboard`.
+- `Clipboard sharing is disabled`: the clipboard sharing setting is off, or
+  sharing was switched off for the session with the Sys Req key.
+- `Guest clipboard not ready`: the guest has no clipboard task yet. It runs
+  only with clipboard sharing on and the UAE boot ROM (a directory or
+  hardfile drive), and it starts a few seconds into the boot.
+
+`GET_CLIPBOARD_STATE` answers `OK` with `ready=0|1` and `pending=0|1`.
+`ready` is 1 while the guest's clipboard task runs and sharing is on.
+`pending` is 1 while text is still on its way to the guest's
+`clipboard.device`, and for half a second after the guest has fetched it, which
+is the time its clipboard task needs to store it. Poll it after
+`SET_CLIPBOARD`; once `pending=0` the guest clipboard holds the text, and
+Right Amiga+V pastes it into programs that support that, such as the Shell
+(through ConClip). Send the `SEND_KEY` presses with a wait between press and
+release, as described above.
+
+An Amiberry without these commands answers `ERROR` with `Unknown command`.
+
 ## Screenshot-driven GUI automation
 
 The safe controller sequence is:
@@ -201,6 +334,159 @@ Amiberry MCP controller currently uses 50 ms between press/move/release
 phases), but that timing and the raw button-mask sequence are private
 implementation details rather than public API parameters.
 
+## Settings edit session
+
+The `SETTINGS_*` commands expose one edit session of the shared settings
+layer (`src/osdep/settings/amiberry_settings.h`), so a controller can edit
+the pending configuration end to end with validation and commit semantics
+instead of the handful of `SET_CONFIG` options. Like every command they run
+on the emulation thread. The session belongs to the IPC server as a whole
+and is shared by every connected controller: one controller's COMMIT
+commits every controller's staged edits, and one's RESET_SESSION discards
+them all. Coordinate controllers accordingly.
+
+- `SETTINGS_GET <id>` replies `OK <id>=<value>` with the value in `.uae`
+  spelling. Unknown option IDs reply `ERROR Unknown option: <id>`.
+- `SETTINGS_SET <id> <value>` stores a checked value in the session and
+  applies the dependent changes the GUI applies. Invalid or unavailable
+  values reply `ERROR` with the reason.
+- `SETTINGS_VALIDATE` runs the core's configuration fixups as a preview and
+  replies `OK` with one field per adjustment they would make
+  (`<id>=<requested>-><adjusted> (<reason>)`), or `OK none`. The session is
+  not modified and nothing is logged.
+- `SETTINGS_COMMIT` stores the session into the pending configuration and
+  replies `OK changed=<true|false> apply=<live|reset|restart>`, the
+  strongest apply class among the changed options. When something changed it
+  also signals the running emulation like `SET_CONFIG` does, so live options
+  take effect at once. The session is closed afterwards.
+- `SETTINGS_APPLY <live|reset|restart>` brings the running emulation up to
+  the pending configuration the way the class `SETTINGS_COMMIT` reported
+  needs: `live` signals it (as COMMIT already does), `reset` also attaches
+  the committed mount list and hard-resets as the GUI's Reboot does, and
+  `restart` restarts the emulation with the pending configuration, without
+  the GUI. Replies `OK` once done (at once while no emulation runs).
+- `SETTINGS_GET_ACTIVE <id>` replies `OK <id>=<value>` with the value the
+  running emulation uses now, which equals the committed one once applied.
+- `SETTINGS_LIST` replies `OK` with every option ID.
+- `SETTINGS_DESCRIBE <id>` replies `OK` with `type=`, `apply=`, `group=`,
+  `default=` and `available=` (now, in the session) fields; `min=`, `max=`
+  and `step=` for numbers, plus `reversed=true` for a number a front end
+  shows as min + max - value (a volume the file stores as attenuation, so
+  `sound_volume=0` is full volume), `unit=<unit>` for the unit of the shown
+  number (`%`, `KB`, `ms`, `s`, `px`, `scanlines`), `scale=<n>` for a number
+  shown as value / n (`gfx_gamma=125` with `scale=10` shows as 12.5, after
+  any reversal) and `level=true` for a level set by feel (a volume, the
+  brightness), which a front end may show as a slider over the range; and
+  one `choice=<value>` field per selectable choice
+  (`unavailable_choice=<value>` for one the session refuses now).
+- `SETTINGS_RESET_SESSION` discards the session's uncommitted edits.
+- `SETTINGS_MOUNTS` replies `OK` with one field per mounted drive
+  (directory, hardfile, CD or tape unit) in the order a `.uae` file lists
+  them, each spelled as the value of its `uaehfN` line, for example
+  `dir,rw,DH0:Work:/home/amiga/work,0`; `OK none` when there are none.
+- `SETTINGS_MOUNT_ADD <value>` appends a drive given in that spelling. It is
+  checked like the hard drive panel's additions: a malformed entry, a device
+  name in use, a controller without a free unit or an entry too long for a
+  configuration line replies `ERROR Invalid mount entry: <value>`, a full
+  list (50 drives) `ERROR The mount list is full`.
+- `SETTINGS_MOUNT_REPLACE <index> <value>` replaces drive `index` (from 0),
+  checked the same way; the drive keeps its place in the list.
+- `SETTINGS_MOUNT_REMOVE <index>` removes drive `index`; later drives move up.
+
+Mount edits are staged in the session like `SETTINGS_SET` edits.
+`SETTINGS_COMMIT` stores the whole list and reports `apply=reset` when it
+changed: drives attach when the emulation resets.
+
+Expansion boards (SCSI, IDE and network controllers, bridgeboards, sound and
+graphics cards, and the machines' built-in controllers; the accelerator
+board is the `cpuboard_*` options) are edited by board type, unit and field:
+
+- `SETTINGS_BOARDS` replies `OK` with one field per board type, its
+  configuration name (`a2091`, `ide_mb`).
+- `SETTINGS_BOARD_DESCRIBE <type>` replies `label=`, `manufacturer=`,
+  `units=` (how many of it a configuration can have; units count from 0),
+  `categories=` (a hexadecimal mask of the `AMIBERRY_BOARD_*` bits in
+  `amiberry_settings.h`) and one `field=<id>` per field of a unit:
+  `enabled` first, then as the board has them `subtype`, `rom_file`,
+  `scsi_id`, `autoboot_disabled`, `inserted`, `dma24bit` and its own
+  settings, `setting:<name>`.
+- `SETTINGS_BOARD_DESCRIBE <type> <field>` replies the field's `type=`,
+  `apply=`, `label=`, `default=` and one `choice=<value>` per choice.
+- `SETTINGS_BOARD_GET <type> <unit> <field>` replies `<field>=<value>` and
+  `available=true|false` (a field of a unit that is not enabled, or one only
+  some variants have, is unavailable).
+- `SETTINGS_BOARD_SET <type> <unit> <field> <value>` stages a change.
+  Enabling a ROM board without a ROM file gives it the scanned ROM of its
+  type, or `:NOROM` (the board without its ROM, until one is set through
+  `rom_file`), so the configuration keeps it; an empty `rom_file` is a
+  board without its ROM. Enabling a built-in controller switches the
+  chipset field the machine has it as: the IDE controller, A3000 or A4000T
+  SCSI (one of the two) and the CD32 FMV cartridge on any machine, PCMCIA
+  and the CDTV controllers through their chipset options (`pcmcia`,
+  `cdtvcd`, `cdtv-cr`), which a custom chipset has.
+
+`SETTINGS_COMMIT` reports `apply=restart` when a board changed: boards are
+built when the emulation starts.
+
+Custom controls set the Amiga input event each button and axis of the
+joystick on a port (0 to 3) triggers, alone (`none`) or with the device's
+hotkey button held (`hotkey`):
+
+- `SETTINGS_CUSTOM_CONTROLS` replies one `<control>=button|axis` per
+  control, by its configuration name (`a`, `dpup`, `leftx`).
+- `SETTINGS_INPUT_EVENTS` replies one field per event a control can
+  trigger, by the name configurations use (`Joy2 Fire/Mouse2 Left Button`,
+  `Space`).
+- `SETTINGS_CUSTOM_CONTROL_GET <port> <none|hotkey> <control>` replies
+  `<control>=<event>`, `available=true|false` and `use=` (the hotkey
+  function that holds the control: `hotkey`, `quit`, `menu`, `reset`,
+  `vkbd`, or empty). The event is `none` for a control set to do nothing,
+  and empty for one left to what the port's mode gives it. It fails while
+  the port has no joystick.
+- `SETTINGS_CUSTOM_CONTROL_SET <port> <none|hotkey> <control> <event>`
+  stages a change (an empty event resets the control); an unavailable
+  control (the device lacks it, or a hotkey function holds it) is refused.
+  `SETTINGS_COMMIT` applies the edits live, for the joystick each port has
+  then.
+
+Host settings are the Global Settings panel (`amiberry.conf`), process-wide
+rather than part of a configuration. The list depends on the build: the
+ImGui GUI's own settings (`Quickstart`, `gui_layout_scale`, `gui_theme`, …)
+are absent from builds without ImGui (the native Apple apps, and Android,
+whose IPC socket is off anyway), `use_adpf`
+exists only on Android, and the update settings are absent from iOS and Mac
+App Store builds:
+
+- `HOST_SETTINGS_LIST` replies one field per setting, its `amiberry.conf` key.
+- `HOST_SETTINGS_GET <id>` replies `<id>=<value>`. A bool is `true` or
+  `false`; a choice's value is the integer the file stores or, for the
+  default devices, the shaders, the custom bezel and the on-screen keyboard
+  layout, the token it stores. A hotkey setting takes the hotkey spelling
+  (`F12`, `LCtrl+F11`, a controller button such as `guide`).
+- `HOST_SETTINGS_SET <id> <value>` changes the live value. A GUI scale
+  outside 50-200 is clamped; the legacy full-screen mode `1` is full-window.
+  Setting `custom_bezel` to an image also turns `use_custom_bezel` on and
+  `use_bezel` off; setting it to `none` turns `use_custom_bezel` off.
+- `HOST_SETTINGS_SAVE` writes `amiberry.conf`.
+
+Configuration files: `LOAD_CONFIG <path>` makes a `.uae` (or `.rp9`) file the
+pending configuration, inserting the floppies it names at once (the rest
+takes effect with `SETTINGS_APPLY restart`, or when the emulation next
+starts); a file that is missing or not a configuration fails and leaves the
+pending configuration as it was. `SAVE_CONFIG <path>` writes the pending
+configuration (`SETTINGS_COMMIT` first to include a session's edits). The
+options `config_description` and `config_category` describe it.
+
+A session that holds no uncommitted edits is reopened from
+the current pending configuration at the next `SETTINGS_*` command, so a
+configuration loaded or changed any other way (`LOAD_CONFIG`, `SET_CONFIG`,
+the GUI) is what subsequent `SETTINGS_GET` and `SETTINGS_SET` see. Staged
+edits are never dropped behind the controller's back: while any uncommitted
+`SETTINGS_SET` or mount edit exists, the session stays open and isolated.
+
+Option IDs and values are exactly the `.uae` keys and spellings the layer
+defines; `amiberry_settings_count()`/`amiberry_settings_at()` list them.
+
 ## Debugger monitor
 
 `MONITOR <text>` runs the same command text as GDB `monitor <text>`. The
@@ -213,11 +499,10 @@ matches the line count. Failure is `ERROR` and a message.
 
 The handler runs on the emulation thread, either between frames or while the
 native debugger is stopped. Read-only commands do not require a stopped CPU.
-Between frames the 68k core is not executing, so a guest memory read is stable
-for the duration of the call. `cpu_threaded=true` is the exception: the CPU
-thread can still be executing, so guest-memory reads and state changes are
-refused. `capabilities`, `execution-status`, `input`, `screenshot`, and the
-list/status commands that do not read guest RAM are still accepted.
+When the CPU runs on the main thread, the 68k core is not executing between
+frames, so a guest memory read is stable for the duration of the call. When
+the CPU runs on a thread of its own, the commands that read guest memory or
+change state park the CPU thread for the duration of the call.
 
 These commands change debugger tables or remap memory banks, and require
 `PAUSE` or a stopped native debugger:
@@ -271,7 +556,48 @@ attaching GDB with `watch remove`, `dma-watch remove`, `condition remove`,
 `exception-mask 0`, `process-break clear`, `history off`, `guest-output off`
 followed by `guest-output clear`, `watch clear-events`, and `input release`.
 The last captured exception (`exception`) does not block GDB; it is dropped
-when that GDB client detaches. D-Bus does not expose `MONITOR`.
+when that GDB client detaches.
+
+## GDB server control
+
+The GDB remote server (`docs/gdb-debugging.md`) can be switched on and off
+without the settings window. The three commands exist only in builds that
+include the GDB server; other builds answer them with the unknown-command error.
+
+`GDB_SERVER_STATUS` replies `OK` with the fields `enabled=0|1`, `port=<n>`,
+`listening=0|1` and `connected=0|1`. `enabled` and `port` are the preference
+in use, `listening` says whether the listener socket is open, and `connected`
+whether a GDB client is attached. The last two follow the preference on the
+next poll of the server, so right after a change they can still show the old
+state. When the server is enabled but could not open its port, for example
+because another program holds it, the reply also has
+`error=cannot listen on 127.0.0.1:<port>`. The server does not retry a failed
+port: free it, then turn the server off, wait a frame, and send
+`GDB_SERVER_ENABLE` again, or change the port.
+
+`GDB_SERVER_ENABLE [port]` turns the server on. `port` is 1 to 65535 and
+defaults to the port already set (2345 unless a configuration changed it).
+Anything else is an `ERROR` with a usage message. `OK` means the preference was
+changed, not that the port is open: the listener opens on the next poll of the
+server, so poll `GDB_SERVER_STATUS` until `listening=1` (or `error=` appears).
+Sending it while the server runs on another port moves the listener and drops
+a connected client. While the server is on, the CPU runs on the main thread;
+turning it on at run time restarts the CPU loop that way before it listens.
+
+`GDB_SERVER_DISABLE` turns the server off. A connected client is
+disconnected and the emulation resumes, as when the **GDB server** checkbox is
+unticked.
+
+These commands set the same run-time preference as the checkbox and the
+**Port** field in the Miscellaneous panel (`debugging_features` and
+`gdb_port`). The change is kept only if the configuration is saved. Neither
+command opens a socket from the IPC handler: the server opens and closes its
+sockets itself, from its own poll in the emulation loop.
+
+Dropping a client with `GDB_SERVER_DISABLE` clears the shared monitor object,
+exactly like a detach, so `MONITOR` state changes work again afterwards and a
+later `GDB_SERVER_ENABLE` accepts a new client. While a client is connected,
+`MONITOR` keeps its ownership rules (see above).
 
 ## Validation status
 

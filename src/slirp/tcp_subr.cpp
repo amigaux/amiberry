@@ -397,7 +397,6 @@ int tcp_fconnect(struct socket *so)
     setsockopt(s,SOL_SOCKET,SO_REUSEADDR,(char *)&opt,sizeof(opt ));
     opt = 1;
     setsockopt(s,SOL_SOCKET,SO_OOBINLINE,(char *)&opt,sizeof(opt ));
-    so_nosigpipe(s);
     
     addr.sin_family = AF_INET;
     if ((so->so_faddr.s_addr & htonl(0xffffff00)) == special_addr.s_addr) {
@@ -481,12 +480,23 @@ void tcp_connect(struct socket *inso)
 		so->so_lport = inso->so_lport;
 	}
 	
-	(void)tcp_mss(sototcpcb(so), 0);
-
 	if ((s = accept(inso->s,(struct sockaddr *)&addr,&addrlen)) < 0) {
 		tcp_close(sototcpcb(so)); /* This will sofree() as well */
 		return;
 	}
+	if (inso->ftp) {
+#ifndef _WIN32
+		if (s >= FD_SETSIZE) {
+			closesocket(s);
+			return;
+		}
+#endif
+		if (!so_ftp_accept(inso, addr.sin_addr)) {
+			closesocket(s);
+			return;
+		}
+	}
+	(void)tcp_mss(sototcpcb(so), 0);
 	fd_nonblock(s);
 	opt = 1;
 	setsockopt(s,SOL_SOCKET,SO_REUSEADDR,(char *)&opt,sizeof(int));
@@ -494,7 +504,6 @@ void tcp_connect(struct socket *inso)
 	setsockopt(s,SOL_SOCKET,SO_OOBINLINE,(char *)&opt,sizeof(int));
 	opt = 1;
 	setsockopt(s,IPPROTO_TCP,TCP_NODELAY,(char *)&opt,sizeof(int));
-	so_nosigpipe(s);
 	
 	so->so_fport = addr.sin_port;
 	so->so_faddr = addr.sin_addr;

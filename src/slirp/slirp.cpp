@@ -283,7 +283,8 @@ int slirp_select_fill(int *pnfds,
 			 * Set for writing if we are connected, can send more, and
 			 * we have something to send
 			 */
-			if (CONN_CANFSEND(so) && so->so_rcv.sb_cc) {
+			if (CONN_CANFSEND(so) && so->so_rcv.sb_cc &&
+			    (!so->ftp || so_ftp_can_write(so))) {
 				FD_SET(so->s, writefds);
 				UPD_NFDS(so->s);
 			}
@@ -538,7 +539,7 @@ void slirp_select_poll(fd_set *readfds, fd_set *writefds, fd_set *xfds)
 
 				/* tcp_input will take care of it */
 			} else {
-				ret = send(so->s, &ret, 0, SLIRP_MSG_NOSIGNAL);
+				ret = slirp_send(so->s, &ret, 0, 0);
 				if (ret < 0) {
 					/* XXX */
 					int error = WSAGetLastError();

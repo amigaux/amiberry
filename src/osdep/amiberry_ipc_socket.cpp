@@ -6,6 +6,11 @@
 #ifdef USE_IPC_SOCKET
 
 #include "amiberry_ipc.h"
+#include "amiberry_ipc_joystick.h"
+#include "settings/amiberry_actions.h"
+#include "settings/amiberry_media.h"
+#include "settings/amiberry_settings.h"
+#include "settings/settings_definitions.h"
 #include "sysdeps.h"
 #include "amiberry_gfx.h"
 #include "options.h"
@@ -15,6 +20,7 @@
 #include "inputdevice.h"
 #include "memory.h"
 #include "disk.h"
+#include "clipboard.h"
 #include "xwin.h"
 #include "sounddep/sound.h"
 #include "filesys.h"
@@ -35,9 +41,12 @@
 #include <iostream>
 #include <memory>
 #include <sstream>
+#include <cctype>
 #include <cstring>
 #include <map>
 #include <algorithm>
+#include <cmath>
+#include <cctype>
 #include <chrono>
 #include <mutex>
 #include <vector>
@@ -72,6 +81,8 @@ static bool ipc_active = false;
 static bool ipc_quit_requested = false;
 static std::mutex ipc_handle_mutex;
 static AmiberryGuiInputConfigState gui_input_config_state;
+static uae_u64 joystick_client_id;
+static uae_u64 next_input_client_id;
 
 // Command handler type
 typedef std::function<std::string(const std::vector<std::string>&)> CommandHandler;
@@ -224,11 +235,44 @@ static std::string guarded_input_response(
 		applied, amiberry_gui_guarded_response_fields(response));
 }
 
-// Command handlers - reusing logic from DBus implementation
+// Command handlers. Runtime actions go through the shared actions API: the
+// handler posts the action and runs it at once (IPC handlers already run on
+// the emulator's main thread), so the reply reports what the action did.
+
+static bool run_posted(amiberry_action_id id, std::string* error)
+{
+	char message[512];
+	message[0] = 0;
+	amiberry_actions_run_pending();
+	const amiberry_action_result result =
+		amiberry_actions_poll(id, message, sizeof message);
+	if (error)
+		*error = message;
+	return result == AMIBERRY_ACTION_DONE;
+}
+
+static std::string run_posted_reply(amiberry_action_id id)
+{
+	std::string error;
+	if (id != 0 && run_posted(id, &error))
+		return make_response(true);
+	return make_response(false, {error.empty() ? "Action was not executed" : error});
+}
+
 static std::string HandleQuit(const std::vector<std::string>& args)
 {
 	if (!currprefs.ipc_disable_logging) {
 		std::cout << "IPC: Received QUIT" << std::endl;
+	}
+	// Posted now, executed by IPCHandle() after this pass has written the
+	// reply, exactly like the old deferred uae_quit(). A full action queue
+	// rejects the post: this handler runs on the main thread, so drain the
+	// queue and try once more, and never acknowledge a quit that will not
+	// happen.
+	if (!amiberry_actions_quit()) {
+		amiberry_actions_run_pending();
+		if (!amiberry_actions_quit())
+			return make_response(false, {"Quit could not be queued"});
 	}
 	ipc_quit_requested = true;
 	return make_response(true);
@@ -239,9 +283,7 @@ static std::string HandlePause(const std::vector<std::string>& args)
 	if (!currprefs.ipc_disable_logging) {
 		std::cout << "IPC: Received PAUSE" << std::endl;
 	}
-	setpaused(3);
-	activationtoggle(0, true);
-	return make_response(true);
+	return run_posted_reply(amiberry_actions_pause());
 }
 
 static std::string HandleResume(const std::vector<std::string>& args)
@@ -249,9 +291,7 @@ static std::string HandleResume(const std::vector<std::string>& args)
 	if (!currprefs.ipc_disable_logging) {
 		std::cout << "IPC: Received RESUME" << std::endl;
 	}
-	resumepaused(3);
-	activationtoggle(0, false);
-	return make_response(true);
+	return run_posted_reply(amiberry_actions_resume());
 }
 
 static std::string HandleReset(const std::vector<std::string>& args)
@@ -274,8 +314,7 @@ static std::string HandleReset(const std::vector<std::string>& args)
 		}
 	}
 
-	uae_reset(hard, keyboard);
-	return make_response(true);
+	return run_posted_reply(amiberry_actions_reset(hard, keyboard));
 }
 
 static std::string HandleScreenshot(const std::vector<std::string>& args)
@@ -312,13 +351,10 @@ static std::string HandleScreenshot(const std::vector<std::string>& args)
 			amiberry_gui_actionable_fields(args[0], snapshot));
 	}
 
-	if (!create_screenshot()) {
-		return make_response(false, {"Failed to create screenshot"});
-	}
-
-	int ret = save_thumb(args[0]);
-	if (ret == 0) {
-		return make_response(false, {"Failed to save screenshot to: " + args[0]});
+	std::string error;
+	const amiberry_action_id id = amiberry_actions_screenshot(args[0].c_str());
+	if (id == 0 || !run_posted(id, &error)) {
+		return make_response(false, {error.empty() ? "Action was not executed" : error});
 	}
 
 	return make_response(true, {args[0]});
@@ -341,11 +377,19 @@ static std::string HandleSavestate(const std::vector<std::string>& args)
 		return make_response(false, {"Path exceeds maximum length"});
 	}
 
-	savestate_initsave(args[0].c_str(), 1, true, true);
-	save_state(args[0].c_str(), "...");
+	std::string error;
+	const amiberry_action_id id = amiberry_actions_save_state(args[0].c_str());
+	if (id == 0 || !run_posted(id, &error)) {
+		return make_response(false, {error.empty() ? "Action was not executed" : error});
+	}
 
+	// The companion configuration is described as an autosave; the pending
+	// configuration keeps its own description.
+	TCHAR description[sizeof changed_prefs.description];
+	std::memcpy(description, changed_prefs.description, sizeof description);
 	strncpy(changed_prefs.description, "autosave", sizeof(changed_prefs.description));
 	cfgfile_save(&changed_prefs, args[1].c_str(), 0);
+	std::memcpy(changed_prefs.description, description, sizeof description);
 
 	return make_response(true);
 }
@@ -362,9 +406,7 @@ static std::string HandleLoadState(const std::vector<std::string>& args)
 		return make_response(false, {"Path exceeds maximum length"});
 	}
 
-	savestate_state = STATE_DORESTORE;
-	_tcscpy(savestate_fname, args[0].c_str());
-	return make_response(true);
+	return run_posted_reply(amiberry_actions_load_state(args[0].c_str()));
 }
 
 static std::string HandleDiskSwap(const std::vector<std::string>& args)
@@ -388,14 +430,7 @@ static std::string HandleDiskSwap(const std::vector<std::string>& args)
 		return make_response(false, {"Invalid disk or drive number"});
 	}
 
-	for (int i = 0; i < 4; i++) {
-		if (!_tcscmp(currprefs.floppyslots[i].df, currprefs.dfxlist[disknum]))
-			changed_prefs.floppyslots[i].df[0] = 0;
-	}
-	_tcscpy(changed_prefs.floppyslots[drivenum].df, currprefs.dfxlist[disknum]);
-	set_config_changed();
-
-	return make_response(true);
+	return run_posted_reply(amiberry_actions_insert_swapper_entry(disknum, drivenum));
 }
 
 static std::string HandleQueryDiskSwap(const std::vector<std::string>& args)
@@ -452,12 +487,7 @@ static std::string HandleInsertFloppy(const std::vector<std::string>& args)
 		return make_response(false, {"Drive number must be 0-3"});
 	}
 
-	_tcsncpy(changed_prefs.floppyslots[drivenum].df, args[0].c_str(), MAX_DPATH);
-	changed_prefs.floppyslots[drivenum].df[MAX_DPATH - 1] = 0;
-	set_last_active_config_from_media(args[0].c_str());
-	set_config_changed();
-
-	return make_response(true);
+	return run_posted_reply(amiberry_actions_insert_floppy(drivenum, args[0].c_str()));
 }
 
 static std::string HandleInsertCD(const std::vector<std::string>& args)
@@ -472,13 +502,7 @@ static std::string HandleInsertCD(const std::vector<std::string>& args)
 		return make_response(false, {"Path exceeds maximum length"});
 	}
 
-	_tcsncpy(changed_prefs.cdslots[0].name, args[0].c_str(), MAX_DPATH);
-	changed_prefs.cdslots[0].name[MAX_DPATH - 1] = 0;
-	changed_prefs.cdslots[0].inuse = true;
-	set_last_active_config_from_media(args[0].c_str());
-	set_config_changed();
-
-	return make_response(true);
+	return run_posted_reply(amiberry_actions_insert_cd(args[0].c_str()));
 }
 
 static std::string HandleGetStatus(const std::vector<std::string>& args)
@@ -486,14 +510,19 @@ static std::string HandleGetStatus(const std::vector<std::string>& args)
 	if (!currprefs.ipc_disable_logging) {
 		std::cout << "IPC: Received GET_STATUS" << std::endl;
 	}
+	// Handlers run on the emulator's main thread; refresh first so the
+	// snapshot reflects earlier commands in this same pass.
+	amiberry_actions_run_pending();
+	amiberry_actions_status status;
+	amiberry_actions_get_status(&status);
 	std::vector<std::string> responses;
 
-	responses.push_back(std::string("Paused=") + (pause_emulation ? "true" : "false"));
-	responses.push_back(std::string("Config=") + changed_prefs.description);
+	responses.push_back(std::string("Paused=") + (status.paused ? "true" : "false"));
+	responses.push_back(std::string("Config=") + status.config_description);
 
-	for (int i = 0; i < 4; ++i) {
-		if (changed_prefs.floppyslots[i].df[0])
-			responses.push_back(std::string("Floppy") + std::to_string(i) + "=" + changed_prefs.floppyslots[i].df);
+	for (int i = 0; i < AMIBERRY_ACTIONS_FLOPPY_DRIVES; ++i) {
+		if (status.floppy[i].media_path[0])
+			responses.push_back(std::string("Floppy") + std::to_string(i) + "=" + status.floppy[i].media_path);
 	}
 
 	return make_response(true, responses);
@@ -951,13 +980,70 @@ static std::string HandleLoadConfig(const std::vector<std::string>& args)
 		return make_response(false, {"Path exceeds maximum length"});
 	}
 
-	int result = target_cfgfile_load(&changed_prefs, args[0].c_str(), CONFIG_TYPE_DEFAULT, 0);
-	if (result) {
-		set_config_changed();
-		return make_response(true);
-	} else {
-		return make_response(false, {"Failed to load config"});
+	return run_posted_reply(amiberry_actions_load_config(args[0].c_str()));
+}
+
+// Host settings (amiberry.conf): process-wide, saved explicitly.
+static std::string HandleHostSettingsList(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging)
+		std::cout << "IPC: Received HOST_SETTINGS_LIST" << std::endl;
+	std::vector<std::string> ids;
+	for (size_t i = 0; i < amiberry_host_settings_count(); ++i)
+		ids.emplace_back(amiberry_host_settings_at(i)->id);
+	return make_response(true, ids);
+}
+
+static std::string HandleHostSettingsGet(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging)
+		std::cout << "IPC: Received HOST_SETTINGS_GET" << std::endl;
+	if (args.size() != 1)
+		return make_response(false, {"Usage: HOST_SETTINGS_GET <id>"});
+	char value[4096];
+	const amiberry_settings_status status = amiberry_host_settings_get(args[0].c_str(), value, sizeof value);
+	if (status == AMIBERRY_SETTINGS_UNKNOWN_ID)
+		return make_response(false, {"Unknown host setting: " + args[0]});
+	if (status != AMIBERRY_SETTINGS_OK)
+		return make_response(false, {"Value too long"});
+	return make_response(true, {std::string(args[0]) + "=" + value});
+}
+
+static std::string HandleHostSettingsSet(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging)
+		std::cout << "IPC: Received HOST_SETTINGS_SET" << std::endl;
+	if (args.size() != 2)
+		return make_response(false, {"Usage: HOST_SETTINGS_SET <id> <value>"});
+	const amiberry_settings_status status = amiberry_host_settings_set(args[0].c_str(), args[1].c_str());
+	if (status == AMIBERRY_SETTINGS_UNKNOWN_ID)
+		return make_response(false, {"Unknown host setting: " + args[0]});
+	if (status == AMIBERRY_SETTINGS_UNAVAILABLE)
+		return make_response(false, {"Folder could not be accessed: " + args[1]});
+	if (status != AMIBERRY_SETTINGS_OK)
+		return make_response(false, {"Invalid value for " + args[0] + ": " + args[1]});
+	return make_response(true);
+}
+
+static std::string HandleHostSettingsSave(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging)
+		std::cout << "IPC: Received HOST_SETTINGS_SAVE" << std::endl;
+	return amiberry_host_settings_save() ? make_response(true) : make_response(false, {"Failed to save host settings"});
+}
+
+static std::string HandleSaveConfig(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SAVE_CONFIG" << std::endl;
 	}
+	if (args.size() != 1) {
+		return make_response(false, {"Usage: SAVE_CONFIG <configfile>"});
+	}
+	if (args[0].size() >= MAX_DPATH) {
+		return make_response(false, {"Path exceeds maximum length"});
+	}
+	return run_posted_reply(amiberry_actions_save_config(args[0].c_str()));
 }
 
 static std::string HandleSendKey(const std::vector<std::string>& args)
@@ -977,13 +1063,52 @@ static std::string HandleSendKey(const std::vector<std::string>& args)
 		return make_response(false, {"Invalid keycode or state"});
 	}
 
+	// Amiga keys go through the key action (a press needs a running
+	// emulation); higher codes are input events (AKS_*), as before.
+	if (keycode >= 0 && keycode <= AMIBERRY_ACTIONS_MAX_AMIGA_KEY)
+		return run_posted_reply(amiberry_actions_key(keycode, state != 0));
+
 	inputdevice_do_keyboard(keycode, state);
 
 	return make_response(true);
 }
 
+static std::string HandleSetClipboard(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SET_CLIPBOARD" << std::endl;
+	}
+	if (args.size() != 1) {
+		return make_response(false, {"Usage: SET_CLIPBOARD <base64 of UTF-8 text>"});
+	}
+	switch (clipboard_ipc_set_text(args[0], currprefs.clipboard_sharing)) {
+	case clipboard_set_result::ok:
+		return make_response(true);
+	case clipboard_set_result::invalid_base64:
+		return make_response(false, {"Invalid base64"});
+	case clipboard_set_result::too_large:
+		return make_response(false, {"Text too large for the clipboard"});
+	case clipboard_set_result::sharing_disabled:
+		return make_response(false, {"Clipboard sharing is disabled"});
+	case clipboard_set_result::not_ready:
+		return make_response(false, {"Guest clipboard not ready (needs clipboard sharing, the uae boot ROM and a started guest)"});
+	}
+	return make_response(false, {"Clipboard error"});
+}
+
+static std::string HandleGetClipboardState(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GET_CLIPBOARD_STATE" << std::endl;
+	}
+	const clipboard_guest_state state = clipboard_ipc_state(currprefs.clipboard_sharing);
+	return make_response(true, {std::string("ready=") + (state.ready ? "1" : "0"),
+		std::string("pending=") + (state.pending ? "1" : "0")});
+}
+
 static std::string HandleReadMem(const std::vector<std::string>& args)
 {
+	cpu_thread_guard cpu_guard;
 	if (!currprefs.ipc_disable_logging) {
 		std::cout << "IPC: Received READ_MEM " << std::endl;
 	}
@@ -1016,6 +1141,7 @@ static std::string HandleReadMem(const std::vector<std::string>& args)
 
 static std::string HandleWriteMem(const std::vector<std::string>& args)
 {
+	cpu_thread_guard cpu_guard;
 	if (!currprefs.ipc_disable_logging) {
 		std::cout << "IPC: Received WRITE_MEM " << std::endl;
 	}
@@ -1069,8 +1195,7 @@ static std::string HandleEjectFloppy(const std::vector<std::string>& args)
 		return make_response(false, {"Drive number must be 0-3"});
 	}
 
-	disk_eject(drivenum);
-	return make_response(true);
+	return run_posted_reply(amiberry_actions_eject_floppy(drivenum));
 }
 
 static std::string HandleEjectCD(const std::vector<std::string>& args)
@@ -1079,11 +1204,7 @@ static std::string HandleEjectCD(const std::vector<std::string>& args)
 		std::cout << "IPC: Received EJECT_CD" << std::endl;
 	}
 
-	changed_prefs.cdslots[0].name[0] = 0;
-	changed_prefs.cdslots[0].inuse = false;
-	set_config_changed();
-
-	return make_response(true);
+	return run_posted_reply(amiberry_actions_eject_cd());
 }
 
 static std::string HandleSetVolume(const std::vector<std::string>& args)
@@ -1143,8 +1264,38 @@ static std::string HandleToggleFullscreen(const std::vector<std::string>& args)
 	if (!currprefs.ipc_disable_logging) {
 		std::cout << "IPC: Received TOGGLE_FULLSCREEN" << std::endl;
 	}
-	toggle_fullscreen(0, -1);
-	return make_response(true);
+	return run_posted_reply(amiberry_actions_toggle_fullscreen());
+}
+
+static std::string HandleOpenSettings(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received OPEN_SETTINGS" << std::endl;
+	}
+	return run_posted_reply(amiberry_actions_open_settings());
+}
+
+static std::string HandleChooseMedia(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received CHOOSE_MEDIA" << std::endl;
+	}
+	static const std::pair<const char*, amiberry_media_request> requests[] = {
+		{"DF0", AMIBERRY_REQUEST_FLOPPY0}, {"DF1", AMIBERRY_REQUEST_FLOPPY1},
+		{"DF2", AMIBERRY_REQUEST_FLOPPY2}, {"DF3", AMIBERRY_REQUEST_FLOPPY3},
+		{"LOADSTATE", AMIBERRY_REQUEST_LOAD_STATE}, {"SAVESTATE", AMIBERRY_REQUEST_SAVE_STATE},
+		{"CD", AMIBERRY_REQUEST_CD},
+	};
+	if (args.size() == 1) {
+		std::string name = args[0];
+		std::transform(name.begin(), name.end(), name.begin(),
+			[](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+		for (const auto& [label, request] : requests) {
+			if (name == label)
+				return run_posted_reply(amiberry_actions_choose_media(request));
+		}
+	}
+	return make_response(false, {"Usage: CHOOSE_MEDIA <DF0|DF1|DF2|DF3|LOADSTATE|SAVESTATE|CD>"});
 }
 
 static std::string HandleSetWarp(const std::vector<std::string>& args)
@@ -1206,32 +1357,143 @@ static std::string HandleListFloppies(const std::vector<std::string>& args)
 	return make_response(true, responses);
 }
 
+// The media lists and folders come from the media API (amiberry_media.h),
+// which native front ends use too.
+struct media_name {
+	const char* name;
+	int value;
+};
+
+static const media_name media_lists[] = {
+	{"RECENT_FLOPPIES", AMIBERRY_MEDIA_RECENT_FLOPPIES},
+	{"RECENT_CDS", AMIBERRY_MEDIA_RECENT_CDS},
+	{"RECENT_WHDLOAD", AMIBERRY_MEDIA_RECENT_WHDLOAD},
+	{"CD_DRIVES", AMIBERRY_MEDIA_CD_DRIVES},
+	{"CONFIGURATIONS", AMIBERRY_MEDIA_CONFIGURATIONS},
+	{"SAVESTATES", AMIBERRY_MEDIA_SAVESTATES},
+};
+
+static const media_name media_folders[] = {
+	{"ROMS", AMIBERRY_FOLDER_ROMS},
+	{"FLOPPIES", AMIBERRY_FOLDER_FLOPPIES},
+	{"CDS", AMIBERRY_FOLDER_CDS},
+	{"HARD_DRIVES", AMIBERRY_FOLDER_HARD_DRIVES},
+	{"CONFIGURATIONS", AMIBERRY_FOLDER_CONFIGURATIONS},
+	{"SAVESTATES", AMIBERRY_FOLDER_SAVESTATES},
+	{"SCREENSHOTS", AMIBERRY_FOLDER_SCREENSHOTS},
+	{"WHDLOAD_ARCHIVES", AMIBERRY_FOLDER_WHDLOAD_ARCHIVES},
+};
+
+template <size_t N>
+static int find_media_name(const media_name (&table)[N], const std::string& name)
+{
+	for (const media_name& entry : table) {
+		const size_t length = std::strlen(entry.name);
+		bool same = name.size() == length;
+		for (size_t i = 0; same && i < length; i++)
+			same = std::toupper(static_cast<unsigned char>(name[i])) == entry.name[i];
+		if (same)
+			return entry.value;
+	}
+	return -1;
+}
+
+// Copies a string the media API reports through get, growing the buffer
+// while it is too small (a folder path gets a trailing separator, so it can
+// exceed the host's path limit by one).
+template <typename Get>
+static bool media_string(Get get, std::string& out)
+{
+	std::vector<char> buffer(MAX_DPATH + 16);
+	for (;;) {
+		const amiberry_settings_status status = get(buffer.data(), buffer.size());
+		if (status == AMIBERRY_SETTINGS_OK) {
+			out = buffer.data();
+			return true;
+		}
+		if (status != AMIBERRY_SETTINGS_BUFFER_TOO_SMALL || buffer.size() >= 65536)
+			return false;
+		buffer.resize(buffer.size() * 2);
+	}
+}
+
+// The entries of a media list: paths, or names when names is set.
+static std::vector<std::string> media_entries(amiberry_media_list list, bool names)
+{
+	std::vector<std::string> entries;
+	const size_t count = amiberry_media_refresh(list);
+	for (size_t i = 0; i < count; i++) {
+		std::string entry;
+		const bool ok = media_string([&](char* buffer, size_t size) {
+			return names ? amiberry_media_entry(list, i, nullptr, 0, buffer, size)
+				: amiberry_media_entry(list, i, buffer, size, nullptr, 0);
+		}, entry);
+		// A tab or line break would split the reply's fields or lines; such
+		// a name cannot be represented in this protocol and is left out.
+		if (ok && entry.find_first_of("\t\r\n") == std::string::npos)
+			entries.push_back(std::move(entry));
+	}
+	return entries;
+}
+
 static std::string HandleListConfigs(const std::vector<std::string>& args)
 {
 	if (!currprefs.ipc_disable_logging) {
 		std::cout << "IPC: Received LIST_CONFIGS" << std::endl;
 	}
-	std::vector<std::string> configs;
-
-	std::string config_path = get_configuration_path();
-	DIR* dir = opendir(config_path.c_str());
-	if (dir) {
-		struct dirent* entry;
-		while ((entry = readdir(dir)) != nullptr) {
-			std::string name = entry->d_name;
-			// Only list .uae files
-			if (name.length() > 4 && name.substr(name.length() - 4) == ".uae") {
-				configs.push_back(name);
-			}
-		}
-		closedir(dir);
-	}
-
+	const std::vector<std::string> configs = media_entries(AMIBERRY_MEDIA_CONFIGURATIONS, true);
 	if (configs.empty()) {
 		return make_response(true, {"<no configs found>"});
 	}
-
 	return make_response(true, configs);
+}
+
+static std::string HandleListMedia(const std::vector<std::string>& args)
+{
+	if (args.size() != 1) {
+		return make_response(false, {"Usage: LIST_MEDIA <RECENT_FLOPPIES|RECENT_CDS|RECENT_WHDLOAD|CD_DRIVES|CONFIGURATIONS|SAVESTATES>"});
+	}
+	const int list = find_media_name(media_lists, args[0]);
+	if (list < 0) {
+		return make_response(false, {"Unknown media list: " + args[0]});
+	}
+	return make_response(true, media_entries(static_cast<amiberry_media_list>(list), false));
+}
+
+static std::string HandleGetFolder(const std::vector<std::string>& args)
+{
+	const int folder = args.size() == 1 ? find_media_name(media_folders, args[0]) : -1;
+	if (folder < 0) {
+		return make_response(false, {"Usage: GET_FOLDER <ROMS|FLOPPIES|CDS|HARD_DRIVES|CONFIGURATIONS|SAVESTATES|SCREENSHOTS|WHDLOAD_ARCHIVES>"});
+	}
+	std::string path;
+	if (!media_string([&](char* buffer, size_t size) {
+			return amiberry_folder_get(static_cast<amiberry_folder>(folder), buffer, size);
+		}, path)) {
+		return make_response(false, {"Folder path could not be read"});
+	}
+	// A tab or line break would split the reply; such a path cannot be
+	// represented in this protocol.
+	if (path.find_first_of("\t\r\n") != std::string::npos) {
+		return make_response(false, {"Folder path contains a tab or line break"});
+	}
+	return make_response(true, {path});
+}
+
+static std::string HandleSetFolder(const std::vector<std::string>& args)
+{
+	const int folder = args.size() == 2 ? find_media_name(media_folders, args[0]) : -1;
+	if (folder < 0) {
+		return make_response(false, {"Usage: SET_FOLDER <folder> <path>"});
+	}
+	switch (amiberry_folder_set(static_cast<amiberry_folder>(folder), args[1].c_str())) {
+	case AMIBERRY_SETTINGS_OK:
+		return make_response(true);
+	case AMIBERRY_SETTINGS_UNAVAILABLE:
+		return make_response(false, {"Folder could not be stored (access or settings file): " + args[1]});
+	default:
+		return make_response(false, {"Invalid path: " + args[1]});
+	}
 }
 
 static std::string HandleFrameAdvance(const std::vector<std::string>& args)
@@ -1287,6 +1549,19 @@ static std::string HandleSetMouseSpeed(const std::vector<std::string>& args)
 	changed_prefs.input_mouse_speed = speed;
 	set_config_changed();
 
+	return make_response(true);
+}
+
+static std::string HandleSendJoystick(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging)
+		std::cout << "IPC: Received SEND_JOYSTICK" << std::endl;
+	JoystickRequest request;
+	if (const char* error = parse_joystick_request(args, request))
+		return make_response(false, {error});
+	if (request.buttons > 3 && !inputdevice_joystick_is_cd32(request.port))
+		return make_response(false, {"CD32 buttons require a CD32 pad on port 0 or 1"});
+	inputdevice_set_joystick_state(joystick_client_id, request.port, request.directions, request.buttons);
 	return make_response(true);
 }
 
@@ -1543,7 +1818,11 @@ static std::string HandleQuickSave(const std::vector<std::string>& args)
 		}
 	}
 
-	savestate_quick(slot, 1);  // 1 = save
+	std::string error;
+	const amiberry_action_id id = amiberry_actions_save_state_slot(slot);
+	if (id == 0 || !run_posted(id, &error)) {
+		return make_response(false, {error.empty() ? "Action was not executed" : error});
+	}
 	return make_response(true, {"Saved to slot " + std::to_string(slot)});
 }
 
@@ -1564,7 +1843,11 @@ static std::string HandleQuickLoad(const std::vector<std::string>& args)
 		}
 	}
 
-	savestate_quick(slot, 0);  // 0 = load
+	std::string error;
+	const amiberry_action_id id = amiberry_actions_load_state_slot(slot);
+	if (id == 0 || !run_posted(id, &error)) {
+		return make_response(false, {error.empty() ? "Action was not executed" : error});
+	}
 	return make_response(true, {"Loading from slot " + std::to_string(slot)});
 }
 
@@ -1691,27 +1974,29 @@ static std::string HandleGetLEDStatus(const std::vector<std::string>& args)
 	if (!currprefs.ipc_disable_logging) {
 		std::cout << "IPC: Received GET_LED_STATUS" << std::endl;
 	}
+	amiberry_actions_run_pending();
+	amiberry_actions_status snapshot;
+	amiberry_actions_get_status(&snapshot);
 	std::vector<std::string> responses;
 
 	// Power LED
-	responses.push_back("power=" + std::to_string(gui_data.powerled));
+	responses.push_back("power=" + std::to_string(snapshot.power_led ? 1 : 0));
 
 	// Floppy drive LEDs (DF0-DF3)
-	for (int i = 0; i < 4; ++i) {
-		bool motor_on = gui_data.drives[i].drive_motor;
-		bool writing = gui_data.drives[i].drive_writing;
-		std::string status = motor_on ? (writing ? "writing" : "reading") : "off";
+	for (int i = 0; i < AMIBERRY_ACTIONS_FLOPPY_DRIVES; ++i) {
+		const auto& drive = snapshot.floppy[i];
+		std::string status = drive.motor_on ? (drive.writing ? "writing" : "reading") : "off";
 		responses.push_back("df" + std::to_string(i) + "=" + status);
 	}
 
 	// HD LED
-	responses.push_back("hd=" + std::to_string(gui_data.hd));
+	responses.push_back("hd=" + std::to_string(snapshot.hd_activity));
 
 	// CD LED
-	responses.push_back("cd=" + std::to_string(gui_data.cd));
+	responses.push_back("cd=" + std::to_string(snapshot.cd_activity));
 
 	// Caps Lock
-	responses.push_back("caps=" + std::to_string(gui_data.capslock ? 1 : 0));
+	responses.push_back("caps=" + std::to_string(snapshot.caps_lock ? 1 : 0));
 
 	return make_response(true, responses);
 }
@@ -1723,10 +2008,13 @@ static std::string HandleListHarddrives(const std::vector<std::string>& args)
 	}
 	std::vector<std::string> responses;
 
-	// List mounted hardfiles from prefs
-	for (int i = 0; i < MAX_FILESYSTEM_UNITS; ++i) {
+	// List mounted hardfiles from prefs: the entries in use, not what a
+	// removed entry left behind past them.
+	const int count = std::min(currprefs.mountitems, MOUNT_CONFIG_SIZE);
+	for (int i = 0; i < count; ++i) {
 		struct uaedev_config_data *uci = &currprefs.mountconfig[i];
-		if (uci->ci.rootdir[0]) {
+		// A tab or line break would split the reply.
+		if (uci->ci.rootdir[0] && !std::strpbrk(uci->ci.rootdir, "\t\r\n")) {
 			std::string entry = "unit" + std::to_string(i) + "=";
 			if (uci->ci.type == UAEDEV_HDF) {
 				entry += "hdf:";
@@ -2530,6 +2818,8 @@ static std::string HandleSetLineMode(const std::vector<std::string>& args)
 		changed_prefs.gfx_pscanlines = 1;   // Enable scanlines
 		changed_prefs.gfx_iscanlines = 0;
 	}
+	// The manual crop window stays within the frame at the new line mode.
+	amiberry_settings::fit_manual_crop(changed_prefs);
 
 	set_config_changed();
 
@@ -2599,6 +2889,8 @@ static std::string HandleSetResolution(const std::vector<std::string>& args)
 	}
 
 	changed_prefs.gfx_resolution = res;
+	// The manual crop window stays within the frame at the new resolution.
+	amiberry_settings::fit_manual_crop(changed_prefs);
 	set_config_changed();
 
 	const char* res_names[] = {"lores", "hires", "superhires"};
@@ -2876,13 +3168,8 @@ static bool monitor_reads_guest(const std::string& text)
 
 static std::string monitor_refusal(const std::string& text)
 {
-	// gdb_server.cpp refuses the threaded CPU because debug() and bank remaps
-	// can run while the other thread is still executing. The same constraint
-	// applies to MONITOR mutations and guest-memory reads.
 	if (monitor_prefix(text, "input sequence"))
 		return "input sequence is advanced only while a GDB client is connected; use input event";
-	if (currprefs.cpu_thread && (monitor_changes_state(text) || monitor_reads_guest(text)))
-		return "not available with the threaded CPU (cpu_threaded=true)";
 	// A connected GDB client owns the shared monitor object, and its detach
 	// clears all of it, held input included.
 	if (gdb_server_connected() && (monitor_changes_state(text) ||
@@ -2941,6 +3228,8 @@ static std::string HandleMonitor(const std::vector<std::string>& args)
 		return make_response(false, {refusal});
 
 	std::string result, error;
+	// Debugger state, bank remaps and guest reads must not race a running CPU thread.
+	cpu_thread_guard cpu_guard(monitor_changes_state(text) || monitor_reads_guest(text));
 	if (!gdb_monitor_command(text, result, error))
 		return make_response(false, {error.empty() ? std::string("monitor command failed") : error});
 	// Conditions, history and program-entry breaks all depend on
@@ -2949,11 +3238,72 @@ static std::string HandleMonitor(const std::vector<std::string>& args)
 		debugger_breakpoints_changed();
 	return make_response(true, monitor_result_fields(result));
 }
+
+static std::string HandleGdbServerStatus(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GDB_SERVER_STATUS" << std::endl;
+	}
+	const bool enabled = (currprefs.debugging_features & DEBUG_FEATURE_GDBSERVER) != 0;
+	std::vector<std::string> fields;
+	fields.push_back(std::string("enabled=") + (enabled ? "1" : "0"));
+	fields.push_back("port=" + std::to_string(currprefs.gdb_port));
+	fields.push_back(std::string("listening=") + (gdb_server_listening() ? "1" : "0"));
+	fields.push_back(std::string("connected=") + (gdb_server_connected() ? "1" : "0"));
+	if (enabled && gdb_server_listen_failed())
+		fields.push_back("error=cannot listen on 127.0.0.1:" + std::to_string(currprefs.gdb_port));
+	return make_response(true, fields);
+}
+
+// The same preference the Miscellaneous panel edits. gdb_server_poll() opens,
+// moves or closes the listener from currprefs on its next call. currprefs is
+// set as well because check_prefs_changed_gfx() copies it only once per
+// frame, and no frame runs while a GDB client holds the CPU stopped.
+static void set_gdb_server_prefs(bool enabled, int port)
+{
+	if (enabled)
+		changed_prefs.debugging_features |= DEBUG_FEATURE_GDBSERVER;
+	else
+		changed_prefs.debugging_features &= ~DEBUG_FEATURE_GDBSERVER;
+	changed_prefs.gdb_port = port;
+	currprefs.debugging_features = changed_prefs.debugging_features;
+	currprefs.gdb_port = changed_prefs.gdb_port;
+}
+
+static std::string HandleGdbServerEnable(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GDB_SERVER_ENABLE" << std::endl;
+	}
+	int port = changed_prefs.gdb_port;
+	if (args.size() > 1)
+		return make_response(false, {"Usage: GDB_SERVER_ENABLE [port] (port 1-65535)"});
+	if (!args.empty()) {
+		const std::string& text = args[0];
+		if (text.empty() || text.size() > 5 || text.find_first_not_of("0123456789") != std::string::npos)
+			return make_response(false, {"Usage: GDB_SERVER_ENABLE [port] (port 1-65535)"});
+		port = std::stoi(text);
+	}
+	if (port < 1 || port > 65535)
+		return make_response(false, {"Usage: GDB_SERVER_ENABLE [port] (port 1-65535)"});
+	set_gdb_server_prefs(true, port);
+	return make_response(true);
+}
+
+static std::string HandleGdbServerDisable(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received GDB_SERVER_DISABLE" << std::endl;
+	}
+	set_gdb_server_prefs(false, changed_prefs.gdb_port);
+	return make_response(true);
+}
 #endif
 #endif
 
 static std::string HandleGetCPURegs(const std::vector<std::string>& args)
 {
+	cpu_thread_guard cpu_guard;
 	if (!currprefs.ipc_disable_logging) {
 		std::cout << "IPC: Received GET_CPU_REGS" << std::endl;
 	}
@@ -3037,6 +3387,7 @@ static std::string HandleGetCustomRegs(const std::vector<std::string>& args)
 
 static std::string HandleDisassemble(const std::vector<std::string>& args)
 {
+	cpu_thread_guard cpu_guard;
 	if (!currprefs.ipc_disable_logging) {
 		std::cout << "IPC: Received DISASSEMBLE" << std::endl;
 	}
@@ -3404,9 +3755,12 @@ static std::string HandleHelp(const std::vector<std::string>& args)
 	commands.emplace_back("LIST_HARDDRIVES");
 	commands.emplace_back("DISKSWAP <disknum> <drive>, QUERYDISKSWAP <drive>");
 	commands.emplace_back("GET_STATUS, GET_CONFIG <opt>, SET_CONFIG <opt> <val>");
-	commands.emplace_back("LOAD_CONFIG <path>, LIST_CONFIGS");
+	commands.emplace_back("LOAD_CONFIG <path>, SAVE_CONFIG <path>, LIST_CONFIGS");
+	commands.emplace_back("HOST_SETTINGS_LIST, HOST_SETTINGS_GET <id>, HOST_SETTINGS_SET <id> <value>, HOST_SETTINGS_SAVE");
+	commands.emplace_back("LIST_MEDIA <list>, GET_FOLDER <folder>, SET_FOLDER <folder> <path>");
 	commands.emplace_back("SET_VOLUME <0-100>, GET_VOLUME, MUTE, UNMUTE");
-	commands.emplace_back("SET_WARP <0|1>, GET_WARP, TOGGLE_FULLSCREEN");
+	commands.emplace_back("SET_WARP <0|1>, GET_WARP, TOGGLE_FULLSCREEN, OPEN_SETTINGS");
+	commands.emplace_back("CHOOSE_MEDIA <DF0-DF3|LOADSTATE|SAVESTATE|CD> (a system file dialog holds IPC until answered)");
 	commands.emplace_back("SET_DISPLAY_MODE <0-2>, GET_DISPLAY_MODE, TOGGLE_RTG");
 	commands.emplace_back("SET_NTSC <0|1>, GET_NTSC, TOGGLE_STATUS_LINE");
 	commands.emplace_back("SET_SOUND_MODE <0-3>, GET_SOUND_MODE");
@@ -3425,6 +3779,8 @@ static std::string HandleHelp(const std::vector<std::string>& args)
 	commands.emplace_back("FRAME_ADVANCE [n], SET_MOUSE_SPEED <10-200>, GET_MOUSE_SPEED");
 	commands.emplace_back("TOGGLE_MOUSE_GRAB");
 	commands.emplace_back("SEND_KEY <code> <state>, SEND_MOUSE <dx> <dy> <buttons>");
+	commands.emplace_back("SET_CLIPBOARD <base64 of UTF-8 text>, GET_CLIPBOARD_STATE (ready=0|1 pending=0|1)");
+	commands.emplace_back("SEND_JOYSTICK <port 0-3> <directions 0-15> <buttons 0-127>");
 	commands.emplace_back("SEND_MOUSE_ABS <x> <y> <buttons> (requires tablet_mode mousehack or real)");
 	commands.emplace_back("--- GUI automation controller commands (prefer MCP/HTTP) ---");
 	commands.emplace_back("SCREENSHOT <path> ACTIONABLE (SDL/OpenGL; unavailable on Vulkan)");
@@ -3441,6 +3797,7 @@ static std::string HandleHelp(const std::vector<std::string>& args)
 	commands.emplace_back("DEBUG_STEP [count], DEBUG_STEP_OVER, DEBUG_CONTINUE");
 #ifdef GDBSERVER
 	commands.emplace_back("MONITOR <text> - GDB monitor command; lines returned as fields");
+	commands.emplace_back("GDB_SERVER_STATUS, GDB_SERVER_ENABLE [port], GDB_SERVER_DISABLE - GDB remote server control");
 #endif
 	commands.emplace_back("GET_CPU_REGS, GET_CUSTOM_REGS");
 	commands.emplace_back("DISASSEMBLE <addr> [count] - disassemble instructions");
@@ -3449,10 +3806,703 @@ static std::string HandleHelp(const std::vector<std::string>& args)
 	commands.emplace_back("GET_DRIVE_STATE [drive], GET_AUDIO_STATE, GET_DMA_STATE");
 #endif
 	commands.emplace_back("GET_VERSION, PING, HELP");
+	commands.emplace_back("SETTINGS_GET <id>");
+	commands.emplace_back("SETTINGS_SET <id> <value>");
+	commands.emplace_back("SETTINGS_VALIDATE");
+	commands.emplace_back("SETTINGS_COMMIT");
+	commands.emplace_back("SETTINGS_RESET_SESSION");
+	commands.emplace_back("SETTINGS_GET_ACTIVE <id>");
+	commands.emplace_back("SETTINGS_LIST");
+	commands.emplace_back("SETTINGS_DESCRIBE <id>");
+	commands.emplace_back("SETTINGS_APPLY <live|reset|restart>");
+	commands.emplace_back("SETTINGS_MOUNTS");
+	commands.emplace_back("SETTINGS_MOUNT_ADD <uaehf value>");
+	commands.emplace_back("SETTINGS_MOUNT_REPLACE <index> <uaehf value>");
+	commands.emplace_back("SETTINGS_MOUNT_REMOVE <index>");
+	commands.emplace_back("SETTINGS_BOARDS");
+	commands.emplace_back("SETTINGS_BOARD_DESCRIBE <type> [field]");
+	commands.emplace_back("SETTINGS_BOARD_GET <type> <unit> <field>");
+	commands.emplace_back("SETTINGS_BOARD_SET <type> <unit> <field> <value>");
+	commands.emplace_back("SETTINGS_CUSTOM_CONTROLS");
+	commands.emplace_back("SETTINGS_INPUT_EVENTS");
+	commands.emplace_back("SETTINGS_CUSTOM_CONTROL_GET <port> <none|hotkey> <control>");
+	commands.emplace_back("SETTINGS_CUSTOM_CONTROL_SET <port> <none|hotkey> <control> <event>");
 	return make_response(true, commands);
 }
 
 // Initialize command handlers
+// === Settings edit session commands ===
+// One session owned by the IPC server, executed on the main thread like
+// every other handler. Lazily opened; SETTINGS_RESET_SESSION discards it.
+// One session for the whole IPC server (all clients share it). It is
+// reopened whenever it holds no uncommitted SETTINGS_SET edits, so a
+// configuration loaded or changed through any other command (LOAD_CONFIG,
+// SET_CONFIG, the GUI) is what the next SETTINGS_* command sees, and it is
+// closed after SETTINGS_COMMIT and SETTINGS_RESET_SESSION.
+static amiberry_settings_session* ipc_settings_session;
+static bool ipc_settings_dirty;
+
+static void close_settings_session()
+{
+	if (ipc_settings_session) {
+		amiberry_settings_session_close(ipc_settings_session);
+		ipc_settings_session = nullptr;
+	}
+	ipc_settings_dirty = false;
+}
+
+static amiberry_settings_session* settings_session()
+{
+	if (ipc_settings_session && !ipc_settings_dirty)
+		close_settings_session();
+	if (!ipc_settings_session) {
+		ipc_settings_session = amiberry_settings_session_open();
+		ipc_settings_dirty = false;
+	}
+	return ipc_settings_session;
+}
+
+static std::string settings_status_message(amiberry_settings_status status,
+	const std::string& id, const std::string& value)
+{
+	switch (status) {
+	case AMIBERRY_SETTINGS_OK:
+		return "OK";
+	case AMIBERRY_SETTINGS_UNKNOWN_ID:
+		return "Unknown option: " + id;
+	case AMIBERRY_SETTINGS_INVALID_VALUE:
+		return "Invalid value for " + id + ": " + value;
+	case AMIBERRY_SETTINGS_UNAVAILABLE:
+		return "Option unavailable now: " + id;
+	case AMIBERRY_SETTINGS_BUFFER_TOO_SMALL:
+		return "Value too long";
+	}
+	return "Settings error";
+}
+
+// Reads a setting into value with a buffer that grows until it fits: PATH
+// and STRING values can be longer than AMIBERRY_SETTINGS_VALUE_MAX.
+template <typename Get>
+static amiberry_settings_status read_setting(std::string& value, Get&& get)
+{
+	std::vector<char> buffer(AMIBERRY_SETTINGS_VALUE_MAX);
+	for (;;) {
+		const amiberry_settings_status status = get(buffer.data(), buffer.size());
+		if (status != AMIBERRY_SETTINGS_BUFFER_TOO_SMALL || buffer.size() >= 65536) {
+			if (status == AMIBERRY_SETTINGS_OK)
+				value = buffer.data();
+			return status;
+		}
+		buffer.resize(buffer.size() * 4);
+	}
+}
+
+static std::string HandleSettingsGet(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SETTINGS_GET" << std::endl;
+	}
+	if (args.size() < 1) {
+		return make_response(false, {"Usage: SETTINGS_GET <id>"});
+	}
+	amiberry_settings_session* session = settings_session();
+	if (!session) {
+		return make_response(false, {"Out of memory"});
+	}
+	std::string value;
+	const amiberry_settings_status status = read_setting(value, [&](char* buffer, size_t size) {
+		return amiberry_settings_get(session, args[0].c_str(), buffer, size);
+	});
+	if (status != AMIBERRY_SETTINGS_OK) {
+		return make_response(false, {settings_status_message(status, args[0], "")});
+	}
+	return make_response(true, {args[0] + "=" + value});
+}
+
+static std::string HandleSettingsSet(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SETTINGS_SET" << std::endl;
+	}
+	if (args.size() < 2) {
+		return make_response(false, {"Usage: SETTINGS_SET <id> <value>"});
+	}
+	amiberry_settings_session* session = settings_session();
+	if (!session) {
+		return make_response(false, {"Out of memory"});
+	}
+	const amiberry_settings_status status =
+		amiberry_settings_set(session, args[0].c_str(), args[1].c_str());
+	if (status != AMIBERRY_SETTINGS_OK) {
+		return make_response(false, {settings_status_message(status, args[0], args[1])});
+	}
+	ipc_settings_dirty = true;
+	return make_response(true);
+}
+
+static std::string HandleSettingsValidate(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SETTINGS_VALIDATE" << std::endl;
+	}
+	amiberry_settings_session* session = settings_session();
+	if (!session) {
+		return make_response(false, {"Out of memory"});
+	}
+	const size_t option_count = amiberry_settings_count();
+	std::vector<amiberry_settings_adjustment> adjustments(option_count);
+	const size_t found = amiberry_settings_validate(session,
+		adjustments.empty() ? nullptr : adjustments.data(), adjustments.size());
+	if (found == 0) {
+		return make_response(true, {"none"});
+	}
+	std::vector<std::string> fields;
+	for (size_t i = 0; i < found && i < adjustments.size(); ++i) {
+		fields.push_back(std::string(adjustments[i].id)
+			+ "=" + adjustments[i].requested
+			+ "->" + adjustments[i].adjusted
+			+ " (" + (adjustments[i].reason ? adjustments[i].reason : "") + ")");
+	}
+	return make_response(true, fields);
+}
+
+static const char* apply_class_name(amiberry_apply_class apply)
+{
+	switch (apply) {
+	case AMIBERRY_APPLY_LIVE: return "live";
+	case AMIBERRY_APPLY_RESET: return "reset";
+	case AMIBERRY_APPLY_RESTART: return "restart";
+	}
+	return "restart";
+}
+
+static std::string HandleSettingsCommit(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SETTINGS_COMMIT" << std::endl;
+	}
+	amiberry_settings_session* session = settings_session();
+	if (!session) {
+		return make_response(false, {"Out of memory"});
+	}
+	bool changed = false;
+	const amiberry_apply_class apply = amiberry_settings_commit(session, &changed);
+	close_settings_session();
+	if (changed) {
+		// Like SET_CONFIG: make the running emulation pick up what changed.
+		set_config_changed();
+	}
+	return make_response(true, {
+		std::string("changed=") + (changed ? "true" : "false"),
+		std::string("apply=") + apply_class_name(apply)
+	});
+}
+
+// A mount list index as SETTINGS_MOUNT_REPLACE and SETTINGS_MOUNT_REMOVE
+// take it: decimal digits only.
+static bool parse_mount_index(const std::string& text, size_t& index)
+{
+	if (text.empty() || text.size() > 4
+		|| !std::all_of(text.begin(), text.end(), [](unsigned char c) { return std::isdigit(c) != 0; }))
+		return false;
+	index = static_cast<size_t>(std::stoul(text));
+	return true;
+}
+
+static std::string mount_status_message(amiberry_settings_status status, const std::string& subject)
+{
+	switch (status) {
+	case AMIBERRY_SETTINGS_OK:
+		return "OK";
+	case AMIBERRY_SETTINGS_UNKNOWN_ID:
+		return "No mount entry " + subject;
+	case AMIBERRY_SETTINGS_INVALID_VALUE:
+		return "Invalid mount entry: " + subject;
+	case AMIBERRY_SETTINGS_UNAVAILABLE:
+		return "The mount list is full";
+	case AMIBERRY_SETTINGS_BUFFER_TOO_SMALL:
+		return "Mount entry too long";
+	}
+	return "Settings error";
+}
+
+static std::string HandleSettingsMounts(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SETTINGS_MOUNTS" << std::endl;
+	}
+	amiberry_settings_session* session = settings_session();
+	if (!session) {
+		return make_response(false, {"Out of memory"});
+	}
+	std::vector<std::string> entries;
+	const size_t count = amiberry_settings_mount_count(session);
+	for (size_t i = 0; i < count; ++i) {
+		char value[CONFIG_BLEN];
+		if (amiberry_settings_mount_get(session, i, value, sizeof value) != AMIBERRY_SETTINGS_OK) {
+			return make_response(false, {"Mount entry " + std::to_string(i) + " could not be read"});
+		}
+		const std::string entry = value;
+		// A tab or line break would split the reply; such an entry cannot
+		// be represented in this protocol.
+		if (entry.find_first_of("\t\r\n") != std::string::npos) {
+			return make_response(false, {"Mount entry " + std::to_string(i) + " contains a tab or line break"});
+		}
+		entries.push_back(entry);
+	}
+	if (entries.empty()) {
+		return make_response(true, {"none"});
+	}
+	return make_response(true, entries);
+}
+
+static std::string HandleSettingsMountAdd(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SETTINGS_MOUNT_ADD" << std::endl;
+	}
+	if (args.size() != 1) {
+		return make_response(false, {"Usage: SETTINGS_MOUNT_ADD <uaehf value>"});
+	}
+	amiberry_settings_session* session = settings_session();
+	if (!session) {
+		return make_response(false, {"Out of memory"});
+	}
+	const amiberry_settings_status status = amiberry_settings_mount_add(session, args[0].c_str());
+	if (status != AMIBERRY_SETTINGS_OK) {
+		return make_response(false, {mount_status_message(status, args[0])});
+	}
+	ipc_settings_dirty = true;
+	return make_response(true);
+}
+
+static std::string HandleSettingsMountReplace(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SETTINGS_MOUNT_REPLACE" << std::endl;
+	}
+	size_t index = 0;
+	if (args.size() != 2 || !parse_mount_index(args[0], index)) {
+		return make_response(false, {"Usage: SETTINGS_MOUNT_REPLACE <index> <uaehf value>"});
+	}
+	amiberry_settings_session* session = settings_session();
+	if (!session) {
+		return make_response(false, {"Out of memory"});
+	}
+	const amiberry_settings_status status = amiberry_settings_mount_replace(session, index, args[1].c_str());
+	if (status != AMIBERRY_SETTINGS_OK) {
+		return make_response(false, {mount_status_message(status,
+			status == AMIBERRY_SETTINGS_UNKNOWN_ID ? args[0] : args[1])});
+	}
+	ipc_settings_dirty = true;
+	return make_response(true);
+}
+
+static std::string HandleSettingsMountRemove(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SETTINGS_MOUNT_REMOVE" << std::endl;
+	}
+	size_t index = 0;
+	if (args.size() != 1 || !parse_mount_index(args[0], index)) {
+		return make_response(false, {"Usage: SETTINGS_MOUNT_REMOVE <index>"});
+	}
+	amiberry_settings_session* session = settings_session();
+	if (!session) {
+		return make_response(false, {"Out of memory"});
+	}
+	const amiberry_settings_status status = amiberry_settings_mount_remove(session, index);
+	if (status != AMIBERRY_SETTINGS_OK) {
+		return make_response(false, {mount_status_message(status, args[0])});
+	}
+	ipc_settings_dirty = true;
+	return make_response(true);
+}
+
+static std::string HandleSettingsList(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SETTINGS_LIST" << std::endl;
+	}
+	std::vector<std::string> ids;
+	for (size_t i = 0; i < amiberry_settings_count(); ++i) {
+		ids.emplace_back(amiberry_settings_at(i)->id);
+	}
+	return make_response(true, ids);
+}
+
+static const char* setting_type_name(amiberry_setting_type type)
+{
+	switch (type) {
+	case AMIBERRY_SETTING_BOOL: return "bool";
+	case AMIBERRY_SETTING_INT: return "int";
+	case AMIBERRY_SETTING_REAL: return "real";
+	case AMIBERRY_SETTING_CHOICE: return "choice";
+	case AMIBERRY_SETTING_PATH: return "path";
+	case AMIBERRY_SETTING_FILE: return "file";
+	case AMIBERRY_SETTING_STRING: return "string";
+	case AMIBERRY_SETTING_HOTKEY: return "hotkey";
+	}
+	return "string";
+}
+
+// The shortest spelling that reads back as v, whole numbers without an
+// exponent (60000, 0.1, 1e-05).
+static std::string number_text(double v)
+{
+	char text[64];
+	if (v == std::floor(v) && std::fabs(v) < 1e15) {
+		std::snprintf(text, sizeof text, "%.0f", v);
+		return text;
+	}
+	for (int precision = 1; precision <= 17; ++precision) {
+		std::snprintf(text, sizeof text, "%.*g", precision, v);
+		if (std::strtod(text, nullptr) == v)
+			break;
+	}
+	return text;
+}
+
+// Expansion boards: the board types, and the fields of a unit by type,
+// unit number and field ID (amiberry_settings_board_*).
+static std::string HandleSettingsBoards(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SETTINGS_BOARDS" << std::endl;
+	}
+	std::vector<std::string> ids;
+	for (size_t i = 0; i < amiberry_settings_board_type_count(); ++i) {
+		ids.emplace_back(amiberry_settings_board_type_at(i)->id);
+	}
+	return make_response(true, ids);
+}
+
+// A board unit number as the board commands take it: digits only.
+static bool parse_board_unit(const std::string& text, int& unit)
+{
+	if (text.empty() || text.size() > 2 || text.find_first_not_of("0123456789") != std::string::npos) {
+		return false;
+	}
+	unit = std::stoi(text);
+	return true;
+}
+
+static std::string HandleSettingsBoardDescribe(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SETTINGS_BOARD_DESCRIBE" << std::endl;
+	}
+	if (args.empty() || args.size() > 2) {
+		return make_response(false, {"Usage: SETTINGS_BOARD_DESCRIBE <type> [field]"});
+	}
+	const amiberry_settings_board_type* type = amiberry_settings_board_type_find(args[0].c_str());
+	if (!type) {
+		return make_response(false, {"Unknown board type: " + args[0]});
+	}
+	std::vector<std::string> fields;
+	if (args.size() == 1) {
+		fields.push_back(std::string("label=") + type->label);
+		fields.push_back(std::string("manufacturer=") + (type->manufacturer ? type->manufacturer : ""));
+		fields.push_back("units=" + std::to_string(type->units));
+		char categories[16];
+		std::snprintf(categories, sizeof categories, "0x%x", type->categories);
+		fields.push_back(std::string("categories=") + categories);
+		for (size_t i = 0; i < type->field_count; ++i) {
+			fields.push_back(std::string("field=") + amiberry_settings_board_field_at(type, i)->id);
+		}
+	} else {
+		const amiberry_setting_descriptor* d = nullptr;
+		for (size_t i = 0; i < type->field_count && !d; ++i) {
+			const amiberry_setting_descriptor* f = amiberry_settings_board_field_at(type, i);
+			if (args[1] == f->id) {
+				d = f;
+			}
+		}
+		if (!d) {
+			return make_response(false, {"Unknown field of " + args[0] + ": " + args[1]});
+		}
+		fields.push_back(std::string("type=") + setting_type_name(d->type));
+		fields.push_back(std::string("apply=") + apply_class_name(d->apply));
+		fields.push_back(std::string("label=") + d->label);
+		fields.push_back(std::string("default=") + (d->default_value ? d->default_value : ""));
+		for (size_t i = 0; i < d->choice_count; ++i) {
+			fields.push_back(std::string("choice=") + d->choices[i].value);
+		}
+	}
+	for (const std::string& field : fields) {
+		if (field.find_first_of("\t\r\n") != std::string::npos) {
+			return make_response(false, {"Description of " + args[0] + " contains a tab or line break"});
+		}
+	}
+	return make_response(true, fields);
+}
+
+static std::string HandleSettingsBoardGet(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SETTINGS_BOARD_GET" << std::endl;
+	}
+	int unit = 0;
+	if (args.size() != 3 || !parse_board_unit(args[1], unit)) {
+		return make_response(false, {"Usage: SETTINGS_BOARD_GET <type> <unit> <field>"});
+	}
+	amiberry_settings_session* session = settings_session();
+	if (!session) {
+		return make_response(false, {"Out of memory"});
+	}
+	std::string value;
+	amiberry_settings_status status = AMIBERRY_SETTINGS_OK;
+	const bool read = media_string([&](char* buffer, size_t size) {
+		status = amiberry_settings_board_get(session, args[0].c_str(), unit, args[2].c_str(), buffer, size);
+		return status;
+	}, value);
+	if (!read) {
+		return make_response(false, {status == AMIBERRY_SETTINGS_UNKNOWN_ID
+			? "Unknown board field: " + args[0] + " " + args[1] + " " + args[2] : "Value too long"});
+	}
+	if (value.find_first_of("\t\r\n") != std::string::npos) {
+		return make_response(false, {"Value of " + args[2] + " contains a tab or line break"});
+	}
+	const bool available = amiberry_settings_board_field_available(session, args[0].c_str(), unit, args[2].c_str());
+	return make_response(true, {args[2] + "=" + value, std::string("available=") + (available ? "true" : "false")});
+}
+
+static std::string HandleSettingsBoardSet(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SETTINGS_BOARD_SET" << std::endl;
+	}
+	int unit = 0;
+	if (args.size() != 4 || !parse_board_unit(args[1], unit)) {
+		return make_response(false, {"Usage: SETTINGS_BOARD_SET <type> <unit> <field> <value>"});
+	}
+	amiberry_settings_session* session = settings_session();
+	if (!session) {
+		return make_response(false, {"Out of memory"});
+	}
+	const amiberry_settings_status status =
+		amiberry_settings_board_set(session, args[0].c_str(), unit, args[2].c_str(), args[3].c_str());
+	if (status != AMIBERRY_SETTINGS_OK) {
+		return make_response(false, {status == AMIBERRY_SETTINGS_UNKNOWN_ID
+			? "Unknown board field: " + args[0] + " " + args[1] + " " + args[2]
+			: settings_status_message(status, args[2], args[3])});
+	}
+	ipc_settings_dirty = true;
+	return make_response(true);
+}
+
+// Custom controls (amiberry_settings_custom_control_*): the event each
+// button and axis of the joystick on a port triggers, alone ("none") or
+// with the hotkey button held ("hotkey").
+static std::string HandleSettingsCustomControls(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SETTINGS_CUSTOM_CONTROLS" << std::endl;
+	}
+	std::vector<std::string> controls;
+	for (size_t i = 0; i < amiberry_settings_custom_control_count(); ++i) {
+		const amiberry_settings_custom_control* c = amiberry_settings_custom_control_at(i);
+		controls.push_back(std::string(c->id) + (c->axis ? "=axis" : "=button"));
+	}
+	return make_response(true, controls);
+}
+
+static std::string HandleSettingsInputEvents(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SETTINGS_INPUT_EVENTS" << std::endl;
+	}
+	std::vector<std::string> events;
+	for (size_t i = 0; i < amiberry_settings_input_event_count(); ++i) {
+		events.emplace_back(amiberry_settings_input_event_at(i)->value);
+	}
+	return make_response(true, events);
+}
+
+// A custom control's port and mode as the commands take them.
+static bool parse_custom_control(const std::vector<std::string>& args, int& port, bool& hotkey)
+{
+	if (args[0].size() != 1 || args[0][0] < '0' || args[0][0] > '9' || (args[1] != "none" && args[1] != "hotkey")) {
+		return false;
+	}
+	port = args[0][0] - '0';
+	hotkey = args[1] == "hotkey";
+	return true;
+}
+
+static std::string HandleSettingsCustomControlGet(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SETTINGS_CUSTOM_CONTROL_GET" << std::endl;
+	}
+	int port = 0;
+	bool hotkey = false;
+	if (args.size() != 3 || !parse_custom_control(args, port, hotkey)) {
+		return make_response(false, {"Usage: SETTINGS_CUSTOM_CONTROL_GET <port> <none|hotkey> <control>"});
+	}
+	amiberry_settings_session* session = settings_session();
+	if (!session) {
+		return make_response(false, {"Out of memory"});
+	}
+	char value[AMIBERRY_SETTINGS_VALUE_MAX];
+	const amiberry_settings_status status =
+		amiberry_settings_custom_control_get(session, port, hotkey, args[2].c_str(), value, sizeof value);
+	if (status == AMIBERRY_SETTINGS_UNKNOWN_ID) {
+		return make_response(false, {"Unknown custom control: " + args[0] + " " + args[2]});
+	}
+	if (status == AMIBERRY_SETTINGS_UNAVAILABLE) {
+		return make_response(false, {"Port " + args[0] + " has no joystick"});
+	}
+	if (status != AMIBERRY_SETTINGS_OK) {
+		return make_response(false, {"Value too long"});
+	}
+	const bool available = amiberry_settings_custom_control_available(session, port, hotkey, args[2].c_str());
+	const char* use = amiberry_settings_custom_control_use(session, port, hotkey, args[2].c_str());
+	return make_response(true, {args[2] + "=" + value, std::string("available=") + (available ? "true" : "false"),
+		std::string("use=") + (use ? use : "")});
+}
+
+static std::string HandleSettingsCustomControlSet(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SETTINGS_CUSTOM_CONTROL_SET" << std::endl;
+	}
+	int port = 0;
+	bool hotkey = false;
+	if (args.size() != 4 || !parse_custom_control(args, port, hotkey)) {
+		return make_response(false, {"Usage: SETTINGS_CUSTOM_CONTROL_SET <port> <none|hotkey> <control> <event>"});
+	}
+	amiberry_settings_session* session = settings_session();
+	if (!session) {
+		return make_response(false, {"Out of memory"});
+	}
+	const amiberry_settings_status status =
+		amiberry_settings_custom_control_set(session, port, hotkey, args[2].c_str(), args[3].c_str());
+	if (status == AMIBERRY_SETTINGS_UNKNOWN_ID) {
+		return make_response(false, {"Unknown custom control: " + args[0] + " " + args[2]});
+	}
+	if (status == AMIBERRY_SETTINGS_INVALID_VALUE) {
+		return make_response(false, {"Unknown input event: " + args[3]});
+	}
+	if (status != AMIBERRY_SETTINGS_OK) {
+		return make_response(false, {"Control " + args[2] + " is not available on port " + args[0]});
+	}
+	ipc_settings_dirty = true;
+	return make_response(true);
+}
+
+static std::string HandleSettingsDescribe(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SETTINGS_DESCRIBE" << std::endl;
+	}
+	if (args.size() != 1) {
+		return make_response(false, {"Usage: SETTINGS_DESCRIBE <id>"});
+	}
+	const amiberry_setting_descriptor* d = amiberry_settings_find(args[0].c_str());
+	if (!d) {
+		return make_response(false, {"Unknown option: " + args[0]});
+	}
+	amiberry_settings_session* session = settings_session();
+	if (!session) {
+		return make_response(false, {"Out of memory"});
+	}
+	std::vector<std::string> fields;
+	fields.push_back(std::string("type=") + setting_type_name(d->type));
+	fields.push_back(std::string("apply=") + apply_class_name(d->apply));
+	fields.push_back(std::string("group=") + d->group);
+	fields.push_back(std::string("default=") + (d->default_value ? d->default_value : ""));
+	fields.push_back(std::string("available=")
+		+ (amiberry_settings_is_available(session, d->id) ? "true" : "false"));
+	double min = 0, max = 0;
+	if (amiberry_settings_get_range(session, d->id, &min, &max)) {
+		fields.push_back("min=" + number_text(min));
+		fields.push_back("max=" + number_text(max));
+		fields.push_back("step=" + number_text(d->step));
+		// Shown as min + max - value (a volume stored as attenuation).
+		if (d->reversed)
+			fields.push_back("reversed=true");
+		if (d->unit)
+			fields.push_back(std::string("unit=") + d->unit);
+		// Shown as value / scale (a gamma stored in tenths).
+		if (d->scale != 0 && d->scale != 1)
+			fields.push_back("scale=" + number_text(d->scale));
+		// A level a front end may show as a slider.
+		if (d->level)
+			fields.push_back("level=true");
+	}
+	// The choices the option offers now, with whether each is available.
+	// Copied first: the list may be rebuilt by the next layer call (host
+	// device lists are).
+	const amiberry_setting_choice* choices = nullptr;
+	const size_t count = amiberry_settings_choices(session, d->id, &choices);
+	std::vector<std::string> values;
+	for (size_t i = 0; i < count; ++i) {
+		values.emplace_back(choices[i].value);
+	}
+	for (const std::string& value : values) {
+		const bool available = amiberry_settings_choice_is_available(session, d->id, value.c_str());
+		fields.push_back(std::string(available ? "choice=" : "unavailable_choice=") + value);
+	}
+	// A tab or line break in a field would split the reply.
+	for (const std::string& field : fields) {
+		if (field.find_first_of("\t\r\n") != std::string::npos) {
+			return make_response(false, {"Description of " + args[0] + " contains a tab or line break"});
+		}
+	}
+	return make_response(true, fields);
+}
+
+static std::string HandleSettingsGetActive(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SETTINGS_GET_ACTIVE" << std::endl;
+	}
+	if (args.size() < 1) {
+		return make_response(false, {"Usage: SETTINGS_GET_ACTIVE <id>"});
+	}
+	std::string value;
+	const amiberry_settings_status status = read_setting(value, [&](char* buffer, size_t size) {
+		return amiberry_settings_get_active(args[0].c_str(), buffer, size);
+	});
+	if (status != AMIBERRY_SETTINGS_OK) {
+		return make_response(false, {settings_status_message(status, args[0], "")});
+	}
+	return make_response(true, {args[0] + "=" + value});
+}
+
+static std::string HandleSettingsApply(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SETTINGS_APPLY" << std::endl;
+	}
+	if (args.size() != 1) {
+		return make_response(false, {"Usage: SETTINGS_APPLY <live|reset|restart>"});
+	}
+	std::string name = args[0];
+	std::transform(name.begin(), name.end(), name.begin(), ::tolower);
+	amiberry_apply_class apply;
+	if (name == "live") {
+		apply = AMIBERRY_APPLY_LIVE;
+	} else if (name == "reset") {
+		apply = AMIBERRY_APPLY_RESET;
+	} else if (name == "restart") {
+		apply = AMIBERRY_APPLY_RESTART;
+	} else {
+		return make_response(false, {"Usage: SETTINGS_APPLY <live|reset|restart>"});
+	}
+	return run_posted_reply(amiberry_actions_apply_settings(apply));
+}
+
+static std::string HandleSettingsResetSession(const std::vector<std::string>& args)
+{
+	if (!currprefs.ipc_disable_logging) {
+		std::cout << "IPC: Received SETTINGS_RESET_SESSION" << std::endl;
+	}
+	close_settings_session();
+	return make_response(true);
+}
+
 static void InitHandlers()
 {
 	if (!command_handlers.empty()) return;
@@ -3472,7 +4522,14 @@ static void InitHandlers()
 	command_handlers[CMD_GET_CONFIG] = HandleGetConfig;
 	command_handlers[CMD_SET_CONFIG] = HandleSetConfig;
 	command_handlers[CMD_LOAD_CONFIG] = HandleLoadConfig;
+	command_handlers[CMD_SAVE_CONFIG] = HandleSaveConfig;
+	command_handlers[CMD_HOST_SETTINGS_LIST] = HandleHostSettingsList;
+	command_handlers[CMD_HOST_SETTINGS_GET] = HandleHostSettingsGet;
+	command_handlers[CMD_HOST_SETTINGS_SET] = HandleHostSettingsSet;
+	command_handlers[CMD_HOST_SETTINGS_SAVE] = HandleHostSettingsSave;
 	command_handlers[CMD_SEND_KEY] = HandleSendKey;
+	command_handlers[CMD_SET_CLIPBOARD] = HandleSetClipboard;
+	command_handlers[CMD_GET_CLIPBOARD_STATE] = HandleGetClipboardState;
 	command_handlers[CMD_READ_MEM] = HandleReadMem;
 	command_handlers[CMD_WRITE_MEM] = HandleWriteMem;
 
@@ -3483,6 +4540,8 @@ static void InitHandlers()
 	command_handlers[CMD_MUTE] = HandleMute;
 	command_handlers[CMD_UNMUTE] = HandleUnmute;
 	command_handlers[CMD_TOGGLE_FULLSCREEN] = HandleToggleFullscreen;
+	command_handlers[CMD_OPEN_SETTINGS] = HandleOpenSettings;
+	command_handlers[CMD_CHOOSE_MEDIA] = HandleChooseMedia;
 	command_handlers[CMD_SET_WARP] = HandleSetWarp;
 	command_handlers[CMD_GET_WARP] = HandleGetWarp;
 	command_handlers[CMD_GET_VERSION] = HandleGetVersion;
@@ -3491,12 +4550,37 @@ static void InitHandlers()
 	command_handlers[CMD_FRAME_ADVANCE] = HandleFrameAdvance;
 	command_handlers[CMD_SET_MOUSE_SPEED] = HandleSetMouseSpeed;
 	command_handlers[CMD_SEND_MOUSE] = HandleSendMouse;
+	command_handlers[CMD_SEND_JOYSTICK] = HandleSendJoystick;
 	command_handlers[CMD_SEND_MOUSE_ABS] = HandleSendMouseAbs;
 	command_handlers[CMD_GET_GUI_AUTOMATION_STATE] = HandleGetGuiAutomationState;
 	command_handlers[CMD_SET_GUI_AUTOMATION_CONFIG] = HandleSetGuiAutomationConfig;
 	command_handlers[CMD_SEND_MOUSE_ABS_GUARDED] = HandleSendMouseAbsGuarded;
 	command_handlers[CMD_RELEASE_MOUSE_BUTTONS] = HandleReleaseMouseButtons;
 	command_handlers[CMD_PING] = HandlePing;
+	command_handlers[CMD_SETTINGS_GET] = HandleSettingsGet;
+	command_handlers[CMD_SETTINGS_SET] = HandleSettingsSet;
+	command_handlers[CMD_SETTINGS_VALIDATE] = HandleSettingsValidate;
+	command_handlers[CMD_SETTINGS_COMMIT] = HandleSettingsCommit;
+	command_handlers[CMD_SETTINGS_RESET_SESSION] = HandleSettingsResetSession;
+	command_handlers[CMD_SETTINGS_GET_ACTIVE] = HandleSettingsGetActive;
+	command_handlers[CMD_SETTINGS_LIST] = HandleSettingsList;
+	command_handlers[CMD_SETTINGS_DESCRIBE] = HandleSettingsDescribe;
+	command_handlers[CMD_SETTINGS_APPLY] = HandleSettingsApply;
+	command_handlers[CMD_LIST_MEDIA] = HandleListMedia;
+	command_handlers[CMD_GET_FOLDER] = HandleGetFolder;
+	command_handlers[CMD_SET_FOLDER] = HandleSetFolder;
+	command_handlers[CMD_SETTINGS_MOUNTS] = HandleSettingsMounts;
+	command_handlers[CMD_SETTINGS_MOUNT_ADD] = HandleSettingsMountAdd;
+	command_handlers[CMD_SETTINGS_MOUNT_REPLACE] = HandleSettingsMountReplace;
+	command_handlers[CMD_SETTINGS_MOUNT_REMOVE] = HandleSettingsMountRemove;
+	command_handlers[CMD_SETTINGS_BOARDS] = HandleSettingsBoards;
+	command_handlers[CMD_SETTINGS_BOARD_DESCRIBE] = HandleSettingsBoardDescribe;
+	command_handlers[CMD_SETTINGS_BOARD_GET] = HandleSettingsBoardGet;
+	command_handlers[CMD_SETTINGS_BOARD_SET] = HandleSettingsBoardSet;
+	command_handlers[CMD_SETTINGS_CUSTOM_CONTROLS] = HandleSettingsCustomControls;
+	command_handlers[CMD_SETTINGS_INPUT_EVENTS] = HandleSettingsInputEvents;
+	command_handlers[CMD_SETTINGS_CUSTOM_CONTROL_GET] = HandleSettingsCustomControlGet;
+	command_handlers[CMD_SETTINGS_CUSTOM_CONTROL_SET] = HandleSettingsCustomControlSet;
 	command_handlers[CMD_HELP] = HandleHelp;
 
 	command_handlers[CMD_QUICKSAVE] = HandleQuickSave;
@@ -3562,6 +4646,9 @@ static void InitHandlers()
 	command_handlers[CMD_DEBUG_CONTINUE] = HandleDebugContinue;
 #ifdef GDBSERVER
 	command_handlers[CMD_MONITOR] = HandleMonitor;
+	command_handlers[CMD_GDB_SERVER_STATUS] = HandleGdbServerStatus;
+	command_handlers[CMD_GDB_SERVER_ENABLE] = HandleGdbServerEnable;
+	command_handlers[CMD_GDB_SERVER_DISABLE] = HandleGdbServerDisable;
 #endif
 	command_handlers[CMD_GET_CPU_REGS] = HandleGetCPURegs;
 	command_handlers[CMD_GET_CUSTOM_REGS] = HandleGetCustomRegs;
@@ -3578,7 +4665,7 @@ static void InitHandlers()
 }
 
 // Process a single command line
-static std::string ProcessCommand(const std::string& line)
+static std::string ProcessCommand(const std::string& line, uae_u64 client_id)
 {
 	// Parse: COMMAND\tARG1\tARG2...
 	std::vector<std::string> parts = split(line, '\t');
@@ -3591,9 +4678,20 @@ static std::string ProcessCommand(const std::string& line)
 	std::transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
 
 	std::vector<std::string> args(parts.begin() + 1, parts.end());
+	// split() drops a trailing empty field, so `SETTINGS_SET\tppc_model\t`
+	// would lose its value. An empty string is a real settings value (for
+	// example ppc_model= turns PPC emulation off, an empty board rom_file a
+	// board without its ROM, an empty custom control its default), so keep
+	// it for those commands and the strict-arity joystick command only;
+	// every other command parses exactly as before.
+	if ((cmd == "SETTINGS_SET" || cmd == "SETTINGS_BOARD_SET" || cmd == "SETTINGS_CUSTOM_CONTROL_SET"
+		|| cmd == "HOST_SETTINGS_SET" || cmd == CMD_SEND_JOYSTICK)
+		&& !line.empty() && line.back() == '\t')
+		args.emplace_back();
 
 	const auto it = command_handlers.find(cmd);
 	if (it != command_handlers.end()) {
+		joystick_client_id = client_id;
 		return it->second(args);
 	}
 
@@ -3674,6 +4772,7 @@ struct IPCClient {
 	std::string pending; // received bytes not handled yet
 	std::string output;  // reply bytes the connection has not accepted yet
 	bool eof;            // the client has stopped sending
+	uae_u64 input_id = ++next_input_client_id;
 };
 
 static std::vector<IPCClient> ipc_clients;
@@ -3740,6 +4839,7 @@ static bool ConnIsOpen(const IPCClient& client)
 
 static void CloseClient(IPCClient& client)
 {
+	inputdevice_release_joystick(client.input_id);
 	client.conn.reset();
 }
 
@@ -3969,6 +5069,7 @@ static bool ConnIsOpen(const IPCClient& client)
 
 static void CloseClient(IPCClient& client)
 {
+	inputdevice_release_joystick(client.input_id);
 	if (client.conn >= 0) {
 		close(client.conn);
 		client.conn = -1;
@@ -4189,7 +5290,7 @@ static bool ServiceClient(IPCClient& client, std::chrono::steady_clock::time_poi
 			continue;
 		}
 
-		client.output += ProcessCommand(line);
+		client.output += ProcessCommand(line, client.input_id);
 		++processed;
 		if (ipc_quit_requested) {
 			FlushBeforeQuit(client);
@@ -4446,6 +5547,7 @@ void Amiberry::IPC::IPCCleanUp()
 	}
 #endif
 
+	close_settings_session();
 	ipc_active = false;
 }
 
@@ -4525,7 +5627,9 @@ void Amiberry::IPC::IPCHandle()
 
 	if (ipc_quit_requested) {
 		ipc_quit_requested = false;
-		uae_quit();
+		// Executes the quit action HandleQuit posted (and anything queued
+		// before it), after the replies have been written.
+		amiberry_actions_run_pending();
 	}
 }
 

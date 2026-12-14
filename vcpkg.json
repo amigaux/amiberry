@@ -1,6 +1,6 @@
 {
   "name": "amiberry",
-  "version": "8.4.2",
+  "version": "8.6.0",
   "description": "Optimized Amiga emulator for various platforms",
   "homepage": "https://amiberry.com",
   "dependencies": [
@@ -34,6 +34,7 @@
     "enet",
     "libiconv",
     "curl",
+    { "name": "openssl", "platform": "windows" },
     "nlohmann-json"
   ]
 }

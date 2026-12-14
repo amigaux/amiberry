@@ -14,7 +14,6 @@
 #include "sysdeps.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cassert>
 #include <cmath>
 
@@ -32,6 +31,7 @@
 #include "inputdevice.h"
 #ifdef AMIBERRY
 #include "amiberry_cursor.h"
+#include "amiberry_frame_pacing.h"
 #include "amiberry_input_helpers.h"
 #endif
 #ifdef SERIAL_PORT
@@ -49,10 +49,7 @@
 #if defined(ENFORCER)
 #include "enforcer.h"
 #endif
-#include "threaddep/thread.h"
-#ifdef WITH_THREADED_CPU
 #include "cpu_thread.h"
-#endif
 #ifdef WITH_LUA
 #include "luascript.h"
 #endif
@@ -138,9 +135,14 @@ static bool lineoptimizations_draw_always;
 static evt_t agnus_trigger_cck;
 static int init_beamcon_delay;
 
-static uae_u32 scandoubled_bpl_ptr[MAX_SCANDOUBLED_LINES + 1][2][MAX_PLANES];
-static int scandoubled_bpl_ptr_active[MAX_SCANDOUBLED_LINES + 1][2];
-static uae_u8 scandoubled_vdiw[MAX_SCANDOUBLED_LINES + 1][2];
+struct scandoubled_data
+{
+	uae_u32 scandoubled_bpl_ptr[2][MAX_PLANES];
+	bool scandoubled_vdiw[2];
+	bool scandoubled_blank[2];
+	int scandoubled_bpl_ptr_active[2];
+};
+static struct scandoubled_data scandb[MAX_SCANDOUBLED_LINES + 1];
 
 static evt_t blitter_dma_change_cycle, copper_dma_change_cycle, sprite_dma_change_cycle_on, sprite_dma_change_cycle_off;
 static bool copper_dma_change_cycle_pending;
@@ -247,6 +249,7 @@ static int current_linear_vblank_lines;
 static int current_linear_vpos_vb_start, current_linear_vpos_vb_end, current_linear_vpos_vb_vsync;
 static int current_linear_vpos_temp, current_linear_hpos_temp;
 static int current_linear_temp_change;
+static int hb_change_detect;
 static int linear_vpos_values_changed;
 static bool display_redraw;
 static int display_hstart_cyclewait_start, display_hstart_cyclewait_cnt, display_hstart_cyclewait_end;
@@ -465,6 +468,7 @@ static int vblank_hz_mult, vblank_hz_state;
 static struct chipset_refresh *stored_chipset_refresh;
 int doublescan, doublescan2x;
 int programmedmode;
+static bool ntscpixelspal;
 frame_time_t syncbase;
 static int fmode_saved, fmode, fmode_inuse;
 uae_u16 beamcon0, new_beamcon0;
@@ -594,7 +598,7 @@ int firstword_bplcon1;
 
 static int copper_access;
 
-uae_u16 clxdat;
+clxdat_reg clxdat;
 static uae_u16 clxcon, clxcon2;
 
 #define COP_INS_MOVE 0
@@ -1141,8 +1145,13 @@ static void setup_fmodes(uae_u16 con0)
 		fetchmode_size = 16 << fetchmode;
 		fetchmode_mask = fetchmode_size - 1;
 		if (!savestate_state) {
-			// Fetch mode/modulo change is delayed by 2 CCK
-			event2_newevent_xx(-1, 2 * CYCLE_UNIT, fmode, setup_fmodes_delayed);
+			// Fetch mode/modulo change is delayed by 2 CCK. Threaded, writes
+			// can be served at one chipset cycle, and events due at the same
+			// cycle do not run in queue order: keep only the latest value.
+			if (cpu_threaded_run)
+				event2_newevent_x_replace(2, fmode, setup_fmodes_delayed);
+			else
+				event2_newevent_xx(-1, 2 * CYCLE_UNIT, fmode, setup_fmodes_delayed);
 		} else {
 			setup_fmodes_delayed(fmode);
 		}
@@ -1392,7 +1401,6 @@ void compute_vsynctime(void)
 	vblank_hz_mult = 0;
 	vblank_hz_state = 1;
 	if (fabs (currprefs.chipset_refreshrate) > 0.1) {
-		syncadjust = currprefs.chipset_refreshrate / vblank_hz_nom;
 		vblank_hz = currprefs.chipset_refreshrate;
 		if (isvsync_chipset() && !currprefs.gfx_variable_sync) {
 			int mult = 0;
@@ -1433,6 +1441,13 @@ void compute_vsynctime(void)
 	cputimebase = 0;
 	if (svpos > 0 && shpos > 0) {
 		cputimebase = syncbase / ((uae_u32)(svpos * shpos));
+		// The frame rate of this frame shape (long/short/interlaced), not
+		// vblank_hz_nom (always the short frame), so that sound boards, CD
+		// audio etc. get exactly the chipset clock at the default rate.
+		if (fabs(currprefs.chipset_refreshrate) > 0.1) {
+			float chipclk = (float)(currprefs.ntscmode ? CHIPSET_CLOCK_NTSC : CHIPSET_CLOCK_PAL);
+			syncadjust = currprefs.chipset_refreshrate / (chipclk / (svpos * shpos));
+		}
 	}
 	if (cputimebase == 0) {
 		cputimebase = 1;
@@ -1698,7 +1713,7 @@ static void update_display_vars(void)
 	int hiddentopv = (vblines - display_vblankstart_skip);
 	int hiddenbottomv = display_vblankend_skip;
 	int maxv = current_linear_vpos - (hiddentopv + hiddenbottomv) + 1;
-	linear_vpos_vb_end = current_linear_vpos_vb_end - display_vblankstart_skip - 1;
+	linear_vpos_vb_end = current_linear_vpos_vb_end - display_vblankstart_skip;
 	minfirstline = vblines - (display_vblankstart_skip > 0 ? display_vblankstart_skip : 0) - 1;
 	if (minfirstline < 2 * LINES_AFTER_VSYNC) {
 		minfirstline = 2 * LINES_AFTER_VSYNC;
@@ -1711,8 +1726,10 @@ static void update_display_vars(void)
 	vb->inheight = maxv << vres2;
 	vb->inxoffset = 0;
 
+	ntscpixelspal = false;
 	if (currprefs.gfx_ntscpixelspal && (beamcon0 & BEAMCON0_PAL) && !(beamcon0 & BEAMCON0_VARBEAMEN)
 		&& (current_linear_vpos == 312 || current_linear_vpos == 313)) {
+		ntscpixelspal = true;
 		vb->inheight = (vb->inheight * 525) / 625;
 		vb->inheight += 3;
 		vb->inheight &= ~1;
@@ -1886,14 +1903,26 @@ void compute_framesync(void)
 	write_log(_T("\n"));
 }
 
+static bool need_forced_hardwired_mode(void)
+{
+	// VIDEO DAC 18 sets invalid programmed HSYNC and uses CSYNC output.
+	if (currprefs.monitoremu == MONITOREMU_VIDEODAC18) {
+		return true;
+	}
+	return false;
+}
+
 // do not switch to H/V sync cable mode if required programmed mode registers are uninitialized
 static bool valid_programmed_mode(void)
 {
+	if (need_forced_hardwired_mode()) {
+		return false;
+	}
 	if (beamcon0 & (BEAMCON0_VARHSYEN | BEAMCON0_VARCSYEN)) {
 		if (!programmed_register_accessed_h) {
 			return false;
 		}
-		if (hsstrt == 0xffff || hsstop == 0xffff) {
+		if (hsstrt == 0xffff || hsstop == 0xffff || (hsstrt == 0x00ff && hsstop == 0x00ff)) {
 			return false;
 		}
 	}
@@ -1901,7 +1930,7 @@ static bool valid_programmed_mode(void)
 		if (!programmed_register_accessed_v) {
 			return false;
 		}
-		if (vsstrt == 0xffff || vsstop == 0xffff) {
+		if (vsstrt == 0xffff || vsstrt == 0x07ff || vsstop == 0xffff || vsstop == 0x07ff) {
 			return false;
 		}
 	}
@@ -1988,28 +2017,34 @@ static void init_beamcon0(void)
 	maxvpos_display = vsync_lines;
 	int hsync_ccks2 = custom_fastmode ? maxhpos_short : hsync_ccks;
 
-	int hbs = -1, hbe = -1, hblen = 0, total = 0;
+	hb_change_detect = hb_change_detect >= 0 ? 5 : 0;
+
+	const int ht = hsync_ccks2 * 2;
+	int hbs, hbe;
 	if (currprefs.cs_hvcsync < HVSYNC_SYNCPOS && currprefs.gfx_overscanmode < OVERSCANMODE_EXTREME) {
+		int hblen, total;
 		// get hblank start and end (relative to HSYNC start)
 		denise_get_hboffsets(&hbs, &hbe, &hblen, &total);
+		denise_get_hbstate(true);
 		// convert to lores pixels
-		hblen /= 4;
 		hbs /= 4;
 		hbe /= 4;
-		total /= 4;
+		if (current_agnus_hslen_cck > 0) {
+			// Limit horizontal blanking positioning to a sane range.
+			const int hbemin = std::max(current_agnus_hslen_cck * 2, ht * 3 / 100);
+			hbe = std::max(hbemin, std::min(hbe, ht * 25 / 100));
+			hbs = std::clamp(hbs, -(ht * 6 / 100), 0);
+		}
+	} else {
+		hbs = -(ht * 1 / 100);
+		hbe = current_agnus_hslen_cck * 2 + ht * 3 / 100;
 	}
-	int hsylen = current_agnus_hslen_cck;
-	hsylen *= 2;
-	hsylen += currprefs.cs_hsyncadjust / 4;
-	if (hbe < hsylen) {
-		hbe = hsylen;
-	}
-	if (hblen < 0) {
-		hblen = 0;
-	}
+
+	const int hsylen = current_agnus_hslen_cck * 2 + currprefs.cs_hsyncadjust / 4;
+	hbe = std::max(hbe, hsylen);
+	maxhpos_display = ht - (hbe - hbs);
 	display_hstart_cyclewait_start = hbe / 2;
 	display_hstart_cyclewait_end = -hbs / 2;
-	maxhpos_display = hsync_ccks2 * 2 - hblen;
 
 	if (currprefs.gfx_overscanmode < OVERSCANMODE_BROADCAST) {
 		// one pixel row missing from right border if OCS
@@ -2023,7 +2058,7 @@ static void init_beamcon0(void)
 			maxvpos_display--;
 		}
 	} else if (currprefs.gfx_overscanmode >= OVERSCANMODE_ULTRA) {
-		maxhpos_display = hsync_ccks2 * 2;
+		maxhpos_display = ht;
 		display_hstart_cyclewait_start = 0;
 		display_hstart_cyclewait_end = 0;
 	}
@@ -2141,7 +2176,7 @@ static void init_hz_reset(void)
 	linear_hpos_prev[2] = linear_hpos;
 	current_linear_vpos = linear_vpos;
 	current_linear_hpos = linear_hpos;
-	current_linear_vpos_nom = current_linear_vpos;
+	current_linear_vpos_nom = current_linear_vpos - lof_store;
 	current_linear_hpos_short = linear_hpos;
 	current_linear_hpos_temp = current_linear_hpos;
 	current_linear_vpos_temp = current_linear_vpos;
@@ -3172,8 +3207,8 @@ static void DMACON(int hpos, uae_u16 v)
 	}
 #endif
 
-	// See do_blitter(): the threaded CPU never waits for a nasty blit.
-	if ((dmacon & DMA_BLITPRI) > (oldcon & DMA_BLITPRI) && (blt_info.blit_main || blt_info.blit_queued) && !currprefs.cpu_thread) {
+	// See do_blitter(): the CPU thread is held by the main thread instead.
+	if ((dmacon & DMA_BLITPRI) > (oldcon & DMA_BLITPRI) && (blt_info.blit_main || blt_info.blit_queued) && !cpu_threaded_run) {
 		set_special(SPCFLAG_BLTNASTY);
 	}
 
@@ -3390,11 +3425,16 @@ static void doint_delay_intena(uae_u16 v)
 static void INTENA(uae_u16 v)
 {
 	uae_u16 old = intena;
-	setclr(&intena, v);
+	uae_u16 nv = old;
+	setclr(&nv, v);
+	// the threaded CPU reads it (cpu_thread_inten_resync())
+	__atomic_store_n(&intena, nv, __ATOMIC_RELAXED);
 
-	if (old != intena) {
+	if (old != nv) {
 		doint_delay_intena(v);
 	}
+	if (cpu_threaded_run)
+		cpu_thread_intena_written(v);
 }
 
 static void INTREQ_nodelay(uae_u16 v)
@@ -3428,6 +3468,9 @@ bool INTREQ_0(uae_u16 v)
 
 void INTREQ(uae_u16 data)
 {
+	// must be called before doint_delay_intreq()
+	// to keep events in correct order.
+	rethink_cias();
 	if (INTREQ_0(data)) {
 		rethink_intreq();
 	}
@@ -3677,9 +3720,6 @@ static void BPLCON0(uae_u16 v)
 		return;
 	}
 
-#ifdef WITH_SPECIALMONITORS
-	specialmonitor_gaudio((v & 0x0100) != 0, vpos);
-#endif
 
 	// UHRES, BYPASS
 	if (va & (0x0080 | 0x0020)) {
@@ -4369,10 +4409,12 @@ static void bpl_autoscale(void)
 
 static void update_bpl_scandoubler(void)
 {
+	struct scandoubled_data *sd = &scandb[linear_vpos_start];
 	for (int i = 0; i < MAX_PLANES; i++) {
-		scandoubled_bpl_ptr[linear_vpos_start][lof_store][i] = bplpt[i];
+		sd->scandoubled_bpl_ptr[lof_store][i] = bplpt[i];
 	}
-	scandoubled_bpl_ptr_active[linear_vpos_start][lof_store] = 3;
+	sd->scandoubled_bpl_ptr_active[lof_store] = 3;
+	sd->scandoubled_vdiw[lof_display] = vdiwstate == diw_states::DIW_waiting_start;
 }
 
 static void bprun_start(int hpos)
@@ -4534,6 +4576,9 @@ static void cursorsprite(struct sprite *s)
 static int calculate_linetype(int vp)
 {
 	int off = currprefs.cs_hvcsync >= HVSYNC_SYNCPOS ? LINES_AFTER_VSYNC : linear_vb_offset;
+	if (ntscpixelspal) {
+		off += VBLANK_STOP_PAL - VBLANK_STOP_NTSC;
+	}
 	int lineno = vp - off;
 	nextline_how = nln_normal;
 	if (doflickerfix_active()) {
@@ -4669,9 +4714,7 @@ static frame_time_t mavg(struct mavg_data *md, frame_time_t newval, int size)
 }
 
 #define MAVG_VSYNC_SIZE 128
-#ifdef DEBUGGER
-extern int log_vsync, debug_vsync_min_delay, debug_vsync_forced_delay;
-#endif
+int log_vsync, debug_vsync_min_delay, debug_vsync_forced_delay;
 static bool framewait(void)
 {
 	struct amigadisplay *ad = &adisplays[0];
@@ -4821,7 +4864,28 @@ static bool framewait(void)
 			frame_rendered = crender_screen(0, 1, false);
 			t = read_processor_time() - start;
 		}
-		if (!currprefs.cpu_thread) {
+		// Threaded, the CPU loop paces the frame.
+		if (!cpu_threaded_run) {
+#ifdef AMIBERRY
+			static amiberry_frame_pacer pacer;
+			while (!currprefs.turbo_emulation) {
+				if (!pacer.sleep_us(-rpt_vsync(clockadjust) * 1000000 / syncbase))
+					break;
+				const frame_time_t sleep_start = read_processor_time();
+				rtg_vsynccheck();
+				maybe_process_pull_audio();
+				const frame_time_t remaining = -rpt_vsync(clockadjust);
+				const int delay_us = pacer.sleep_us(remaining * 1000000 / syncbase);
+				if (!delay_us)
+					break;
+				const int result = delay_us == 1000
+					? cpu_sleep_millis(1) : target_sleep_nanos(delay_us);
+				pacer.observe_sleep(delay_us,
+					(read_processor_time() - sleep_start) * 1000000 / syncbase);
+				if (result < 0)
+					break;
+			}
+#else
 			while (!currprefs.turbo_emulation) {
 				float v = rpt_vsync(clockadjust) / (syncbase / 1000.0f);
 				if (v >= -FRAMEWAIT_MIN_MS)
@@ -4831,6 +4895,7 @@ static bool framewait(void)
 				if (cpu_sleep_millis(1) < 0)
 					break;
 			}
+#endif
 
 			while (rpt_vsync(clockadjust) < 0) {
 				rtg_vsynccheck();
@@ -5112,8 +5177,13 @@ static void vsync_check_vsyncmode(void)
 		}
 	}
 
-	if (!current_linear_temp_change && denise_get_hbstate(false) && currprefs.cs_hvcsync < HVSYNC_SYNCPOS) {
-		current_linear_temp_change = 3;
+	// Detect horizontal blanking changes for a few frames after a mode change.
+	if (hb_change_detect > 0) {
+		hb_change_detect--;
+		if (!current_linear_temp_change && denise_get_hbstate(false) && currprefs.cs_hvcsync < HVSYNC_SYNCPOS) {
+			current_linear_temp_change = 3;
+			hb_change_detect = -1;
+		}
 	}
 
 	bool framesync = false;
@@ -5255,7 +5325,7 @@ static void check_interlace(void)
 	if (prevlofs[0] == prevlofs[2] && prevlofs[1] == ld && lof_display != prevlofs[0]) {
 		is = 1;
 	} else if (prevlofs[2] != lof_display && prevlofs[1] == lof_display && prevlofs[0] == ld) {
-		nis = 1;
+		nis = interlace_seen;
 	} else {
 		is = 0;
 	}
@@ -5410,6 +5480,7 @@ static void vsync_handler_post(void)
 	prevtime = read_processor_time();
 
 	check_nocustom();
+	cpu_thread_check_selection();
 
 #if CUSTOM_DEBUG > 1
 	if ((intreq & 0x0020) && (intena & 0x0020))
@@ -5456,7 +5527,12 @@ static void vsync_handler_post(void)
 	check_lineoptimizations();
 }
 
-static void dmal_emu_disk(struct rgabuf *rga, int slot, bool w, bool fast)
+static bool is_accurate_disk(void)
+{
+	return currprefs.floppy_speed == 100 && currprefs.cpu_memory_cycle_exact && currprefs.m68k_speed >= 0;
+}
+
+static bool dmal_emu_disk(struct rgabuf *rga, int slot, bool w, bool fast)
 {
 	uae_u16 dat = 0;
 
@@ -5467,14 +5543,15 @@ static void dmal_emu_disk(struct rgabuf *rga, int slot, bool w, bool fast)
 	// disk_fifostatus() needed in >100% disk speed modes
 	if (w) {
 		uaecptr pt = rga->pv;
-		if (fast) {
-			if (disk_fifostatus() <= 0) {
-				dat = chipmem_wget_indirect(pt);
-				regs.chipset_latch_rw = last_custom_value = dat;
-				if (disk_fifostatus() <= 0) {
-					DSKDAT(dat);
-				}
+		if (!is_accurate_disk()) {
+			if (disk_fifostatus() > 0) {
+				return false;
 			}
+		}
+		if (fast) {
+			dat = chipmem_wget_indirect(pt);
+			regs.chipset_latch_rw = last_custom_value = dat;
+			DSKDAT(dat);
 		} else {
 #ifdef DEBUGGER
 			if (debug_dma) {
@@ -5501,12 +5578,15 @@ static void dmal_emu_disk(struct rgabuf *rga, int slot, bool w, bool fast)
 	} else {
 		// read from disk
 		uaecptr pt = rga->pv;
-		if (fast) {
-			if (disk_fifostatus() >= 0) {
-				dat = DSKDATR(slot);
-				chipmem_wput_indirect(pt, dat);
-				regs.chipset_latch_rw = last_custom_value = dat;
+		if (!is_accurate_disk()) {
+			if (disk_fifostatus() < 0) {
+				return false;
 			}
+		}
+		if (fast) {
+			dat = DSKDATR(slot);
+			chipmem_wput_indirect(pt, dat);
+			regs.chipset_latch_rw = last_custom_value = dat;
 		} else {
 			if (disk_fifostatus() >= 0) {
 				dat = DSKDATR(slot);
@@ -5523,6 +5603,7 @@ static void dmal_emu_disk(struct rgabuf *rga, int slot, bool w, bool fast)
 			regs.chipset_latch_rw = last_custom_value = dat;
 		}
 	}
+	return true;
 }
 
 static void dmal_emu_audio(struct rgabuf *rga, int nr)
@@ -5599,6 +5680,7 @@ static void reset_autoscale(void)
 
 #ifdef AMIBERRY
 	reset_autoscale_sprite_horizontal_edges();
+	reset_autoscale_picture_horizontal_limits();
 #endif
 
 	//write_log("%4d %4d %4d %4d %4d %4d\n", diwfirstword_total, diwlastword_total, ddffirstword_total, ddflastword_total, plffirstline_total, plflastline_total);
@@ -6429,7 +6511,7 @@ static void hsync_handler_post(bool onvsync)
 
 	bool input_read_done = false;
 
-	if (currprefs.cpu_thread) {
+	if (cpu_threaded_run) {
 
 		maybe_process_pull_audio();
 
@@ -6449,7 +6531,7 @@ static void hsync_handler_post(bool onvsync)
 				input_read_done = linesync_beam_multi_single();
 		}
 #endif
-	} else if (!currprefs.cpu_thread && !cpu_sleepmode && currprefs.m68k_speed < 0 && !currprefs.cpu_memory_cycle_exact) {
+	} else if (!cpu_threaded_run && !cpu_sleepmode && currprefs.m68k_speed < 0 && !currprefs.cpu_memory_cycle_exact) {
 
 		static int sleeps_remaining;
 		if (is_last_line()) {
@@ -6517,7 +6599,7 @@ static void hsync_handler_post(bool onvsync)
 			maybe_process_pull_audio();
 		}
 
-	} else if (!currprefs.cpu_thread) {
+	} else if (!cpu_threaded_run) {
 
 		// the rest
 		static int linecounter;
@@ -6704,6 +6786,10 @@ static void hsync_handler(bool vs)
 
 	}
 	hsync_handler_post(vs);
+
+#ifdef WITH_SPECIALMONITORS
+	specialmonitor_data(bplcon0, linear_vpos_start);
+#endif
 }
 
 static void audio_evhandler2(void)
@@ -7186,10 +7272,8 @@ int custom_init(void)
 		org(pos);
 	}
 #endif
-#ifdef WITH_THREADED_CPU
 	/* Initialize CPU threading diagnostics */
 	cpu_thread_diag_init();
-#endif
 
 	build_blitfilltable();
 
@@ -7198,6 +7282,25 @@ int custom_init(void)
 	update_mirrors();
 
 	return 1;
+}
+
+// What a CPU read of these registers would return now (custom_wget_1()).
+// VHPOSR has a side effect only for slow_cpu_access.
+bool custom_cpu_thread_pos(uae_u16 *vposr, uae_u16 *vhposr)
+{
+	if (slow_cpu_access & 2)
+		return false;
+	*vposr = VPOSR();
+	*vhposr = VHPOSR();
+	return true;
+}
+
+void custom_cpu_thread_regs(uae_u16 *v)
+{
+	v[0] = DMACONR();
+	v[1] = INTENAR();
+	v[2] = INTREQR();
+	v[3] = ADKCONR();
 }
 
 /* Custom chip memory bank */
@@ -7760,12 +7863,15 @@ static int REGPARAM2 custom_wput_1(uaecptr addr, uae_u32 value, int noget)
 		ret = custom_wput_agnus(addr, value, noget);
 	}
 	if (!(noget & 0x8000) && (c & 2)) {
-		uae_u32 v = value;
+		uae_u64 v = value;
 		if (!currprefs.cpu_memory_cycle_exact || custom_fastmode > 0) {
+			if (aga_mode && (c & 0x30)) {
+				v = wordto64convert((c & 0x10) ? fetchmode_fmode_bpl : fetchmode_fmode_spr, value);
+			}
 			// fast CPU RGA pipeline, allow multiple register writes per CCK
 			if (!denise_update_reg_queued(addr, v, rga_denise_cycle_line)) {
 				// if full: direct write
-				denise_update_reg_queue(addr, value, rga_denise_cycle_line);
+				denise_update_reg_queue(addr, v, rga_denise_cycle_line);
 			}
 		} else {
 			int reg = addr & 0x1fe;
@@ -7794,9 +7900,12 @@ static void REGPARAM2 custom_wput(uaecptr addr, uae_u32 value)
 		addr &= ~1;
 		custom_wput_1(addr, (value >> 8) | (value & 0xff00), 0);
 		custom_wput_1(addr + 2, (value << 8) | (value & 0x00ff), 0);
+		blitter_cpu_write_nasty();
 		return;
 	}
 	custom_wput_1(addr, value, 0);
+	// the CPU's write may have started a nasty blit or set BLTPRI (the copper's do not come here)
+	blitter_cpu_write_nasty();
 }
 
 static void REGPARAM2 custom_bput(uaecptr addr, uae_u32 value)
@@ -10145,7 +10254,7 @@ static void vsync_mark(int cen)
 		}
 		vb_end_detect = false;
 		int off = currprefs.cs_hvcsync >= HVSYNC_SYNCPOS ? LINES_AFTER_VSYNC : linear_vb_offset;
-		minfirstline_linear = off;
+		minfirstline_linear = off - 1;
 	}
 }
 
@@ -10169,7 +10278,9 @@ static void ciab_tod_maybe_inc(int delay)
 
 static void ciaa_tod_maybe_inc(int delay)
 {
-	if (ciavsyncs) {
+	// CD32: CIA-A TOD is counted from Akiko's frame timing in
+	// cia_hsync_do() (cs_cd32cd); counting VSYNC as well doubled it
+	if (ciavsyncs && !currprefs.cs_cd32cd) {
 		if (delay > 0) {
 			// current hpos=START (1)
 			delay--;
@@ -10482,11 +10593,13 @@ static void do_scandouble(bool store)
 {
 	struct rgabuf rga = { 0 };
 	int l = lof_display;
-	int vp = linear_vpos_start;
+	int vp = linear_vpos_start - 1;
 
-	if (vp >= MAX_SCANDOUBLED_LINES) {
+	if (vp >= MAX_SCANDOUBLED_LINES - 1) {
 		return;
 	}
+
+	struct scandoubled_data *sd = &scandb[vp];
 	for (int i = 0; i < rga_denise_cycle_count_end; i++) {
 		int idx = (i + rga_denise_cycle_start) & DENISE_RGA_SLOT_MASK;
 		struct denise_rga *rd = &rga_denise[idx];
@@ -10494,8 +10607,8 @@ static void do_scandouble(bool store)
 			if (rd->rga >= 0x110 && rd->rga < 0x120) {
 				if (store) {
 					int plane = (rd->rga - 0x110) / 2;
-					uaecptr l1 = scandoubled_bpl_ptr[vp][l][plane];
-					uaecptr l2 = scandoubled_bpl_ptr[vp][l ^ 1][plane];
+					uaecptr l1 = sd->scandoubled_bpl_ptr[l][plane];
+					uaecptr l2 = sd->scandoubled_bpl_ptr[l ^ 1][plane];
 					olddat[i] = rd->v64;
 					rga.pv = rd->pt - l1 + l2;
 					if (fetchmode_fmode_bpl == 3) {
@@ -10678,7 +10791,9 @@ static bool draw_line_fast(int ldv, uaecptr bplptp[8], bool addbpl)
 	struct linestate *l = &lines[ldv][lof_display];
 	int dvp = calculate_linetype(ldv);
 
-	scandoubled_bpl_ptr_active[ldv][lof_display] = 3;
+	struct scandoubled_data *sd = &scandb[ldv];
+
+	sd->scandoubled_bpl_ptr_active[lof_display] = 3;
 
 	if (l->hbstrt_offset < 0 || l->hbstop_offset < 0) {
 		return false;
@@ -10692,8 +10807,8 @@ static bool draw_line_fast(int ldv, uaecptr bplptp[8], bool addbpl)
 	}
 	int planes = GET_PLANES(l->bplcon0);
 	int bc1mask = aga_mode ? 0xffff : 0x00ff;
-	// no odd/even scroll if not DPF
-	if (!(l->bplcon0 & 0x400) && ((l->bplcon1 & bc1mask) & 0x0f0f) != (((l->bplcon1 & bc1mask) >> 4) & 0x0f0f)) {
+	// no odd/even scroll if not DPF or ECS Denise superhires.
+	if ((!(l->bplcon0 & 0x400) || (ecs_denise_only && (l->bplcon0 & 0x40))) && ((l->bplcon1 & bc1mask) & 0x0f0f) != (((l->bplcon1 & bc1mask) >> 4) & 0x0f0f)) {
 		return false;
 	}
 	int colors = getcolorcount(planes);
@@ -10738,7 +10853,9 @@ static bool draw_line_fast(int ldv, uaecptr bplptp[8], bool addbpl)
 		// advance bpl pointers
 		for (int i = 0; i < planes; i++) {
 			int mod = getbplmod(i);
-			scandoubled_bpl_ptr[linear_vpos_start][lof_store][i] = bplpt[i];
+			if (ldv > 0) {
+				scandb[ldv - 1].scandoubled_bpl_ptr[lof_store][i] = bplpt[i];
+			}
 			bplpt[i] += mod + len;
 		}
 	}
@@ -10817,14 +10934,15 @@ static void storelinestate(void)
 static bool getbplptx(uaecptr bplptx[8], int planes, int lvpos, int lof, bool type)
 {
 	bool skip = false;
+	struct scandoubled_data *sd = &scandb[lvpos];
 	for (int i = 0; i < planes; i++) {
-		uaecptr li1 = scandoubled_bpl_ptr[lvpos][lof][i];
-		uaecptr li2 = scandoubled_bpl_ptr[lvpos][lof ^ 1][i];
+		uaecptr li1 = sd->scandoubled_bpl_ptr[lof][i];
+		uaecptr li2 = sd->scandoubled_bpl_ptr[lof ^ 1][i];
 		skip = !li1 || !li2 || li1 == 0xffffffff || li2 == 0xffffffff;
 		if (type) {
 			bplptx[i] = bplpt[i] - li1 + li2;
 		} else {
-			bplptx[i] = scandoubled_bpl_ptr[lvpos - 1][lof][i] - li1 + li2;
+			bplptx[i] = scandb[lvpos - 1].scandoubled_bpl_ptr[lof][i] - li1 + li2;
 		}
 	}
 	return skip;
@@ -10864,6 +10982,11 @@ static bool checkprevfieldlinestateequal(void)
 				} else if (always || currprefs.cs_optimizations == DISPLAY_OPTIMIZATIONS_FULL) {
 					storelinestate();
 					ret = draw_border_fast(lvpos);
+					if (doflickerfix_active()) {
+						if (scandb[lvpos].scandoubled_blank[lof_display]) {
+							draw_blank_fast(lvpos);
+						}
+					}
 				}
 			}
 		} else if (type == LINETYPE_BPL && !l->blankedline) {
@@ -10875,35 +10998,31 @@ static bool checkprevfieldlinestateequal(void)
 					int planes = GET_PLANES(l->bplcon0);
 
 					if (doflickerfix_active()) {
-
-						bool borderline = scandoubled_vdiw[lvpos][0] || scandoubled_vdiw[lvpos][1] || scandoubled_vdiw[lvpos + 1][lof_display];
-						if (borderline) {
-							draw_border_fast(lvpos);
-						} else {
-							r = draw_line_fast(lvpos, bplpt, true);
-						}
-
+						r = draw_line_fast(lvpos, bplpt, true);
 						int lvpos2 = lvpos + 1;
 						if (lvpos2 < MAX_SCANDOUBLED_LINES) {
 							lof_display ^= 1;
 							struct linestate *l2 = &lines[lvpos2][lof_display];
-							if (scandoubled_bpl_ptr_active[lvpos2][lof_display] > 0) {
+							struct scandoubled_data *sd2 = &scandb[lvpos2];
+							if (sd2->scandoubled_bpl_ptr_active[lof_display] > 0) {
 								if (l2->drawmode) {
 									uaecptr bplptx[MAX_PLANES];
-									bool skip = getbplptx(bplptx, planes, lvpos2, lof_store, true);
-									bool borderline = scandoubled_vdiw[lvpos2][0] || scandoubled_vdiw[lvpos2][1] || scandoubled_vdiw[lvpos2 + 1][lof_display];
-									if (skip || borderline) {
-										draw_border_fast(lvpos2);
-									} else {
-										draw_line_fast(lvpos2, bplptx, false);
-									}
+									getbplptx(bplptx, planes, lvpos, lof_store, true);
+									draw_line_fast(lvpos2, bplptx, false);
 								}
-							} else {
-								draw_border_fast(lvpos2);
 							}
 							lof_display ^= 1;
 						}
 
+						struct scandoubled_data *sd = &scandb[lvpos];
+						if (sd->scandoubled_blank[lof_display]) {
+							draw_blank_fast(lvpos);
+						}
+						lof_display ^= 1;
+						if (sd->scandoubled_blank[lof_display]) {
+							draw_blank_fast(lvpos);
+						}
+						lof_display ^= 1;
 					} else {
 
 						r = draw_line_fast(lvpos, bplpt, true);
@@ -10961,12 +11080,16 @@ static void do_draw_line(void)
 		if (custom_fastmode >= 0) {
 			if (lvpos < MAX_SCANDOUBLED_LINES - 1) {
 				struct linestate *l = &lines[lvpos][lof_display];
+				struct scandoubled_data *sd = &scandb[lvpos];
 				if (doflickerfix_active()) {
 
-					uae_s8 borderline = scandoubled_vdiw[lvpos][0] || scandoubled_vdiw[lvpos][1] || scandoubled_vdiw[lvpos + 1][lof_display];
+					uae_s8 borderline = sd->scandoubled_vdiw[0] || sd->scandoubled_vdiw[1];
+					sd->scandoubled_blank[lof_display] = false;
+
 					// make sure first odd/even line is blanked
 					if (vb_fast || vb_fast_prev) {
 						borderline = -1;
+						sd->scandoubled_blank[lof_display] = true;
 					}
 
 					denise_store_restore_registers_queue(true, rga_denise_cycle_line);
@@ -10980,11 +11103,18 @@ static void do_draw_line(void)
 					lof_display ^= 1;
 
 					// make sure last odd/even line is blanked
-					if (borderline < 0 && !vb_fast_prev) {
-						if (lof_display && linear_vpos_start_prev < MAX_SCANDOUBLED_LINES - 1) {
+					if (vb_fast && !vb_fast_prev) {
+						if (lof_display) {
 							lvpos = linear_vpos_start_prev;
 						}
 						draw_blank_fast(lvpos);
+						scandb[lvpos].scandoubled_blank[lof_display] = true;
+						if (lof_display) {
+							lof_display ^= 1;
+							draw_blank_fast(lvpos);
+							scandb[lvpos].scandoubled_blank[lof_display] = true;
+							lof_display ^= 1;
+						}
 					}
 
 				} else {
@@ -10993,8 +11123,8 @@ static void do_draw_line(void)
 
 				}
 
-				if (!l->drawmode && scandoubled_bpl_ptr_active[lvpos][lof_display] > 0) {
-					scandoubled_bpl_ptr_active[lvpos][lof_display]--;
+				if (!l->drawmode && sd->scandoubled_bpl_ptr_active[lof_display] > 0) {
+					sd->scandoubled_bpl_ptr_active[lof_display]--;
 				}
 
 			}
@@ -11118,6 +11248,21 @@ static int can_fast_custom(void)
 	if (vpos == plflastline || vpos == plffirstline) {
 		return 0;
 	}
+	if (!ecs_denise) {
+		// OCS Denise blanking bug special lines
+		if (vpos >= maxvpos) {
+			return 0;
+		}
+		if (vpos == 0) {
+			return 0;
+		}
+		if (vpos == linear_vpos_vblank_lines) {
+			return 0;
+		}
+		if (vpos == linear_vpos_vblank_lines - 1) {
+			return 0;
+		}
+	}
 	if (agnus_bsvb && !harddis_v) {
 		return 0;
 	}
@@ -11183,8 +11328,9 @@ static void do_imm_dmal(void)
 				struct rgabuf r = { 0 };
 				uaecptr *pt = disk_getpt();
 				r.pv = *pt;
-				dmal_emu_disk(&r, nr, w, true);
-				*pt += 2;
+				if (dmal_emu_disk(&r, nr, w, true)) {
+					*pt += 2;
+				}
 			}
 		}
 	}
@@ -11260,9 +11406,9 @@ static void custom_trigger_start(void)
 	if (!ecs_agnus) {
 		vpos &= 511;
 	}
+	linear_vpos++;
 	linear_vpos_start_prev = linear_vpos_start;
 	linear_vpos_start = linear_vpos;
-	linear_vpos++;
 	linear_vpos_vblank_lines_cnt++;
 	draw_line_next_line = 0;
 
@@ -11291,9 +11437,7 @@ static void custom_trigger_start(void)
 
 	if (linear_vpos_start < MAX_SCANDOUBLED_LINES) {
 		current_line_state = &lines[linear_vpos_start][lof_display];
-		if (currprefs.gfx_scandoubler) {
-			scandoubled_vdiw[linear_vpos_start][lof_display] = vdiwstate == diw_states::DIW_waiting_start;
-		}
+
 	}
 
 	bool vposzero = false;
@@ -11367,8 +11511,12 @@ static void custom_trigger_start(void)
 			write_log("Chipset emulation inactive\n");
 			resetfulllinestate();
 		}
-		add_vsync_linecnt();
-		check_vsyncs_fast();
+		// Without the fast sync handler (cycle-exact memory), the normal
+		// sync path still counts lines and checks vsyncs.
+		if (eventtab[ev_sync].active) {
+			add_vsync_linecnt();
+			check_vsyncs_fast();
+		}
 		linear_hpos_prev[2] = linear_hpos_prev[1];
 		linear_hpos_prev[1] = linear_hpos_prev[0];
 		linear_hpos_prev[0] = maxhpos;
@@ -12016,15 +12164,18 @@ static void check_hsyncs(void)
 	}
 }
 
+// Wide DMA increments do not carry out of the low address bits.
 static void addmodfm(uae_u32 *addr, int add, int mod, int fm)
 {
 	uae_u32 pt = *addr;
 	if (fm == 1 || fm == 2) {
-		uae_u32 t = (pt & ~3) + add + mod;
-		pt = (t & ~3) | (t & 3);
+		uae_u32 t1 = (pt & ~3) + (add & ~3) + (mod & ~3);
+		uae_u32 t2 = (pt + add + mod) & 3;
+		pt = t1 | t2;
 	} else if (fm == 3) {
-		uae_u32 t = (pt & ~7) + add + mod;
-		pt = (t & ~7) | (t & 7);
+		uae_u32 t1 = (pt & ~7) + (add & ~7) + (mod & ~7);
+		uae_u32 t2 = (pt + add + mod) & 7;
+		pt = t1 | t2;
 	} else {
 		pt += add + mod;
 	}
@@ -12256,12 +12407,18 @@ static void handle_rga_out(void)
 
 		// DISK
 		if (r->type & CYCLE_DISK) {
+			// >100% floppy speeds: disk.cpp also moves words and DSKPT itself,
+			// possibly after this slot latched the pointer.
+			if (!is_accurate_disk() && !r->conflict) {
+				r->pv = *r->p;
+			}
 			uaecptr pt = r->pv;
-			dmal_emu_disk(r, r->dskdat & 3, (r->dskdat & 0x100) != 0, false);
-			if (!disinc) {
-				pt += 2;
-				*r->p = pt;
-				r->pv = pt;
+			if (dmal_emu_disk(r, r->dskdat & 3, (r->dskdat & 0x100) != 0, false)) {
+				if (!disinc) {
+					pt += 2;
+					*r->p = pt;
+					r->pv = pt;
+				}
 			}
 			done = true;
 		}
@@ -12430,7 +12587,7 @@ static void generate_dma_requests(void)
 	}
 }
 
-static void do_cck(bool docycles)
+static inline __attribute__((always_inline)) void do_cck_body(bool docycles)
 {
 	get_cck_clock();
 
@@ -12472,7 +12629,10 @@ static void do_cck(bool docycles)
 
 	inc_cck();
 	if (docycles) {
-		do_cycles_normal(1 * CYCLE_UNIT);
+		if (nextevent - currcycle > 1 * CYCLE_UNIT)
+			currcycle += 1 * CYCLE_UNIT;
+		else
+			do_cycles_normal(1 * CYCLE_UNIT);
 	}
 
 	dmacon_bpl = (dmacon & DMA_BITPLANE) && (dmacon & 0x200);
@@ -12484,6 +12644,26 @@ static void do_cck(bool docycles)
 	if (custom_fastmode <= 0) {
 		generate_dmal();
 	}
+}
+
+// Runs CCKs until 'cycles' is used up or fast mode starts; the only copy of do_cck_body().
+static __attribute__((noinline)) int do_cck_loop(int cycles)
+{
+	int c = 0;
+	while (cycles >= CYCLE_UNIT) {
+		do_cck_body(true);
+		c += CYCLE_UNIT;
+		cycles -= CYCLE_UNIT;
+		if (custom_fastmode > 0) {
+			return c;
+		}
+	}
+	return c;
+}
+
+static void do_cck()
+{
+	do_cck_loop(CYCLE_UNIT);
 }
 
 static uae_u16 quick_strobe(void)
@@ -12595,25 +12775,14 @@ static void sync_imm_evhandler(void)
 
 int do_cycles_cck(int cycles)
 {
-#ifdef WITH_THREADED_CPU
-	if (currprefs.cpu_thread && !is_mainthread()) {
+	if (cpu_threaded_run && !is_mainthread()) {
 		/* CPU thread is skipping cycle accounting */
 		if (cpu_thread_diag.enable_diagnostics) {
 			cpu_thread_diag_log_stall(cycles);
 		}
 		return (cycles / CYCLE_UNIT) * CYCLE_UNIT;
 	}
-#endif
-	int c = 0;
-	while (cycles >= CYCLE_UNIT) {
-		do_cck(true);
-		c += CYCLE_UNIT;
-		cycles -= CYCLE_UNIT;
-		if (custom_fastmode > 0) {
-			return c;
-		}
-	}
-	return c;
+	return do_cck_loop(cycles);
 #if 0
 	int c = cycles;
 	while (c >= CYCLE_UNIT) {
@@ -12660,7 +12829,7 @@ static void dma_cycle(int *ipl)
 		}
 		blt_info.nasty_cnt++;
 		*ipl = regs.ipl_pin;
-		do_cck(true);
+		do_cck();
 		/* bus was allocated to dma channel, wait for next cycle.. */
 	}
 	blt_info.nasty_cnt = 0;
@@ -12914,17 +13083,15 @@ void wait_cpu_cycle_write_ce020(uaecptr addr, int mode, uae_u32 v)
 
 void do_cycles_ce(int cycles)
 {
-#ifdef WITH_THREADED_CPU
-	if (currprefs.cpu_thread && !is_mainthread()) {
+	if (cpu_threaded_run && !is_mainthread()) {
 		if (cpu_thread_diag.enable_diagnostics) {
 			cpu_thread_diag_log_stall(cycles);
 		}
 		return;
 	}
-#endif
 	cycles += extra_cycle;
 	while (cycles >= CYCLE_UNIT) {
-		do_cck(true);
+		do_cck();
 		cycles -= CYCLE_UNIT;
 	}
 	extra_cycle = cycles;
@@ -12932,14 +13099,12 @@ void do_cycles_ce(int cycles)
 
 void do_cycles_ce020(int cycles)
 {
-#ifdef WITH_THREADED_CPU
-	if (currprefs.cpu_thread && !is_mainthread()) {
+	if (cpu_threaded_run && !is_mainthread()) {
 		if (cpu_thread_diag.enable_diagnostics) {
 			cpu_thread_diag_log_stall(cycles);
 		}
 		return;
 	}
-#endif
 	static int extra;
 
 	cycles += extra;
@@ -12951,7 +13116,7 @@ void do_cycles_ce020(int cycles)
 	cc = get_cycles();
 #endif
 	while (cycles >= CYCLE_UNIT) {
-		do_cck(true);
+		do_cck();
 		cycles -= CYCLE_UNIT;
 	}
 	extra += cycles;

@@ -14,18 +14,18 @@
 #define FPU_LOG 0
 
 #include <cmath>
-#include <cfloat>
 
 #include "sysconfig.h"
 #include "sysdeps.h"
+#include <cfenv>
 
 #include "options.h"
 #include "memory.h"
 #include "newcpu.h"
 #include "fpp.h"
 #include "savestate.h"
+#include "events.h"
 #include "cpummu030.h"
-#include "debug.h"
 #include "uae.h"
 
 #ifndef CPU_TESTER
@@ -35,20 +35,12 @@
 extern void cputester_fault(void);
 #endif
 
-#ifdef WITH_SOFTFLOAT
 #include "softfloat/softfloat.h"
-#endif
-
-// global variable for JIT FPU
-#ifdef USE_LONG_DOUBLE
-bool use_long_double = true;
-#else
-bool use_long_double = false;
-#endif
 
 static bool support_exceptions;
 static bool support_denormals;
 static uae_u32 fpcr_mask, fpsr_mask;
+bool fpu_fpsr_cc_written;
 
 FPP_PRINT fpp_print;
 
@@ -61,6 +53,8 @@ FPP_IS fpp_is_zero;
 FPP_IS fpp_is_neg;
 FPP_IS fpp_is_denormal;
 FPP_IS fpp_is_unnormal;
+FPP_IS fpp_is_denormal_or_unnormal;
+FPP_GET_CC fpp_get_cc;
 FPP_A fpp_fix_infinity;
 
 FPP_GET_STATUS fpp_get_status;
@@ -147,9 +141,63 @@ STATIC_INLINE int isinrom (void)
 	return (munge24 (m68k_getpc ()) & 0xFFF80000) == 0xF80000 && !currprefs.mmu_model;
 }
 
+/* The FPU core (fpu_mode, FPU_MODE_*): exact (80-bit softfloat, with the
+ * double-double transcendentals) or host floating point (64-bit doubles).
+ * Automatic picks the exact core unless the JIT compiles FPU instructions to
+ * host doubles (JIT with JIT FPU). Chosen at FPU reset and when the settings change
+ * (fpu_modechange()); with the exact core the JIT compiles FPU instructions
+ * as calls into it (jit_fpu_enabled() false). */
+static bool fpu_exact_active;
+static int fpu_core_active = -2;
+
+bool fpu_softfloat_core(void)
+{
+	return fpu_exact_active;
+}
+
+bool jit_fpu_enabled(void)
+{
+	return currprefs.compfpu && !fpu_exact_active;
+}
+
 static bool jit_fpu(void)
 {
-	return currprefs.cachesize && currprefs.compfpu;
+	return currprefs.cachesize && jit_fpu_enabled();
+}
+
+// 1: the exact core, 0: host floating point
+static int fpu_core_wanted(void)
+{
+	switch (currprefs.fpu_mode) {
+	case FPU_MODE_EXACT:
+		return 1;
+	case FPU_MODE_HOST:
+		return 0;
+	default:
+		return currprefs.cachesize && currprefs.compfpu ? 0 : 1;
+	}
+}
+
+bool fpu_exact_wanted(void)
+{
+	return fpu_core_wanted() > 0;
+}
+
+// the core the settings select, for the log
+const TCHAR *fpu_core_name(void)
+{
+	return fpu_core_wanted() ? _T("exact") : _T("host 64b");
+}
+
+static void fpu_select_core(void)
+{
+	const int core = fpu_core_wanted();
+	fpu_core_active = core;
+	fpu_exact_active = core > 0;
+	if (core > 0)
+		fp_init_softfloat_exact(currprefs.fpu_model);
+	else
+		fp_init_native();
 }
 
 static int warned = 100;
@@ -351,7 +399,7 @@ static uae_u32 get_ftag(fpdata *src, int size)
 	fpp_is_init(src);
 	if (fpp_is_zero(src)) {
 		return 1; // ZERO
-	} else if (fpp_is_unnormal(src) || fpp_is_denormal(src)) {
+	} else if (fpp_is_denormal_or_unnormal(src)) {
 		if (size == 1 || size == 5)
 			return 5; // Single/double DENORMAL
 		return 4; // Extended DENORMAL or UNNORMAL
@@ -368,15 +416,16 @@ STATIC_INLINE bool fp_is_dyadic(uae_u16 extra)
 	return ((extra & 0x30) == 0x20 || (extra & 0x7f) == 0x38);
 }
 
-static bool fp_exception_pending(bool pre)
+static bool fp_exception_pending_slow(bool pre, bool source_ea_completed)
 {
 	// first check for pending arithmetic exceptions
-	if (support_exceptions && !jit_fpu()) {
+	if (support_exceptions) {
 		if (regs.fp_exp_pend) {
 			if (warned > 0) {
 				write_log(_T("FPU ARITHMETIC EXCEPTION (%d) PC=%08x\n"), regs.fp_exp_pend, regs.instruction_pc);
 			}
 			regs.fpu_exp_pre = pre;
+			regs.fp_exception = true;
 			Exception(regs.fp_exp_pend);
 			if (currprefs.fpu_model != 68882)
 				regs.fp_exp_pend = 0;
@@ -389,16 +438,29 @@ static bool fp_exception_pending(bool pre)
 			write_log(_T("FPU unimplemented datatype exception (%s) PC=%08x\n"), pre ? _T("pre") : _T("mid/post"), regs.instruction_pc);
 		}
 		if (currprefs.cpu_model == 68060 && fpu_mmu_fixup) {
-			m68k_areg(regs, mmufixup[0].reg) = mmufixup[0].value;
+			// A consumed source EA belongs to the current mid-instruction trap.
+			// FPSP uses the saved operand, so it does not repeat its An update.
+			if (pre || !source_ea_completed) {
+				m68k_areg(regs, mmufixup[0].reg) = mmufixup[0].value;
+			}
 			mmufixup[0].reg = -1;
 		}
 		regs.fpu_exp_pre = pre;
+		regs.fp_exception = true;
 		Exception(55);
 		regs.fp_unimp_pend = 0;
 
 		return true;
 	}
 	return false;
+}
+
+// the common case, nothing pending, without a call
+static inline bool fp_exception_pending(bool pre, bool source_ea_completed)
+{
+	if (!((support_exceptions && regs.fp_exp_pend) || regs.fp_unimp_pend))
+		return false;
+	return fp_exception_pending_slow(pre, source_ea_completed);
 }
 
 static void fp_unimp_instruction_exception_pending(void)
@@ -412,6 +474,7 @@ static void fp_unimp_instruction_exception_pending(void)
 			mmufixup[0].reg = -1;
 		}
 		regs.fpu_exp_pre = true;
+		regs.fp_exception = true;
 		Exception(11);
 		regs.fp_unimp_ins = false;
 		regs.fp_unimp_pend = 0;
@@ -436,9 +499,9 @@ static uae_u32 fpsr_get_vector(uae_u32 exception)
 	return 0;
 }
 
-static bool fpsr_check_arithmetic_exception(uae_u32 mask, fpdata *src, uae_u32 opcode, uae_u16 extra, uae_u32 ea, bool easet, uaecptr oldpc)
+static bool fpsr_check_arithmetic_exception_slow(uae_u32 mask, fpdata *src, uae_u32 opcode, uae_u16 extra, uae_u32 ea, bool easet, uaecptr oldpc)
 {
-	if (!support_exceptions || jit_fpu())
+	if (!support_exceptions)
 		return false;
 
 	uae_u32 exception;
@@ -458,12 +521,6 @@ static bool fpsr_check_arithmetic_exception(uae_u32 mask, fpdata *src, uae_u32 o
 #if EXCEPTION_FPP == 0
 			warned--;
 #endif	
-		}
-
-		if (!support_exceptions || jit_fpu()) {
-			// log message and exit
-			regs.fp_exp_pend = 0;
-			return false;
 		}
 
 		regs.fp_opword = opcode;
@@ -583,9 +640,23 @@ static bool fpsr_check_arithmetic_exception(uae_u32 mask, fpdata *src, uae_u32 o
 	return false;
 }
 
+// the common case, no enabled exception, without a call
+static inline bool fpsr_check_arithmetic_exception(uae_u32 mask, fpdata *src, uae_u32 opcode, uae_u16 extra, uae_u32 ea, bool easet, uaecptr oldpc)
+{
+	if (!support_exceptions)
+		return false;
+	uae_u32 exception = regs.fpsr & regs.fpcr & 0xff00;
+	if (currprefs.cpu_model >= 68040 && currprefs.fpu_model && currprefs.fpu_no_unimplemented)
+		exception |= regs.fpsr & (FPSR_OVFL | FPSR_UNFL | mask);
+	if (!exception)
+		return false;
+	return fpsr_check_arithmetic_exception_slow(mask, src, opcode, extra, ea, easet, oldpc);
+}
+
 // Flag that is always set immediately.
 static void fpsr_set_result_always(fpdata *result)
 {
+	fpu_fpsr_cc_written = false;
 #ifdef JIT
 	regs.fp_result = *result;
 #endif
@@ -594,6 +665,16 @@ static void fpsr_set_result_always(fpdata *result)
 	if (fpp_is_neg(result)) {
 		regs.fpsr |= FPSR_CC_N;
 	}
+}
+
+// fpsr_set_result_always() and fpsr_set_result() together, with one call into the FPU core
+static void fpsr_set_result_all(fpdata *result)
+{
+	fpu_fpsr_cc_written = false;
+#ifdef JIT
+	regs.fp_result = *result;
+#endif
+	regs.fpsr = (regs.fpsr & 0x00fffff8) | (fpp_get_cc(result) << 24);
 }
 
 // Flags that are set if instruction didn't generate exception.
@@ -608,8 +689,117 @@ static void fpsr_set_result(fpdata *result)
 		regs.fpsr |= FPSR_CC_I;
 	}
 }
+#if defined(JIT) && defined(CPU_x86_64)
+uae_u8 fpu_jit_x87_dirty;
+
+// Compiled inline x87 code (compemu_fpp_x86_64.cpp) leaves its exceptions in
+// the x87 sticky flags: fold them into the accrued byte. The exception byte
+// keeps the last value an interpreted or helper instruction set. The compiled
+// code sets only fpu_jit_x87_dirty, which also stands for regs.fpu_state = 1.
+static void fpu_jit_merge_x87(void)
+{
+	regs.fpu_state = 1;
+#if defined(__GNUC__)
+	uae_u16 sw;
+	__asm__ __volatile__("fnstsw %0" : "=m" (sw));
+	if (sw & 0x01)
+		regs.fpsr |= FPSR_AE_IOP;
+	if (sw & 0x04)
+		regs.fpsr |= FPSR_AE_DZ;
+	if (sw & 0x08)
+		regs.fpsr |= FPSR_AE_OVFL | FPSR_AE_INEX;
+	if ((sw & 0x30) == 0x30)
+		regs.fpsr |= FPSR_AE_UNFL;
+	if (sw & 0x20)
+		regs.fpsr |= FPSR_AE_INEX;
+	__asm__ __volatile__("fnclex");
+#endif
+	fpu_jit_x87_dirty = 0;
+}
+
+static void fpu_jit_clear_x87(void)
+{
+	if (fpu_jit_x87_dirty)
+		regs.fpu_state = 1;
+#if defined(__GNUC__)
+	__asm__ __volatile__("fnclex");
+#endif
+	fpu_jit_x87_dirty = 0;
+}
+
+void fpu_jit_x87_thread_sync(void)
+{
+	if (fpu_jit_x87_dirty)
+		fpu_jit_merge_x87();
+}
+#endif
+
+#if defined(JIT) && (defined(CPU_x86_64) || defined(CPU_AARCH64))
+// A compiled block entered with an FPCR of another FPU JIT mode is recompiled
+// for <mode> (trips: the times it was since it was invalidated). Logged for
+// the tests, a bounded number of times.
+void fpu_jit_log_recompile(uae_u32 pc, int mode, int trips)
+{
+	static const TCHAR *const modes[] = { _T("fast"), _T("single"), _T("exact") };
+	static int logged;
+	if (logged > 256)
+		return;
+	if (++logged > 256) {
+		write_log(_T("JIT: further FPU mode recompiles are not logged\n"));
+		return;
+	}
+	write_log(_T("JIT: FPU block %08x entered with FPCR %04x, recompiled for %s mode (trip %d)\n"),
+		pc, regs.fpcr, modes[mode], trips);
+}
+#endif
+
+#if defined(JIT) && defined(CPU_AARCH64)
+// the accrued exception bits of the host FPSR bits collected from compiled code
+static uae_u32 fpu_jit_host_accrued(void)
+{
+	const uae_u32 f = regs.fpu_jit_host_fpsr;
+	uae_u32 v = 0;
+	if (!f || !jit_fpu() || !currprefs.fpu_model)
+		return 0;
+	if (f & 0x01)	// IOC
+		v |= FPSR_AE_IOP;
+	if (f & 0x02)	// DZC
+		v |= FPSR_AE_DZ;
+	if (f & 0x04)	// OFC
+		v |= FPSR_AE_OVFL | FPSR_AE_INEX;
+	if (f & 0x08)	// UFC
+		v |= FPSR_AE_UNFL;
+	if (f & 0x10)	// IXC
+		v |= FPSR_AE_INEX;
+	return v;
+}
+#endif
+
+// regs.fpu_state and the accrued exceptions including those of compiled code
+static void fpu_jit_sync(void)
+{
+#if defined(JIT) && defined(CPU_x86_64)
+	if (fpu_jit_x87_dirty)
+		fpu_jit_merge_x87();
+#elif defined(JIT) && defined(CPU_AARCH64)
+	// Compiled host FPU code leaves its exceptions in the host sticky flags,
+	// collected into regs.fpu_jit_host_fpsr
+	regs.fpsr |= fpu_jit_host_accrued();
+	regs.fpu_jit_host_fpsr = 0;
+#endif
+}
+
+// regs.fpcr changed: the AArch64 JIT's copy of its mode
+static void fpu_jit_fpcr_changed(void)
+{
+#if defined(JIT) && defined(CPU_AARCH64)
+	regs.fpu_jit_host_state = (regs.fpu_jit_host_state & 1) | (fpu_jit_fpcr_mode(regs.fpcr) << 1);
+#endif
+}
+
 static void fpsr_clear_status(void)
 {
+	fpu_jit_sync();
 	// clear exception status byte only
 	regs.fpsr &= 0x0fff00f8;
 	
@@ -640,7 +830,7 @@ static uae_u32 fpsr_make_status(void)
 	if (regs.fpsr & (FPSR_OVFL | FPSR_INEX2 | FPSR_INEX1))
 		regs.fpsr |= FPSR_AE_INEX; // INEX = INEX1 || INEX2 || OVFL
 
-	if (!support_exceptions || jit_fpu()) {
+	if (!support_exceptions) {
 		updateaccrued();
 		return 0;
 	}
@@ -661,9 +851,9 @@ static int fpsr_set_bsun(void)
 	
 	if (regs.fpcr & FPSR_BSUN) {
 		write_log(_T("FPU exception: BSUN! (FPSR: %08x, FPCR: %08x)\n"), regs.fpsr, regs.fpcr);
-		if (support_exceptions && !jit_fpu()) {
+		if (support_exceptions) {
 			regs.fp_exp_pend = fpsr_get_vector(FPSR_BSUN);
-			fp_exception_pending(true);
+			fp_exception_pending(true, false);
 			return 1;
 		}
 	}
@@ -684,8 +874,9 @@ static void fpsr_get_quotient(uae_u64 *quot, uae_u8 *sign)
 
 uae_u32 fpp_get_fpsr (void)
 {
+	fpu_jit_sync();
 #ifdef JIT
-	if (currprefs.cachesize && currprefs.compfpu) {
+	if (jit_fpu() && !fpu_fpsr_cc_written) {
 		regs.fpsr &= 0x00fffff8; // clear cc
 		fpp_is_init(&regs.fp_result);
 		if (fpp_is_nan(&regs.fp_result)) {
@@ -709,8 +900,14 @@ uae_u32 fpp_get_fpcr(void)
 
 void fpp_set_fpcr (uae_u32 val)
 {
+#if defined(JIT) && (defined(CPU_x86_64) || defined(CPU_AARCH64))
+	// Compiled blocks check their FPU mode only when they are entered
+	if (currprefs.cachesize && fpu_jit_fpcr_mode(val & fpcr_mask) != fpu_jit_fpcr_mode(regs.fpcr))
+		set_special(SPCFLAG_END_COMPILE);
+#endif
 	fpp_set_mode(val);
 	regs.fpcr = val & fpcr_mask;
+	fpu_jit_fpcr_changed();
 }
 
 static void fpnan (fpdata *fpd)
@@ -729,19 +926,36 @@ static void fpset (fpdata *fpd, uae_s32 val)
 
 void fpp_set_fpsr (uae_u32 val)
 {
+#if defined(JIT) && defined(CPU_x86_64)
+	// exceptions raised before the write must not accrue into the new value
+	fpu_jit_clear_x87();
+#elif defined(JIT) && defined(CPU_AARCH64)
+	regs.fpu_jit_host_fpsr = 0;
+	if (jit_fpu())
+		feclearexcept(FE_ALL_EXCEPT);
+#endif
 	regs.fpsr = val & fpsr_mask;
+#if defined(CPU_x86_64) || defined(CPU_AARCH64)
+	// FP_RESULT cannot represent independent N, Z, I and NAN bits: the JIT
+	// predicates (x86, ARM64) take them from the FPSR until the next result.
+	fpu_fpsr_cc_written = true;
+#endif
 
 #ifdef JIT
 	// check comment in fpp_cond
-	if (currprefs.cachesize && currprefs.compfpu) {
-		if (val & 0x01000000)
-			fpnan(&regs.fp_result);
-		else if (val & 0x04000000)
-			fpset(&regs.fp_result, 0);
-		else if (val & 0x08000000)
-			fpset(&regs.fp_result, -1);
-		else
-			fpset(&regs.fp_result, 1);
+	if (jit_fpu()) {
+		// fp_result must give back every condition code combination
+		uae_u32 sign = (val & FPSR_CC_N) ? 0x80000000 : 0;
+		if (val & FPSR_CC_NAN) {
+			fpp_to_exten(&regs.fp_result, sign | xhex_nan[0], xhex_nan[1], xhex_nan[2]);
+		} else if (val & FPSR_CC_Z) {
+			fpp_to_exten(&regs.fp_result, sign, 0, 0);
+		} else if (val & FPSR_CC_I) {
+			// FP_RESULT is also loaded directly by x87 predicate emitters.
+			fpp_to_exten(&regs.fp_result, sign | 0x7fff0000, 0x80000000, 0);
+		} else {
+			fpset(&regs.fp_result, sign ? -1 : 1);
+		}
 	}
 #endif
 }
@@ -895,8 +1109,7 @@ bool fpu_get_constant(fpdata *fpd, int cr)
 				fpp_to_exten_fmovem(fpd, f[0], f[1], f[2]);
 			}
 
-			fpsr_set_result_always(fpd);
-			fpsr_set_result(fpd);
+			fpsr_set_result_all(fpd);
 			regs.fpsr |= sr;
 			return false;
 		}
@@ -919,8 +1132,7 @@ bool fpu_get_constant(fpdata *fpd, int cr)
 	if (prec >= 2)
 		fpp_round64(fpd);
 	
-	fpsr_set_result_always(fpd);
-	fpsr_set_result(fpd);
+	fpsr_set_result_all(fpd);
 
 	return true;
 }
@@ -1093,14 +1305,19 @@ static void fpu_noinst(uae_u16 opcode, uaecptr pc)
 	op_illg(opcode);
 }
 
-static bool if_no_fpu(void)
+static inline bool if_no_fpu(void)
 {
 	return (regs.pcr & 2) || currprefs.fpu_model <= 0;
 }
 
-static bool fault_if_no_fpu(uae_u16 opcode, uae_u16 extra, uaecptr ea, bool easet, uaecptr oldpc)
+static bool fault_no_fpu(uae_u16 opcode, uae_u16 extra, uaecptr ea, bool easet, uaecptr oldpc);
+static inline bool fault_if_no_fpu(uae_u16 opcode, uae_u16 extra, uaecptr ea, bool easet, uaecptr oldpc)
 {
-	if (if_no_fpu()) {
+	return if_no_fpu() && fault_no_fpu(opcode, extra, ea, easet, oldpc);
+}
+static bool fault_no_fpu(uae_u16 opcode, uae_u16 extra, uaecptr ea, bool easet, uaecptr oldpc)
+{
+	{
 #if EXCEPTION_FPP
 		write_log(_T("no FPU: %04X-%04X PC=%08X\n"), opcode, extra, oldpc);
 #endif
@@ -1234,7 +1451,7 @@ static bool fault_if_nonexisting_opmode(uae_u16 opcode, uae_u16 extra, uaecptr o
 	return false;
 }
 
-static bool fault_if_unimplemented_680x0 (uae_u16 opcode, uae_u16 extra, uaecptr ea, bool easet, uaecptr oldpc, fpdata *src, int reg)
+static bool fault_if_unimplemented_680x0_slow (uae_u16 opcode, uae_u16 extra, uaecptr ea, bool easet, uaecptr oldpc, fpdata *src, int reg)
 {
 	if (fault_if_no_fpu (opcode, extra, ea, easet, oldpc))
 		return true;
@@ -1291,6 +1508,14 @@ static bool fault_if_unimplemented_680x0 (uae_u16 opcode, uae_u16 extra, uaecptr
 		}
 	}
 	return false;
+}
+
+// 6888x, or 68040/68060 with the unimplemented instructions emulated: only the no-FPU check
+static inline bool fault_if_unimplemented_680x0 (uae_u16 opcode, uae_u16 extra, uaecptr ea, bool easet, uaecptr oldpc, fpdata *src, int reg)
+{
+	if (!(currprefs.cpu_model >= 68040 && currprefs.fpu_model && currprefs.fpu_no_unimplemented))
+		return fault_if_no_fpu (opcode, extra, ea, easet, oldpc);
+	return fault_if_unimplemented_680x0_slow (opcode, extra, ea, easet, oldpc, src, reg);
 }
 
 static bool fault_if_unimplemented_6888x (uae_u16 opcode, uae_u16 extra, uaecptr oldpc)
@@ -1461,10 +1686,12 @@ static int get_fpu_version (int model)
 
 static void fpu_null (void)
 {
+	fpu_jit_sync();
 	regs.fpu_state = 0;
 	regs.fpu_exp_state = 0;
-	regs.fpcr = 0;
-	regs.fpsr = 0;
+	// also the host mode, and the end of a block compiled for the old mode
+	fpp_set_fpcr(0);
+	fpp_set_fpsr(0);
 	regs.fpiar = 0;
 	for (int i = 0; i < 8; i++)
 		fpnan (&regs.fp[i]);
@@ -1476,7 +1703,7 @@ static bool normalize_or_fault_if_no_denormal_support(uae_u16 opcode, uae_u16 ex
 	if (!support_denormals)
 		return false;
 	fpp_is_init(src);
-	if (fpp_is_unnormal(src) || fpp_is_denormal(src)) {
+	if (fpp_is_denormal_or_unnormal(src)) {
 		if (currprefs.cpu_model >= 68040 && currprefs.fpu_model && currprefs.fpu_no_unimplemented) {
 			if (fpp_is_zero(src)) {
 				fpp_normalize(src); // 68040/060 can only fix unnormal zeros
@@ -1495,7 +1722,7 @@ static bool normalize_or_fault_if_no_denormal_support_dst(uae_u16 opcode, uae_u1
 	if (!support_denormals)
 		return false;
 	fpp_is_init(dst);
-	if (fpp_is_unnormal(dst) || fpp_is_denormal(dst)) {
+	if (fpp_is_denormal_or_unnormal(dst)) {
 		if (currprefs.cpu_model >= 68040 && currprefs.fpu_model && currprefs.fpu_no_unimplemented) {
 			if (fpp_is_zero(dst)) {
 				fpp_normalize(dst); // 68040/060 can only fix unnormal zeros
@@ -1523,18 +1750,18 @@ static bool fault_if_no_packed_support(uae_u16 opcode, uae_u16 extra, uaecptr ea
 // 68040 does not support move to integer format
 static bool fault_if_68040_integer_nonmaskable(uae_u16 opcode, uae_u16 extra, uaecptr ea, bool easet, uaecptr oldpc, fpdata *src)
 {
-	if (currprefs.cpu_model == 68040 && currprefs.fpu_model && currprefs.fpu_mode > 0) {
+	if (currprefs.cpu_model == 68040 && currprefs.fpu_model && fpu_softfloat_core()) {
 		fpsr_make_status();
 		if (regs.fpsr & (FPSR_SNAN | FPSR_OPERR)) {
 			fpsr_check_arithmetic_exception(FPSR_SNAN | FPSR_OPERR, src, opcode, extra, ea, easet, oldpc);
-			fp_exception_pending(false); // post
+			fp_exception_pending(false, false); // post
 			return true;
 		}
 	}
 	return false;
 }
 
-static int get_fp_value(uae_u32 opcode, uae_u16 extra, fpdata *src, uaecptr oldpc, uaecptr *adp, bool *adsetp)
+static int get_fp_value(uae_u32 opcode, uae_u16 extra, fpdata *src, uaecptr oldpc, uaecptr *adp, bool *adsetp, const uaecptr *jit_ea = nullptr)
 {
 	int size, mode, reg;
 	uae_u32 ad = 0;
@@ -1598,7 +1825,7 @@ static int get_fp_value(uae_u32 opcode, uae_u16 extra, fpdata *src, uaecptr oldp
 			}
 			return 0;
 		case 2: // (An)
-			ad = m68k_areg (regs, reg);
+			ad = jit_ea ? *jit_ea : m68k_areg (regs, reg);
 			adset = true;
 			break;
 		case 3: // (An)+
@@ -1606,7 +1833,7 @@ static int get_fp_value(uae_u32 opcode, uae_u16 extra, fpdata *src, uaecptr oldp
 			mmufixup[0].reg = reg;
 			mmufixup[0].value = m68k_areg (regs, reg);
 			fpu_mmu_fixup = true;
-			ad = m68k_areg (regs, reg);
+			ad = jit_ea ? *jit_ea : m68k_areg (regs, reg);
 			adset = true;
 			m68k_areg (regs, reg) += reg == 7 ? sz2[size] : sz1[size];
 			break;
@@ -1616,7 +1843,7 @@ static int get_fp_value(uae_u32 opcode, uae_u16 extra, fpdata *src, uaecptr oldp
 			mmufixup[0].value = m68k_areg (regs, reg);
 			fpu_mmu_fixup = true;
 			m68k_areg (regs, reg) -= reg == 7 ? sz2[size] : sz1[size];
-			ad = m68k_areg (regs, reg);
+			ad = jit_ea ? *jit_ea : m68k_areg (regs, reg);
 			adset = true;
 			// 68060 no fpu -(an): EA points to -4, not -12 if extended precision
 			// or unsupported packed datatype.
@@ -1625,34 +1852,45 @@ static int get_fp_value(uae_u32 opcode, uae_u16 extra, fpdata *src, uaecptr oldp
 			}
 			break;
 		case 5: // (d16,An)
-			ad = m68k_areg (regs, reg) + (uae_s32) (uae_s16) x_cp_next_iword ();
+			ad = jit_ea ? *jit_ea : m68k_areg (regs, reg) + (uae_s32) (uae_s16) x_cp_next_iword ();
 			adset = true;
 			break;
 		case 6: // (d8,An,Xn)+
-			ad = x_cp_get_disp_ea_020 (m68k_areg (regs, reg), 0);
+			ad = jit_ea ? *jit_ea : x_cp_get_disp_ea_020 (m68k_areg (regs, reg), 0);
 			adset = true;
 			break;
 		case 7:
 			switch (reg)
 			{
 				case 0: // (xxx).W
-					ad = (uae_s32) (uae_s16) x_cp_next_iword ();
+					ad = jit_ea ? *jit_ea : (uae_s32) (uae_s16) x_cp_next_iword ();
 					adset = true;
 					break;
 				case 1: // (xxx).L
-					ad = x_cp_next_ilong ();
+					ad = jit_ea ? *jit_ea : x_cp_next_ilong ();
 					adset = true;
 					break;
 				case 2: // (d16,PC)
-					ad = m68k_getpc ();
-					ad += (uae_s32) (uae_s16) x_cp_next_iword ();
+					if (jit_ea) {
+						ad = *jit_ea;
+					} else {
+						ad = m68k_getpc ();
+						ad += (uae_s32) (uae_s16) x_cp_next_iword ();
+					}
 					adset = true;
 					break;
 				case 3: // (d8,PC,Xn)+
-					ad = x_cp_get_disp_ea_020 (m68k_getpc (), 0);
+					ad = jit_ea ? *jit_ea : x_cp_get_disp_ea_020 (m68k_getpc (), 0);
 					adset = true;
 					break;
 				case 4: // #imm
+					if (jit_ea) {
+						if ((size == 2 || size == 3) && fault_if_60())
+							return -1;
+						ad = *jit_ea;
+						adset = true;
+						break;
+					}
 					doext = 1;
 					switch (size)
 					{
@@ -1763,7 +2001,7 @@ static int get_fp_value(uae_u32 opcode, uae_u16 extra, fpdata *src, uaecptr oldp
 	return 1;
 }
 
-static int put_fp_value2(fpdata *value, uae_u32 opcode, uae_u16 extra, uaecptr oldpc, uaecptr *adp, bool *adsetp)
+static int put_fp_value2(fpdata *value, uae_u32 opcode, uae_u16 extra, uaecptr oldpc, uaecptr *adp, bool *adsetp, const uaecptr *jit_ea)
 {
 	int size, mode, reg;
 	uae_u32 ad = 0;
@@ -1845,7 +2083,7 @@ static int put_fp_value2(fpdata *value, uae_u32 opcode, uae_u16 extra, uaecptr o
 		case 1: // An
 			return 0;
 		case 2: // (An)
-			ad = m68k_areg (regs, reg);
+			ad = jit_ea ? *jit_ea : m68k_areg (regs, reg);
 			adset = true;
 			break;
 		case 3: // (An)+
@@ -1853,7 +2091,7 @@ static int put_fp_value2(fpdata *value, uae_u32 opcode, uae_u16 extra, uaecptr o
 			mmufixup[0].reg = reg;
 			mmufixup[0].value = m68k_areg (regs, reg);
 			fpu_mmu_fixup = true;
-			ad = m68k_areg (regs, reg);
+			ad = jit_ea ? *jit_ea : m68k_areg (regs, reg);
 			adset = true;
 			m68k_areg (regs, reg) += reg == 7 ? sz2[size] : sz1[size];
 			break;
@@ -1863,31 +2101,36 @@ static int put_fp_value2(fpdata *value, uae_u32 opcode, uae_u16 extra, uaecptr o
 			mmufixup[0].value = m68k_areg (regs, reg);
 			fpu_mmu_fixup = true;
 			m68k_areg (regs, reg) -= reg == 7 ? sz2[size] : sz1[size];
-			ad = m68k_areg (regs, reg);
+			ad = jit_ea ? *jit_ea : m68k_areg (regs, reg);
 			adset = true;
 			// 68060 no fpu -(an): EA points to -4, not -12 if extended precision
 			// or if packed datatype
 			if (currprefs.cpu_model == 68060 && ((if_no_fpu() && sz1[size] == 12) || size == 3 || size == 7)) {
+				// P{Dn} has no sz1/sz2 entry, but the 68060 packed datatype trap
+				// stacks actual <ea> (An - 12) + 8 for FPSP's _calc_ea_fout.
+				if (size == 7 && !if_no_fpu() && currprefs.fpu_no_unimplemented) {
+					ad -= 12;
+				}
 				ad += 8;
 			}
 			break;
 		case 5: // (d16,An)
-			ad = m68k_areg (regs, reg) + (uae_s32) (uae_s16) x_cp_next_iword ();
+			ad = jit_ea ? *jit_ea : m68k_areg (regs, reg) + (uae_s32) (uae_s16) x_cp_next_iword ();
 			adset = true;
 			break;
 		case 6: // (d8,An,Xn)+
-			ad = x_cp_get_disp_ea_020 (m68k_areg (regs, reg), 0);
+			ad = jit_ea ? *jit_ea : x_cp_get_disp_ea_020 (m68k_areg (regs, reg), 0);
 			adset = true;
 			break;
 		case 7:
 			switch (reg)
 			{
 				case 0: // (xxx).W
-					ad = (uae_s32) (uae_s16) x_cp_next_iword ();
+					ad = jit_ea ? *jit_ea : (uae_s32) (uae_s16) x_cp_next_iword ();
 					adset = true;
 					break;
 				case 1: // (xxx).L
-					ad = x_cp_next_ilong ();
+					ad = jit_ea ? *jit_ea : x_cp_next_ilong ();
 					adset = true;
 					break;
 				// Immediate and PC-relative modes are not supported
@@ -1918,7 +2161,10 @@ static int put_fp_value2(fpdata *value, uae_u32 opcode, uae_u16 extra, uaecptr o
 			break;
 		case 2: // X
 			{
-				if (normalize_or_fault_if_no_denormal_support(opcode, extra, ad, adset, oldpc, value))
+				// 68060 extended -(An) datatype trap stacks actual <ea> + 8;
+				// FPSP's _calc_ea_fout subtracts 8 and updates An itself.
+				uaecptr dtea = (currprefs.cpu_model == 68060 && mode == 4) ? ad + 8 : ad;
+				if (normalize_or_fault_if_no_denormal_support(opcode, extra, dtea, adset, oldpc, value))
 					return 1;
 				uae_u32 wrd1, wrd2, wrd3;
 				fpp_from_exten(value, &wrd1, &wrd2, &wrd3);
@@ -1980,8 +2226,13 @@ static int put_fp_value2(fpdata *value, uae_u32 opcode, uae_u16 extra, uaecptr o
 	return 1;
 }
 
-static int get_fp_ad (uae_u32 opcode, uae_u32 *ad, bool *adset)
+static int get_fp_ad (uae_u32 opcode, uae_u32 *ad, bool *adset, const uaecptr *jit_ea = nullptr)
 {
+	if (jit_ea) {
+		*ad = *jit_ea;
+		*adset = true;
+		return 1;
+	}
 	int mode;
 	int reg;
 
@@ -2039,9 +2290,9 @@ static int get_fp_ad (uae_u32 opcode, uae_u32 *ad, bool *adset)
 	return 1;
 }
 
-static int put_fp_value(fpdata *value, uae_u32 opcode, uae_u16 extra, uaecptr oldpc, uaecptr *adp, bool *adsetp)
+static int put_fp_value(fpdata *value, uae_u32 opcode, uae_u16 extra, uaecptr oldpc, uaecptr *adp, bool *adsetp, const uaecptr *jit_ea = nullptr)
 {
-	int v = put_fp_value2(value, opcode, extra, oldpc, adp, adsetp);
+	int v = put_fp_value2(value, opcode, extra, oldpc, adp, adsetp, jit_ea);
 	if (v == -2) {
 		int size = (extra >> 10) & 7;
 		if (size == 3 || size == 7) {
@@ -2050,7 +2301,7 @@ static int put_fp_value(fpdata *value, uae_u32 opcode, uae_u16 extra, uaecptr ol
 			uae_u32 wrd[3];
 			if (fault_if_no_packed_support(opcode, extra, 0, false, oldpc, value, wrd)) {
 				if (regs.fp_unimp_pend) {
-					fp_exception_pending(false);
+					fp_exception_pending(false, false);
 				}
 				return -1;
 			}
@@ -2102,17 +2353,29 @@ static const bool condition_table_6888x[] =
 };
 static const bool *condition_table = condition_table_6888x;
 
+uae_u32 fpp_get_cond_mask(int condition)
+{
+	uae_u32 mask = 0;
+	for (int control = 0; control < 16; ++control)
+		mask |= uae_u32(condition_table[control * 32 + (condition & 31)]) << control;
+	return mask;
+}
+
 int fpp_cond(int condition)
 {
 	condition &= 0x1f;
 #ifdef JIT
-	if (currprefs.cachesize && currprefs.compfpu) {
+	if (jit_fpu() && !fpu_fpsr_cc_written) {
 		// JIT reads and writes regs.fpu_result
 		fpp_is_init(&regs.fp_result);
 		int NotANumber = fpp_is_nan(&regs.fp_result);
 		int I = fpp_is_infinity(&regs.fp_result);
 		int Z = fpp_is_zero(&regs.fp_result);
 		int N = fpp_is_neg(&regs.fp_result);
+		if ((condition & 0x10) && NotANumber) {
+			if (fpsr_set_bsun())
+				return -2;
+		}
 		int control = (N << 3) | (Z << 2) | (I << 1) | (NotANumber << 0);
 		return condition_table[control * 32 + condition];
 	} else
@@ -2212,6 +2475,425 @@ static void trace_t0_68040(void)
 		check_t0_trace();
 }
 
+/* Cycle-exact FPU timing, in clocks, assuming the FPU runs from the CPU clock.
+ *
+ * 68881/68882: MC68881/MC68882 User's Manual, tables 8-2, 8-3 and 8-6 to 8-8
+ * (cache case). 68040: MC68040 User's Manual, section 10.7. 68060: MC68060
+ * User's Manual, table 10-25.
+ *
+ * An instruction holds the CPU for "cpu" clocks from its start, and the first
+ * "head" of those can overlap the previous FPU instruction. After that the FPU
+ * keeps working for "tail" clocks while the CPU continues with integer
+ * instructions. Bus cycles the instruction has already made count towards
+ * "cpu". The 68881 has no head (8.2). Its tail is only listed relative to an
+ * unspecified table (8-25), so the 68882 tail is used for it.
+ */
+
+#ifndef CPU_TESTER
+
+#define FPU_TIMING_MAX_BUSY 4096
+
+static evt_t fpu_timing_start, fpu_busy_until;
+
+struct fpu_op_timing {
+	// FPn,FPn: 68881 total, 68882 tail, 68040 FPU latency, 68060 total.
+	// -1: not implemented in this FPU.
+	uae_s16 total881, tail882, lat040, total060;
+	bool dyadic;
+};
+
+static const struct fpu_op_timing fpu_op_timings[0x40] = {
+	{ 33, 0, 2, 1, false },		// 00 FMOVE
+	{ 55, 37, -1, 3, false },	// 01 FINT
+	{ 687, 669, -1, -1, false },	// 02 FSINH
+	{ 55, 37, -1, 3, false },	// 03 FINTRZ
+	{ 107, 89, 107, 68, false },	// 04 FSQRT
+	{ 0, 0, 0, 0, false },
+	{ 571, 553, -1, -1, false },	// 06 FLOGNP1
+	{ 0, 0, 0, 0, false },
+	{ 545, 527, -1, -1, false },	// 08 FETOXM1
+	{ 661, 643, -1, -1, false },	// 09 FTANH
+	{ 403, 385, -1, -1, false },	// 0a FATAN
+	{ 0, 0, 0, 0, false },
+	{ 581, 563, -1, -1, false },	// 0c FASIN
+	{ 693, 675, -1, -1, false },	// 0d FATANH
+	{ 391, 373, -1, -1, false },	// 0e FSIN
+	{ 473, 455, -1, -1, false },	// 0f FTAN
+	{ 497, 479, -1, -1, false },	// 10 FETOX
+	{ 567, 549, -1, -1, false },	// 11 FTWOTOX
+	{ 567, 549, -1, -1, false },	// 12 FTENTOX
+	{ 0, 0, 0, 0, false },
+	{ 525, 507, -1, -1, false },	// 14 FLOGN
+	{ 581, 563, -1, -1, false },	// 15 FLOG10
+	{ 581, 563, -1, -1, false },	// 16 FLOG2
+	{ 0, 0, 0, 0, false },
+	{ 35, 17, 2, 1, false },	// 18 FABS
+	{ 607, 589, -1, -1, false },	// 19 FCOSH
+	{ 35, 17, 2, 1, false },	// 1a FNEG
+	{ 0, 0, 0, 0, false },
+	{ 625, 607, -1, -1, false },	// 1c FACOS
+	{ 391, 373, -1, -1, false },	// 1d FCOS
+	{ 45, 27, -1, -1, false },	// 1e FGETEXP
+	{ 31, 13, -1, -1, false },	// 1f FGETMAN
+	{ 103, 87, 42, 37, true },	// 20 FDIV
+	{ 70, 54, -1, -1, true },	// 21 FMOD
+	{ 51, 35, 7, 3, true },		// 22 FADD
+	{ 71, 55, 9, 3, true },		// 23 FMUL
+	{ 69, 53, 42, 37, true },	// 24 FSGLDIV
+	{ 100, 84, -1, -1, true },	// 25 FREM
+	{ 41, 25, -1, -1, true },	// 26 FSCALE
+	{ 59, 43, 9, 3, true },		// 27 FSGLMUL
+	{ 51, 35, 7, 3, true },		// 28 FSUB
+	{ 0, 0, 0, 0, false },
+	{ 0, 0, 0, 0, false },
+	{ 0, 0, 0, 0, false },
+	{ 0, 0, 0, 0, false },
+	{ 0, 0, 0, 0, false },
+	{ 0, 0, 0, 0, false },
+	{ 0, 0, 0, 0, false },
+	{ 451, 433, -1, -1, false },	// 30 FSINCOS
+	{ 451, 433, -1, -1, false },
+	{ 451, 433, -1, -1, false },
+	{ 451, 433, -1, -1, false },
+	{ 451, 433, -1, -1, false },
+	{ 451, 433, -1, -1, false },
+	{ 451, 433, -1, -1, false },
+	{ 451, 433, -1, -1, false },
+	{ 33, 17, 6, 1, true },		// 38 FCMP
+	{ 0, 0, 0, 0, false },
+	{ 33, 15, 2, 1, false },	// 3a FTST
+	{ 0, 0, 0, 0, false },
+	{ 0, 0, 0, 0, false },
+	{ 0, 0, 0, 0, false },
+	{ 0, 0, 0, 0, false },
+	{ 0, 0, 0, 0, false },
+};
+
+// Source or destination format index: 0 FPn, 1 integer, 2 single, 3 double,
+// 4 extended, 5 packed.
+static const uae_u8 fpu_timing_format[8] = { 1, 2, 4, 5, 1, 3, 1, 5 };
+// Per format: 68882 CPU time and head, added tail (monadic, dyadic), 68881 added total.
+static const uae_s16 fpu_cpu882[6] = { 21, 40, 31, 37, 43, 82 };
+static const uae_s16 fpu_head882[6] = { 17, 21, 30, 36, 42, 13 };
+static const uae_s16 fpu_tail882_monadic[6] = { 0, 11, 3, 3, 3, 794 };
+static const uae_s16 fpu_tail882_dyadic[6] = { 0, 19, 3, 3, 3, 792 };
+static const uae_s16 fpu_total881[6] = { 0, 27, 19, 25, 23, 837 };
+// FMOVE <ea>,FPn
+static const uae_s16 fpu_fmove_cpu882[6] = { 21, 40, 34, 40, 46, 82 };
+static const uae_s16 fpu_fmove_head882[6] = { 21, 21, 34, 40, 46, 13 };
+static const uae_s16 fpu_fmove_tail882[6] = { 0, 8, 0, 0, 0, 809 };
+static const uae_s16 fpu_fmove_total881[6] = { 33, 60, 52, 58, 56, 870 };
+// FMOVE FPn,<ea>
+static const uae_s16 fpu_fmove_out881[6] = { 0, 100, 80, 86, 72, 2002 };
+static const uae_s16 fpu_fmove_out882[6] = { 0, 110, 38, 44, 50, 2006 };
+
+static bool fpu_6888x(void)
+{
+	return currprefs.fpu_model == 68881 || currprefs.fpu_model == 68882;
+}
+
+// One CPU clock. 68040 and 68060 cycle-exact code counts in half clocks.
+static evt_t fpu_timing_clock(void)
+{
+	return currprefs.cpu_model >= 68040 ? cpucycleunit * 2 : cpucycleunit;
+}
+
+static void fpu_timing_begin(void)
+{
+	// Only cycle-exact timing uses it. The CPU thread would otherwise read
+	// the chipset's cycle counter, written all the time by the main thread,
+	// for every FPU instruction.
+	if (!currprefs.cpu_cycle_exact || currprefs.cpu_model < 68020) {
+		return;
+	}
+	fpu_timing_start = get_cycles();
+	if (fpu_busy_until > fpu_timing_start + FPU_TIMING_MAX_BUSY * fpu_timing_clock()) {
+		fpu_busy_until = 0;
+	}
+}
+
+static void fpu_timing_end(int cpu, int head, int tail)
+{
+	if (!currprefs.cpu_cycle_exact || currprefs.cpu_model < 68020) {
+		return;
+	}
+	evt_t clock = fpu_timing_clock();
+	// The overlap is part of the instruction's own time: a longer head
+	// would release it before the previous instruction's result exists.
+	if (head > cpu) {
+		head = cpu;
+	}
+	evt_t release = fpu_timing_start + cpu * clock;
+	evt_t after = fpu_busy_until + (cpu - head) * clock;
+	if (after > release) {
+		release = after;
+	}
+	evt_t now = get_cycles();
+	if (release > now) {
+		x_do_cycles((int)(release - now));
+	}
+	fpu_busy_until = get_cycles() + tail * clock;
+}
+
+// Wait for the FPU, then hold the CPU for cpu clocks: instructions that use
+// the result of the previous one, or that the 68040/68060 FPU does not overlap.
+static void fpu_timing_sync(int cpu)
+{
+	fpu_timing_end(cpu, 0, 0);
+}
+
+// 6888x conditional instructions, Table 8-7: 6 clocks overlap the previous
+// instruction, the condition then needs its result.
+static void fpu_timing_cond(int c6888x, int c040)
+{
+	if (fpu_6888x()) {
+		fpu_timing_end(c6888x, 6, 0);
+	} else {
+		fpu_timing_sync(currprefs.fpu_model == 68040 ? c040 : 0);
+	}
+}
+
+// An instruction that writes FPU state to the bus (FMOVE, FMOVE(M) and
+// FMOVEM to <ea>, FScc, FSAVE) waits for the previous instruction before
+// it executes, so the write cannot be seen before the result exists. Only
+// the first head clocks of a 6888x instruction overlap it. fpu_timing_end()
+// then charges the rest of the instruction from the new start.
+static void fpu_timing_wait(int head6888x)
+{
+	if (!currprefs.cpu_cycle_exact || currprefs.cpu_model < 68020) {
+		return;
+	}
+	evt_t ready = fpu_busy_until - (fpu_6888x() ? head6888x : 0) * fpu_timing_clock();
+	evt_t now = get_cycles();
+	if (ready > now) {
+		x_do_cycles((int)(ready - now));
+		fpu_timing_start = get_cycles();
+	}
+}
+
+static void fpu_timing_store_wait(uae_u16 extra)
+{
+	switch ((extra >> 13) & 7)
+	{
+		case 3: // FMOVE FPn,<ea>
+			fpu_timing_wait(0);
+			break;
+		case 5: // FMOVE(M) control registers to <ea>
+		case 7: // FMOVEM FPn to <ea>
+			fpu_timing_wait(6);
+			break;
+	}
+}
+
+static int fpu_timing_opmode(int opmode)
+{
+	// 68040/68060 single and double precision rounding variants
+	switch (opmode)
+	{
+		case 0x40: case 0x44: return 0x00;
+		case 0x41: case 0x45: return 0x04;
+		case 0x58: case 0x5c: return 0x18;
+		case 0x5a: case 0x5e: return 0x1a;
+		case 0x60: case 0x64: return 0x20;
+		case 0x62: case 0x66: return 0x22;
+		case 0x63: case 0x67: return 0x23;
+		case 0x68: case 0x6c: return 0x28;
+		// 6888x undocumented opmodes that execute as their neighbours
+		// (see fault_if_nonexisting_opmode() and fp_arithmetic())
+		case 0x05: return 0x04;
+		case 0x07: return 0x06;
+		case 0x0b: return 0x0a;
+		case 0x13: return 0x12;
+		case 0x17: return 0x16;
+		case 0x1b: return 0x1a;
+		case 0x29: case 0x2a: case 0x2b: case 0x2c:
+		case 0x2d: case 0x2e: case 0x2f: return 0x28;
+		case 0x39: case 0x3c: case 0x3d: return 0x38;
+		case 0x3b: case 0x3e: case 0x3f: return 0x3a;
+	}
+	return opmode & 0x3f;
+}
+
+static void fpu_timing_arithmetic(uae_u32 opcode, uae_u16 extra)
+{
+	// fpu_timing_end()/fpu_timing_sync() do nothing without cycle-exact timing
+	if (!currprefs.cpu_cycle_exact || currprefs.cpu_model < 68020) {
+		return;
+	}
+	int opclass = (extra >> 13) & 7;
+	int fmt = opclass ? fpu_timing_format[(extra >> 10) & 7] : 0;
+	bool dn = opclass && (opcode & 0x38) == 0;
+	int fpu_model = currprefs.fpu_model;
+
+	switch (opclass)
+	{
+		case 0:
+		case 2:
+		{
+			if (opclass == 2 && (extra & 0xfc00) == 0x5c00) {
+				// FMOVECR
+				if (fpu_model == 68882) {
+					fpu_timing_end(32, 10, 0);
+				} else if (fpu_model == 68881) {
+					fpu_timing_end(29, 0, 0);
+				} else {
+					fpu_timing_sync(2);
+				}
+				return;
+			}
+			const struct fpu_op_timing *t = &fpu_op_timings[fpu_timing_opmode(extra & 0x7f)];
+			int cpu, head, tail;
+			if (t->total881 == 0) {
+				return;
+			}
+			if ((extra & 0x7f) == 0x00) {
+				tail = fpu_fmove_tail882[fmt];
+				cpu = fpu_fmove_cpu882[fmt];
+				head = fpu_fmove_head882[fmt];
+				if (fpu_model == 68881) {
+					cpu = fpu_fmove_total881[fmt] - tail;
+				}
+			} else {
+				tail = t->tail882 + (t->dyadic ? fpu_tail882_dyadic[fmt] : fpu_tail882_monadic[fmt]);
+				cpu = fpu_cpu882[fmt];
+				head = fpu_head882[fmt];
+				if (fpu_model == 68881) {
+					int total = t->total881 + fpu_total881[fmt] + (t->dyadic && fmt >= 1 && fmt <= 4 ? 2 : 0);
+					cpu = total - tail;
+				}
+			}
+			if (fpu_model == 68881) {
+				head = 0;
+			} else if (fpu_model == 68040) {
+				// Integer unit support time, then the FPU pipeline. Instructions
+				// emulated instead of trapping to the FPSP use the 68882 tail.
+				cpu = 2;
+				head = cpu;
+				tail = t->lat040 >= 0 ? t->lat040 : t->tail882;
+			} else if (fpu_model == 68060) {
+				// The 68060 FPU runs alongside the integer unit but does not
+				// overlap two floating point instructions.
+				cpu = 1;
+				head = 0;
+				tail = t->total060 >= 0 ? t->total060 - 1 : t->tail882;
+			}
+			if (dn && fpu_6888x()) {
+				cpu -= 5;
+			}
+			fpu_timing_end(cpu, head, tail);
+			return;
+		}
+		case 3:
+		{
+			// FMOVE FPn,<ea>: needs the result of the previous instruction.
+			int cpu;
+			if (fpu_model == 68881) {
+				cpu = fpu_fmove_out881[fmt];
+			} else if (fpu_model == 68882) {
+				cpu = fpu_fmove_out882[fmt];
+			} else {
+				cpu = fpu_model == 68040 ? 3 : (dn ? 3 : 1);
+			}
+			if (fpu_6888x()) {
+				if (fmt == 5 && (extra & 0x1c00) == 0x1c00) {
+					cpu += 14;
+				}
+				if (dn) {
+					cpu -= 2;
+				}
+			}
+			fpu_timing_sync(cpu);
+			return;
+		}
+		case 4:
+		case 5:
+		{
+			// FMOVE(M) control registers, Table 8-6
+			if (!fpu_6888x()) {
+				fpu_timing_sync(0);
+				return;
+			}
+			int n = ((extra >> 12) & 1) + ((extra >> 11) & 1) + ((extra >> 10) & 1);
+			int cpu;
+			if ((opcode & 0x30) == 0) {
+				// Dn or An
+				cpu = (extra & 0x2000) ? 31 : 28;
+			} else if ((opcode & 0x3f) == 0x3c) {
+				cpu = n > 1 ? 25 + 6 * n : 30;
+			} else {
+				cpu = n > 1 ? 27 + 6 * n : 33;
+			}
+			if (fpu_model == 68882) {
+				cpu += 2;
+			}
+			fpu_timing_end(cpu, 6, 0);
+			return;
+		}
+		case 6:
+		case 7:
+		{
+			// FMOVEM data registers, Table 8-6
+			int n = 0;
+			int list = (extra & 0x0800) ? (m68k_dreg(regs, (extra >> 4) & 7) & 0xff) : (extra & 0xff);
+			for (int i = 0; i < 8; i++) {
+				n += (list >> i) & 1;
+			}
+			if (fpu_model == 68040) {
+				fpu_timing_sync(2 + 2 * n);
+			} else if (fpu_model == 68060) {
+				fpu_timing_sync(1 + 3 * n);
+			} else {
+				int cpu = (extra & 0x2000) ? 37 + 25 * n : 35 + 31 * n;
+				if (extra & 0x0800) {
+					cpu += 14;
+				}
+				if (fpu_model == 68882) {
+					cpu += 2;
+				}
+				fpu_timing_end(cpu, 6, 0);
+			}
+			return;
+		}
+	}
+}
+
+// FSAVE and FRESTORE of null or idle frames, Table 8-8
+static void fpu_timing_save_restore(bool restore, bool idle)
+{
+	if (!fpu_6888x()) {
+		fpu_timing_sync(0);
+		return;
+	}
+	int cpu = restore ? 21 : 16;
+	if (idle) {
+		cpu += currprefs.fpu_model == 68882 ? 84 : 36;
+	}
+	fpu_timing_sync(cpu);
+}
+
+#else
+
+static void fpu_timing_begin(void)
+{
+}
+static void fpu_timing_arithmetic(uae_u32 opcode, uae_u16 extra)
+{
+}
+static void fpu_timing_cond(int c6888x, int c040)
+{
+}
+static void fpu_timing_save_restore(bool restore, bool idle)
+{
+}
+static void fpu_timing_wait(int head6888x)
+{
+}
+static void fpu_timing_store_wait(uae_u16 extra)
+{
+}
+
+#endif
+
 
 void fpuop_dbcc (uae_u32 opcode, uae_u16 extra)
 {
@@ -2219,7 +2901,8 @@ void fpuop_dbcc (uae_u32 opcode, uae_u16 extra)
 	uae_s32 disp;
 	int cc;
 
-	if (fp_exception_pending(true))
+	fpu_timing_begin();
+	if (fp_exception_pending(true, false))
 		return;
 	regs.fp_exception = false;
 
@@ -2251,6 +2934,13 @@ void fpuop_dbcc (uae_u32 opcode, uae_u16 extra)
 			regs.fp_branch = true;
 		}
 	}
+	if (cc >= 0) {
+		if (cc) {
+			fpu_timing_cond(20, 7);
+		} else {
+			fpu_timing_cond(regs.fp_branch ? 20 : 24, 9);
+		}
+	}
 	// 68040 FDBCC: T0 always
 	trace_t0_68040();
 }
@@ -2264,7 +2954,9 @@ void fpuop_scc (uae_u32 opcode, uae_u16 extra)
 	int mode = (opcode >> 3) & 7;
 	int reg = opcode & 7;
 
-	if (fp_exception_pending(true))
+	fpu_timing_begin();
+	fpu_timing_wait(6);
+	if (fp_exception_pending(true, false))
 		return;
 	regs.fp_exception = false;
 
@@ -2314,13 +3006,17 @@ void fpuop_scc (uae_u32 opcode, uae_u16 extra)
 		}
 		fpu_mmu_fixup = false;
 	}
+	if (cc >= 0) {
+		fpu_timing_cond(mode ? 22 : 18, 6);
+	}
 }
 
 void fpuop_trapcc (uae_u32 opcode, uaecptr oldpc, uae_u16 extra)
 {
 	int cc;
 
-	if (fp_exception_pending(true))
+	fpu_timing_begin();
+	if (fp_exception_pending(true, false))
 		return;
 	regs.fp_exception = false;
 
@@ -2341,7 +3037,10 @@ void fpuop_trapcc (uae_u32 opcode, uaecptr oldpc, uae_u16 extra)
 			return; // BSUN
 		fpu_op_illg (opcode, 0, false, oldpc);
 	} else if (cc) {
+		regs.fp_exception = true;
 		Exception_cpu_oldpc(7, oldpc);
+	} else {
+		fpu_timing_cond((opcode & 7) == 2 ? 20 : ((opcode & 7) == 3 ? 22 : 18), 6);
 	}
 }
 
@@ -2349,7 +3048,8 @@ void fpuop_bcc(uae_u32 opcode, uaecptr oldpc, uae_u32 extra)
 {
 	int cc;
 
-	if (fp_exception_pending(true))
+	fpu_timing_begin();
+	if (fp_exception_pending(true, false))
 		return;
 	regs.fp_exception = false;
 
@@ -2360,7 +3060,7 @@ void fpuop_bcc(uae_u32 opcode, uaecptr oldpc, uae_u32 extra)
 	if (fault_if_no_fpu(opcode, extra, 0, false, oldpc - 2))
 		return;
 
-	if (currprefs.fpu_model == 68060) {
+	if (currprefs.fpu_model == 68060 && (opcode != 0xf280 || extra != 0)) {
 		regs.fpiar = oldpc - 2;
 	}
 	maybe_idle_state();
@@ -2374,6 +3074,9 @@ void fpuop_bcc(uae_u32 opcode, uaecptr oldpc, uae_u32 extra)
 			extra = (uae_s32) (uae_s16) extra;
 		m68k_setpc(oldpc + extra);
 		regs.fp_branch = true;
+	}
+	if (cc >= 0) {
+		fpu_timing_cond(cc ? 20 : 18, cc ? 7 : 6);
 	}
 }
 
@@ -2392,6 +3095,8 @@ void fpuop_save (uae_u32 opcode)
 #endif
 
 	regs.fp_exception = false;
+	fpu_timing_begin();
+	fpu_timing_wait(0);
 
 	if (fault_if_no_6888x (opcode, 0, pc))
 		return;
@@ -2403,6 +3108,8 @@ void fpuop_save (uae_u32 opcode)
 
 	if (fault_if_no_fpu (opcode, 0, ad, adset, pc))
 		return;
+
+	fpu_jit_sync();
 
 //	write_log(_T("FSAVE %08x %08x\n"), M68K_GETPC, ad);
 
@@ -2592,6 +3299,7 @@ void fpuop_save (uae_u32 opcode)
 		m68k_areg (regs, opcode & 7) = adp;
 	regs.fpu_exp_state = 0;
 	regs.fp_exp_pend = 0;
+	fpu_timing_save_restore(false, regs.fpu_state != 0);
 }
 
 static bool fp_arithmetic(fpdata *src, fpdata *dst, int extra);
@@ -2607,6 +3315,7 @@ void fpuop_restore (uae_u32 opcode)
 	uae_u32 d;
 
 	regs.fp_exception = false;
+	fpu_timing_begin();
 
 #if FPU_LOG
 	if (!isinrom())
@@ -2660,6 +3369,7 @@ retry:
 			}
 		} else if (ff) {
 			write_log(_T("FRESTORE invalid frame format %02x %08x ADDR=%08x\n"), ff, d, ad_orig);
+			regs.fp_exception = true;
 			Exception(14);
 			return;
 		} else {
@@ -2741,6 +3451,7 @@ retry:
 			} else {
 				write_log(_T("FRESTORE invalid frame size %02x %08x %08x\n"), frame_size, d, ad_orig);
 
+				regs.fp_exception = true;
 				Exception(14);
 				return;
 
@@ -2754,6 +3465,7 @@ retry:
 				goto retry;
 			}
 			write_log(_T("FRESTORE 68040 (%d) invalid frame version %02x %08x %08x\n"), fpu_model, frame_version, d, ad_orig);
+			regs.fp_exception = true;
 			Exception(14);
 			return;
 		}
@@ -2796,6 +3508,7 @@ retry:
 				ad += frame_size;
 			} else {
 				write_log(_T("FRESTORE invalid frame size %02x %08x %08x\n"), frame_size, d, ad_orig);
+				regs.fp_exception = true;
 				Exception(14);
 				return;
 			}
@@ -2808,6 +3521,7 @@ retry:
 				goto retry;
 			}
 			write_log(_T("FRESTORE 6888x (%d) invalid frame version %02x %08x %08x\n"), fpu_model, frame_version, d, ad_orig);
+			regs.fp_exception = true;
 			Exception(14);
 			return;
 		}
@@ -2815,6 +3529,7 @@ retry:
 
 	if ((opcode & 0x38) == 0x18) /// postincrement
 		m68k_areg (regs, opcode & 7) = ad;
+	fpu_timing_save_restore(true, regs.fpu_state != 0);
 }
 
 static uaecptr fmovem2mem (uaecptr ad, uae_u32 list, int incr, int regdir)
@@ -3141,8 +3856,7 @@ static bool fp_arithmetic(fpdata *src, fpdata *dst, int extra)
 		{
 			fpp_cmp(dst, src);
 			fpsr_make_status();
-			fpsr_set_result_always(dst);
-			fpsr_set_result(dst);
+			fpsr_set_result_all(dst);
 			return false;
 		}
 		case 0x3a: /* FTST */
@@ -3152,8 +3866,7 @@ static bool fp_arithmetic(fpdata *src, fpdata *dst, int extra)
 		{
 			fpp_tst(dst, src);
 			fpsr_make_status();
-			fpsr_set_result_always(dst);
-			fpsr_set_result(dst);
+			fpsr_set_result_all(dst);
 			return false;
 		}
 		default:
@@ -3161,8 +3874,7 @@ static bool fp_arithmetic(fpdata *src, fpdata *dst, int extra)
 			return false;
 	}
 
-	fpsr_set_result_always(dst);
-	fpsr_set_result(dst);
+	fpsr_set_result_all(dst);
 
 	if (fpsr_make_status()) {
 		return false;
@@ -3171,12 +3883,146 @@ static bool fp_arithmetic(fpdata *src, fpdata *dst, int extra)
 	return true;
 }
 
-static void fpuop_arithmetic2 (uae_u32 opcode, uae_u16 extra)
+/* The arithmetic instructions: opclass 0 (FPm to FPn) and 2 (<ea> to FPn),
+ * FMOVECR included. Called directly by the FPU entry points, so the most
+ * common FPU instructions skip the large fpuop_arithmetic2() frame. */
+// Opmodes handled by fp_exact_fast_arith(), so others skip the call
+static inline bool fp_fast_arith_op(uae_u16 extra)
+{
+#define FP_FAST_LO(mode, kind, prec) | ((mode) < 64 ? 1ULL << ((mode) & 63) : 0)
+#define FP_FAST_HI(mode, kind, prec) | ((mode) >= 64 ? 1ULL << ((mode) & 63) : 0)
+	static constexpr uae_u64 lo = 0 FP_FAST_ARITH_OPS(FP_FAST_LO);
+	static constexpr uae_u64 hi = 0 FP_FAST_ARITH_OPS(FP_FAST_HI);
+#undef FP_FAST_LO
+#undef FP_FAST_HI
+	const unsigned op = extra & 0x7f;
+	return (((op & 0x40) ? hi : lo) >> (op & 63)) & 1;
+}
+
+static void fpuop_arith_regmem(uae_u32 opcode, uae_u16 extra, uaecptr pc, const uaecptr *jit_ea)
+{
+	int reg;
+	int v;
+	fpdata src, dst;
+	uaecptr ad = 0;
+	bool adset = false;
+	bool nonmaskable = false;
+
+
+	reg = (extra >> 7) & 7;
+	if ((extra & 0xfc00) == 0x5c00) {
+		// FMOVECR
+		if (fault_if_unimplemented_680x0 (opcode, extra, ad, adset, pc, &src, reg))
+			return;
+		if (extra & 0x40) {
+			// 6888x and ROM constant 0x40 - 0x7f: f-line
+			fpu_noinst (opcode, pc);
+			return;
+		}
+		fpsr_clear_status();
+		maybe_set_fpiar(pc);
+		fpu_get_constant(&regs.fp[reg], extra & 0x7f);
+		fpsr_make_status();
+		fpsr_check_arithmetic_exception(0, &src, opcode, extra, ad, adset, pc);
+		return;
+	}
+
+	// 6888x does not have special exceptions, check immediately
+	// 68040+ also generate immediate exception 11 if invalid opmode.
+	if (fault_if_nonexisting_opmode(opcode, extra, pc))
+		return;
+
+	fpsr_clear_status();
+
+	// 68040 and 68060 always set FPIAR
+	if (currprefs.fpu_model == 68040 || currprefs.fpu_model == 68060) {
+		regs.fpiar = pc;
+	}
+
+	// The exact core with no FPU exception enabled and no unimplemented
+	// instruction/data type traps: fp_exact_fast_arith() gives what
+	// fp_arithmetic() and the checks after it do (also used by the JIT helper).
+	const bool fast = fpu_softfloat_core() && !(regs.fpcr & 0xff00) && !if_no_fpu()
+		&& !(currprefs.cpu_model >= 68040 && currprefs.fpu_no_unimplemented) && likely(fp_fast_arith_op(extra));
+
+	if (!(extra & 0x4000)) {
+		if (fast && fp_exact_fast_arith(&regs.fp[reg], &regs.fp[(extra >> 10) & 7], extra))
+			return;
+		// FPm to FPn (as get_fp_value(), without its call)
+		if (fault_if_no_fpu (opcode, extra, 0, false, pc))
+			return;
+		src = regs.fp[(extra >> 10) & 7];
+		normalize_or_fault_if_no_denormal_support(opcode, extra, 0, false, pc, &src);
+	} else {
+		v = get_fp_value(opcode, extra, &src, pc, &ad, &adset, jit_ea);
+		if (v <= 0) {
+			if (v == 0) {
+				fpu_noinst(opcode, pc);
+			}
+			return;
+		}
+	}
+
+	if (fault_if_no_fpu (opcode, extra, ad, adset, pc))
+		return;
+
+	if (fast && !regs.fp_unimp_pend && fp_exact_fast_arith(&regs.fp[reg], &src, extra))
+		return;
+
+	dst = regs.fp[reg];
+
+	if (fp_is_dyadic(extra))
+		normalize_or_fault_if_no_denormal_support_dst(opcode, extra, ad, adset, pc, &dst, &src);
+
+	// check for 680x0 unimplemented instruction
+	if (fault_if_unimplemented_680x0 (opcode, extra, ad, adset, pc, &src, reg))
+		return;
+
+	// unimplemented datatype was checked in get_fp_value
+	if (regs.fp_unimp_pend) {
+		// Non-packed sources have been read, including their EA update.
+		// Packed operands are fetched by FPSP and still require rollback.
+		fp_exception_pending(false, regs.fp_unimp_pend != 2);
+		return;
+	}
+
+	maybe_set_fpiar(pc);
+
+	v = fp_arithmetic(&src, &dst, extra);
+
+	nonmaskable = fpsr_check_arithmetic_exception(0, &src, opcode, extra, ad, adset, pc);
+
+	// 68040 does not update destination register if nonmasked exception was generated
+	if (v && (currprefs.fpu_model != 68040 || !nonmaskable)) {
+		regs.fp[reg] = dst;
+	}
+
+	if (nonmaskable) {
+		fp_exception_pending(false, false);
+	}
+}
+
+// the common prologue of fpuop_arithmetic2(), for the direct calls of fpuop_arith_regmem()
+static inline bool fpuop_arith_regmem_direct(uae_u32 opcode, uae_u16 extra, const uaecptr *jit_ea)
+{
+	if (((extra >> 13) & 5) != 0) // not opclass 0 or 2
+		return false;
+	const uaecptr pc = jit_ea ? regs.instruction_pc : m68k_getpc () - 4;
+	if (fault_if_no_6888x(opcode, extra, pc))
+		return true;
+	if (fp_exception_pending(true, false))
+		return true;
+	fpuop_arith_regmem(opcode, extra, pc, jit_ea);
+	return true;
+}
+
+// not inlined into the entry points: its frame is what fpuop_arith_regmem() avoids
+static NOINLINE void fpuop_arithmetic2 (uae_u32 opcode, uae_u16 extra, const uaecptr *jit_ea = nullptr)
 {
 	int reg = -1;
 	int v;
 	fpdata src, dst;
-	uaecptr pc = m68k_getpc () - 4;
+	uaecptr pc = jit_ea ? regs.instruction_pc : m68k_getpc () - 4;
 	uaecptr ad = 0;
 	bool adset = false;
 	bool nonmaskable = false;
@@ -3188,16 +4034,17 @@ static void fpuop_arithmetic2 (uae_u32 opcode, uae_u16 extra)
 	if (fault_if_no_6888x(opcode, extra, pc))
 		return;
 
-	if (fp_exception_pending(true))
+	if (fp_exception_pending(true, false))
 		return;
 
 	switch ((extra >> 13) & 0x7)
 	{
 		case 3:
+		{
 			// FMOVE FPP->EA
 			fpsr_clear_status();
 			src = regs.fp[(extra >> 7) & 7];
-			v = put_fp_value(&src, opcode, extra, pc, &ad, &adset);
+			v = put_fp_value(&src, opcode, extra, pc, &ad, &adset, jit_ea);
 			if (v <= 0) {
 				if (v == 0) {
 					fpu_noinst(opcode, pc);
@@ -3207,8 +4054,13 @@ static void fpuop_arithmetic2 (uae_u32 opcode, uae_u16 extra)
 			fpsr_make_status();
 			maybe_set_fpiar(pc);
 			fpsr_check_arithmetic_exception(0, &src, opcode, extra, ad, adset, pc);
-			fp_exception_pending(false); // post/mid instruction
+			// 68060 UNNORM/DENORM FMOVE out (FPSP fu_out/fout): B/W/L/S/D keep the
+			// hardware An update and stack the actual <ea>. X and packed leave An
+			// unchanged; FPSP's _calc_ea_fout updates it.
+			int dstfmt = (extra >> 10) & 7;
+			fp_exception_pending(false, regs.fp_unimp_pend == 3 && dstfmt != 2 && dstfmt != 3 && dstfmt != 7); // post/mid instruction
 			return;
+		}
 
 		case 4:
 		case 5:
@@ -3319,7 +4171,7 @@ static void fpuop_arithmetic2 (uae_u32 opcode, uae_u16 extra)
 				uae_u32 ad;
 				int incr = 0;
 
-				if (get_fp_ad(opcode, &ad, &adset) == 0) {
+				if (get_fp_ad(opcode, &ad, &adset, jit_ea) == 0) {
 					fpu_noinst(opcode, pc);
 					return;
 				}
@@ -3372,7 +4224,7 @@ static void fpuop_arithmetic2 (uae_u32 opcode, uae_u16 extra)
 				uae_u32 ad;
 				int incr = 0;
 
-				if (get_fp_ad (opcode, &ad, &adset) == 0) {
+				if (get_fp_ad (opcode, &ad, &adset, jit_ea) == 0) {
 					fpu_noinst (opcode, pc);
 					return;
 				}
@@ -3424,7 +4276,7 @@ static void fpuop_arithmetic2 (uae_u32 opcode, uae_u16 extra)
 				uae_u32 ad, list = 0;
 				int incr = 1;
 				int regdir = 1;
-				if (get_fp_ad (opcode, &ad, &adset) == 0) {
+				if (get_fp_ad (opcode, &ad, &adset, jit_ea) == 0) {
 #ifdef CPU_TESTER
 					// 68060 does weird things (no exception) if FMOVEM.X #imm to registers
 					if ((opcode & 0x3f) == 0x3c && !(extra & 0x2000) && currprefs.fpu_model == 68060) {
@@ -3539,79 +4391,7 @@ static void fpuop_arithmetic2 (uae_u32 opcode, uae_u16 extra)
 
 		case 0:
 		case 2: /* Extremely common */
-
-			reg = (extra >> 7) & 7;
-			if ((extra & 0xfc00) == 0x5c00) {
-				// FMOVECR
-				if (fault_if_unimplemented_680x0 (opcode, extra, ad, adset, pc, &src, reg))
-					return;
-				if (extra & 0x40) {
-					// 6888x and ROM constant 0x40 - 0x7f: f-line
-					fpu_noinst (opcode, pc);
-					return;
-				}
-				fpsr_clear_status();
-				maybe_set_fpiar(pc);
-				fpu_get_constant(&regs.fp[reg], extra & 0x7f);
-				fpsr_make_status();
-				fpsr_check_arithmetic_exception(0, &src, opcode, extra, ad, adset, pc);
-				return;
-			}
-
-			// 6888x does not have special exceptions, check immediately
-			// 68040+ also generate immediate exception 11 if invalid opmode.
-			if (fault_if_nonexisting_opmode(opcode, extra, pc))
-				return;
-
-			fpsr_clear_status();
-
-			// 68040 and 68060 always set FPIAR
-			if (currprefs.fpu_model == 68040 || currprefs.fpu_model == 68060) {
-				regs.fpiar = pc;
-			}
-
-			v = get_fp_value(opcode, extra, &src, pc, &ad, &adset);
-			if (v <= 0) {
-				if (v == 0) {
-					fpu_noinst(opcode, pc);
-				}
-				return;
-			}
-
-			if (fault_if_no_fpu (opcode, extra, ad, adset, pc))
-				return;
-
-			dst = regs.fp[reg];
-
-			if (fp_is_dyadic(extra))
-				normalize_or_fault_if_no_denormal_support_dst(opcode, extra, ad, adset, pc, &dst, &src);
-
-			// check for 680x0 unimplemented instruction
-			if (fault_if_unimplemented_680x0 (opcode, extra, ad, adset, pc, &src, reg))
-				return;
-
-			// unimplemented datatype was checked in get_fp_value
-			if (regs.fp_unimp_pend) {
-				// simplification: always mid/post-instruction exception
-				fp_exception_pending(false);
-				return;
-			}
-
-			maybe_set_fpiar(pc);
-
-			v = fp_arithmetic(&src, &dst, extra);
-
-			nonmaskable = fpsr_check_arithmetic_exception(0, &src, opcode, extra, ad, adset, pc);
-
-			// 68040 does not update destination register if nonmasked exception was generated
-			if (v && (currprefs.fpu_model != 68040 || !nonmaskable)) {
-				regs.fp[reg] = dst;
-			}
-
-			if (nonmaskable) {
-				fp_exception_pending(false);
-			}
-
+			fpuop_arith_regmem(opcode, extra, pc, jit_ea);
 			return;
 		default:
 		break;
@@ -3621,16 +4401,400 @@ static void fpuop_arithmetic2 (uae_u32 opcode, uae_u16 extra)
 
 void fpuop_arithmetic (uae_u32 opcode, uae_u16 extra)
 {
+#ifdef JIT
+	if (fp_jit_stats_table && currprefs.cachesize)
+		fp_jit_stats_count(opcode, extra, FPJ_ST_INTERP);
+#endif
 	regs.fpu_state = 1;
 	regs.fp_exception = false;
 	fpu_mmu_fixup = false;
+	fpu_timing_begin();
+	fpu_timing_store_wait(extra);
 #if FPU_LOG
 	write_log(_T("FPUOP %04x %04x PC=%08x\n"), opcode, extra, M68K_GETPC);
 #endif
-	fpuop_arithmetic2 (opcode, extra);
+	if (!fpuop_arith_regmem_direct(opcode, extra, nullptr))
+		fpuop_arithmetic2 (opcode, extra);
 	if (fpu_mmu_fixup) {
 		mmufixup[0].reg = -1;
 	}
+	if (!regs.fp_exception) {
+		fpu_timing_arithmetic(opcode, extra);
+	}
+}
+
+#ifdef JIT
+/* ---- compiled FPU arithmetic for the JIT when it does not compile FPU
+ * instructions natively (the exact core): opclass 0 (FPm to FPn) and 2
+ * (<ea> to FPn) become a call of fpp_jit_arith(), without the interpreter's
+ * decoding. jit_fpu_arith_ok() at compile time says which. */
+
+static bool jit_fpu_arith_opmode(uae_u16 extra)
+{
+	const uae_u16 v = extra & 0x7f;
+	if (v < 0x40) {
+		switch (v) {
+		case 0x05: case 0x07: case 0x0b: case 0x13: case 0x17: case 0x1b:
+		case 0x29: case 0x2a: case 0x2b: case 0x2c: case 0x2d: case 0x2e: case 0x2f:
+		case 0x39: case 0x3b: case 0x3c: case 0x3d: case 0x3e: case 0x3f:
+			return false; // undocumented opmodes: the interpreter
+		default:
+			return true;
+		}
+	}
+	if (currprefs.fpu_model != 68040 && currprefs.fpu_model != 68060)
+		return false;
+	switch (v) { // FSxxx/FDxxx
+	case 0x40: case 0x41: case 0x44: case 0x45: case 0x58: case 0x5a: case 0x5c: case 0x5e:
+	case 0x60: case 0x62: case 0x63: case 0x64: case 0x66: case 0x67: case 0x68: case 0x6c:
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool jit_fpu_arith_ok(uae_u16 opcode, uae_u16 extra)
+{
+	// only with the exact core active: the helpers (fp_jit_fast_helper(),
+	// fp_jit_out_helper()) work on its 80-bit registers. The host core
+	// without the JIT FPU (the JIT FPU hotkey turns it off without a
+	// rebuild of the opcode table) leaves FPU instructions to the interpreter.
+	if (!fpu_softfloat_core() || !currprefs.fpu_model || currprefs.mmu_model)
+		return false;
+	// 68040/68060 without the emulated FPSP: unimplemented instructions and data types trap
+	if (currprefs.cpu_model >= 68040 && currprefs.fpu_no_unimplemented)
+		return false;
+	if (((extra >> 13) & 5) != 0) // opclass 0 or 2 only
+		return false;
+	if ((extra & 0xfc00) == 0x5c00) // FMOVECR
+		return false;
+	if (!jit_fpu_arith_opmode(extra))
+		return false;
+	if (!(extra & 0x4000))
+		return true;
+	const int mode = (opcode >> 3) & 7, reg = opcode & 7, size = (extra >> 10) & 7;
+	if (size == 3 || size == 7) // packed, undefined
+		return false;
+	if (mode == 0) // Dn: .L .S .W .B
+		return size == 0 || size == 1 || size == 4 || size == 6;
+	if (mode == 1)
+		return false;
+	if (mode == 7) {
+		if (reg == 3 || reg > 4) // (d8,PC,Xn) and invalid modes
+			return false;
+		if (reg == 4 && size == 2) // #immediate .X
+			return false;
+	}
+	return true;
+}
+
+/* The interpreter handler for the instruction, with the PC state it expects:
+ * fpp_jit_arith() when an exception is possible, and the compiled code's gate
+ * before it reads a memory operand (jitx_fpp_arith_gate), so the operand is
+ * read only once, by the handler, and after a pending exception. Returns 1,
+ * or 2: leave the block (exception or special flags). */
+uae_u32 REGPARAM3 fpp_jit_arith_slow(uae_u32 opcode, uae_u8 *pc_p, uae_u32 pc)
+{
+	uae_u8 *const save_pc_p = regs.pc_p, *const save_pc_oldp = regs.pc_oldp;
+	const uae_u32 save_pc = regs.pc, save_ipc = regs.instruction_pc;
+	regs.pc_p = regs.pc_oldp = pc_p;
+	regs.pc = regs.instruction_pc = pc;
+	(*cpufunctbl[opcode])(opcode);
+	if (regs.spcflags || regs.fp_exception)
+		return 2; // the compiled code leaves the block: the PC is the interpreter's
+	regs.pc_p = save_pc_p;
+	regs.pc_oldp = save_pc_oldp;
+	regs.pc = save_pc;
+	regs.instruction_pc = save_ipc;
+	return 1;
+}
+
+/* The interpreter handler for an FBcc/FScc the compiled code could not take
+ * (an exception pending, an enabled BSUN trap, a disabled 68060 FPU): with
+ * the PC state it expects; the compiled code then leaves the block, and the
+ * PC is what the handler made it (the branch target, the next instruction,
+ * or an exception vector). */
+void REGPARAM3 fpp_jit_interp_leave(uae_u32 opcode, uae_u8 *pc_p, uae_u32 pc)
+{
+	regs.pc_p = regs.pc_oldp = pc_p;
+	regs.pc = regs.instruction_pc = pc;
+	(*cpufunctbl[opcode])(opcode);
+}
+
+/* Any FPU general instruction (opclass 3: FMOVE to <ea>) with the effective
+ * address computed by the compiled code: the interpreter's handling via
+ * jit_ea, no decoding of the instruction stream. lenpc: instruction length
+ * << 32 | its address; next_p: the host pointer after it. An (An)+/-(An)
+ * update is done here. Returns 1, or 2: leave the block (exception or
+ * special flags). All 68k registers are in memory. */
+uae_u32 REGPARAM3 fpp_jit_generic(uae_u32 opext, uae_u64 ea, uae_u8 *next_p, uae_u64 lenpc)
+{
+	const uae_u16 opcode = opext >> 16;
+	const uae_u16 extra = opext;
+	const uae_u32 pc = (uae_u32)lenpc;
+	uae_u8 *const save_pc_p = regs.pc_p, *const save_pc_oldp = regs.pc_oldp;
+	const uae_u32 save_pc = regs.pc, save_ipc = regs.instruction_pc;
+	regs.pc_p = regs.pc_oldp = next_p;
+	regs.pc = pc + (uae_u32)(lenpc >> 32);
+	regs.instruction_pc = pc;
+	const uaecptr jit_ea = (uaecptr)ea;
+	regs.fpu_state = 1;
+	regs.fp_exception = false;
+	fpu_mmu_fixup = false;
+	if (!fpuop_arith_regmem_direct(opcode, extra, &jit_ea))
+		fpuop_arithmetic2(opcode, extra, &jit_ea);
+	if (fpu_mmu_fixup)
+		mmufixup[0].reg = -1;
+	if (regs.spcflags || regs.fp_exception)
+		return 2;
+	regs.pc_p = save_pc_p;
+	regs.pc_oldp = save_pc_oldp;
+	regs.pc = save_pc;
+	regs.instruction_pc = save_ipc;
+	return 1;
+}
+
+/* FMOVEM FPn<->memory with a static register list, as fpuop_arithmetic2()
+ * does it (the same incr and regdir choice, quirks included): the transfers
+ * in order, as (register, byte offset from the effective address), whether
+ * the words go in reverse order, and the offset (An)+ or -(An) ends at.
+ * False: not that case (a dynamic list, an invalid mode). For the JIT's
+ * inline FMOVEM (compemu_midfunc_arm64.cpp fpx_emit_fmovem()). */
+bool fp_jit_fmovem_plan(uae_u16 opcode, uae_u16 extra, struct fpj_fmovem *p)
+{
+	if (((extra >> 13) & 6) != 6)
+		return false;
+	const int mode = (extra >> 11) & 3;
+	if (mode == 1 || mode == 3) // dynamic list
+		return false;
+	if ((extra & 0x2000) && ((opcode & 0x38) == 0x18 || (opcode & 0x3f) >= 0x3a))
+		return false;
+	if (!(extra & 0x2000) && (opcode & 0x38) == 0x20)
+		return false;
+	uae_u32 list = extra & 0xff;
+	int incr = 1, regdir = 1;
+	if (currprefs.fpu_model >= 68881) {
+		if ((opcode & 0x38) == 0x20)
+			incr = -1;
+		if (mode == 0)
+			regdir = -1;
+	} else if (currprefs.fpu_model == 68040) {
+		if ((opcode & 0x38) == 0x20)
+			incr = -1;
+		if (mode == 0 && ((opcode & 0x38) == 0x20 || (extra & 0x2000)))
+			regdir = -1;
+		if (list && (extra & 0x2000) && regdir < 0 && incr > 0 && (opcode & 0x38) != 0x20)
+			regdir = -2;
+		if (list && (extra & 0x2000) && regdir > 0 && incr < 0)
+			regdir = 2;
+	} else {
+		if ((opcode & 0x38) == 0x20) {
+			incr = -1;
+			regdir = -1;
+		}
+	}
+	p->to_mem = (extra & 0x2000) != 0;
+	p->reversed = p->to_mem && (regdir < -1 || regdir > 1);
+	p->n = 0;
+	int ad = 0;
+	for (int r = 0; r < 8; r++) {
+		const int reg = regdir < 0 ? 7 - r : r;
+		if (list & 0x80) {
+			if (incr < 0)
+				ad -= 12;
+			p->reg[p->n] = reg;
+			p->off[p->n] = ad;
+			p->n++;
+			if (incr > 0)
+				ad += 12;
+		}
+		list <<= 1;
+	}
+	p->final = ad;
+	return true;
+}
+
+/* FMOVECR #ofs,FPn as fpuop_arithmetic2() does it with the FPCR at round to
+ * nearest, extended precision (what the JIT's inline FMOVECR requires): the
+ * value, the FPSR condition codes and exception byte (ccexc), the accrued
+ * bits it sets. Run at compile time on a scratch FPSR. False: an offset
+ * the 6888x refuses ($40-$7f). */
+bool fp_jit_fmovecr(uae_u16 extra, uae_u16 *hi, uae_u64 *lo, uae_u32 *ccexc, uae_u32 *accr)
+{
+	if (extra & 0x40)
+		return false;
+	const uae_u32 fpsr = regs.fpsr, fpcr = regs.fpcr;
+	const fpdata result = regs.fp_result;
+	const bool cc_written = fpu_fpsr_cc_written;
+	regs.fpcr = 0;
+	regs.fpsr = 0;
+	fpsr_clear_status();
+	fpdata d;
+	fpu_get_constant(&d, extra & 0x7f);
+	fpsr_make_status();
+	*hi = d.fpx.high;
+	*lo = d.fpx.low;
+	*ccexc = regs.fpsr & 0x0f00ff00;
+	*accr = regs.fpsr & 0xf8;
+	regs.fpsr = fpsr;
+	regs.fpcr = fpcr;
+	regs.fp_result = result;
+	fpu_fpsr_cc_written = cc_written;
+	return true;
+}
+
+#if defined(JIT) && (defined(CPU_x86_64) || defined(CPU_AARCH64))
+/* FMOVECR #ofs as the host core computes it at extended precision, for each
+ * FPCR rounding mode (val[mode], accr[mode]: the accrued bits it sets), for
+ * the x86-64 and AArch64 JITs' inline FMOVECR. Run at compile time on a scratch FPSR.
+ * False: an offset whose FPSR is not that of a plain constant (undefined
+ * offsets) or the 6888x refuses ($40-$7f). */
+bool fp_jit_fmovecr_host(uae_u16 extra, double *val, uae_u32 *accr)
+{
+	if ((extra & 0x40) || sizeof(fptype) != sizeof(double))
+		return false;
+	fpu_jit_sync();
+	const uae_u32 fpsr = regs.fpsr, fpcr = regs.fpcr;
+	const fpdata result = regs.fp_result;
+	const bool cc_written = fpu_fpsr_cc_written;
+	bool ok = true;
+	for (int mode = 0; mode < 4; mode++) {
+		regs.fpcr = mode << 4;
+		fpp_set_mode(regs.fpcr);
+		regs.fpsr = 0;
+		fpsr_clear_status();
+		fpdata d;
+		if (!fpu_get_constant(&d, extra & 0x7f))
+			ok = false;
+		fpsr_make_status();
+		memcpy(&val[mode], &d.fp, sizeof(double));
+		accr[mode] = regs.fpsr & 0xf8;
+	}
+	regs.fpcr = fpcr;
+	fpp_set_mode(fpcr);
+	fpp_clear_status();
+	regs.fpsr = fpsr;
+	regs.fp_result = result;
+	fpu_fpsr_cc_written = cc_written;
+	return ok;
+}
+#endif
+
+bool jit_fpu_generic_ok(uae_u16 opcode, uae_u16 extra)
+{
+	// only with the exact core active, as jit_fpu_arith_ok()
+	if (!fpu_softfloat_core() || !currprefs.fpu_model || currprefs.mmu_model)
+		return false;
+	if (currprefs.cpu_model >= 68040 && currprefs.fpu_no_unimplemented)
+		return false;
+	if ((extra & 0xfc00) == 0x5c00) // FMOVECR: only inline (the helper call alone is slower than the interpreter)
+		return !(extra & 0x40) && ((opcode >> 3) & 7) == 0 && fp_jit_out_inline_kind(opcode, extra);
+	const int opclass = (extra >> 13) & 7, mode = (opcode >> 3) & 7, reg = opcode & 7;
+	if (opclass >= 4) {
+		// FMOVE(M) of control registers (4, 5) and FMOVEM (6, 7). The
+		// compiled code passes An itself for (An)+ and -(An): the handler
+		// steps it. PC-relative and immediate sources read the instruction
+		// stream, which the call does not give it.
+		if (mode == 7 && reg > 1)
+			return false;
+		if (mode <= 1)
+			return opclass <= 5;
+		return true;
+	}
+	if (opclass != 3) // FMOVE to <ea>
+		return false;
+	const int size = (extra >> 10) & 7;
+	if (size == 3 || size == 7) // packed with a static/dynamic k factor
+		return false;
+	if (mode == 1)
+		return false;
+	if (mode == 0)
+		return size == 0 || size == 1 || size == 4 || size == 6;
+	if (mode == 7 && reg > 1) // (d16,PC) etc. are not alterable
+		return false;
+	return true;
+}
+
+/* opext: opcode << 16 | extension word. value: the source operand the
+ * compiled code loaded (.L .W .B .S: low 32 bits; .D: both longs; .X: its
+ * address); not used for an FPm or Dn source. pc_p, pc: the instruction.
+ * Returns 0: done, the compiled code applies a (An)+/-(An) update; 1: the
+ * interpreter handler did it all; 2: as 1, and the compiled code must leave
+ * the block (an exception, or special flags). All 68k registers are in
+ * memory. */
+uae_u32 REGPARAM3 fpp_jit_arith(uae_u32 opext, uae_u64 value, uae_u8 *pc_p, uae_u32 pc)
+{
+	const uae_u16 opcode = opext >> 16;
+	const uae_u16 extra = opext;
+	if ((regs.fpcr & 0xff00) || regs.fp_exp_pend || regs.fp_unimp_pend || if_no_fpu())
+		return fpp_jit_arith_slow(opcode, pc_p, pc); // exceptions possible: as the interpreter does
+	fpdata src, dst;
+	const int reg = (extra >> 7) & 7;
+	regs.fpu_state = 1;
+	regs.fp_exception = false;
+	fpsr_clear_status();
+	if (currprefs.fpu_model == 68040 || currprefs.fpu_model == 68060)
+		regs.fpiar = pc;
+	const fpdata *srcp = &src;
+	if (!(extra & 0x4000)) {
+		srcp = &regs.fp[(extra >> 10) & 7];
+	} else {
+		const uae_u32 v = ((opcode >> 3) & 7) == 0 ? m68k_dreg(regs, opcode & 7) : (uae_u32)value;
+		switch ((extra >> 10) & 7) {
+		case 0:
+			fpset(&src, (uae_s32)v);
+			break;
+		case 1:
+			fpp_to_single(&src, v);
+			break;
+		case 4:
+			fpset(&src, (uae_s16)v);
+			break;
+		case 6:
+			fpset(&src, (uae_s8)v);
+			break;
+		case 5:
+			fpp_to_double(&src, (uae_u32)(value >> 32), (uae_u32)value);
+			break;
+		default: { // 2: .X from memory
+			const uaecptr ad = (uaecptr)value;
+			fpp_to_exten(&src, x_cp_get_long(ad), x_cp_get_long(ad + 4), x_cp_get_long(ad + 8));
+			break;
+		}
+		}
+	}
+	// the softfloat cores (the exact core): the common instructions in place
+	if (fpu_softfloat_core() && fp_exact_fast_arith(&regs.fp[reg], srcp, extra))
+		return 0;
+	if (srcp != &src)
+		src = *srcp;
+	normalize_or_fault_if_no_denormal_support(opcode, extra, 0, false, pc, &src);
+	dst = regs.fp[reg];
+	if (fp_is_dyadic(extra))
+		normalize_or_fault_if_no_denormal_support_dst(opcode, extra, 0, false, pc, &dst, &src);
+	maybe_set_fpiar(pc);
+	if (fp_arithmetic(&src, &dst, extra))
+		regs.fp[reg] = dst;
+	return 0;
+}
+#endif
+
+void REGPARAM3 fpuop_arithmetic_jit(uae_u32 instruction, uaecptr ea)
+{
+	const uae_u16 opcode = instruction >> 16;
+	const uae_u16 extra = instruction;
+	m68k_setpc_j(regs.pc);
+	regs.fpu_state = 1;
+	regs.fp_exception = false;
+	fpu_mmu_fixup = false;
+	if (!fpuop_arith_regmem_direct(opcode, extra, &ea))
+		fpuop_arithmetic2(opcode, extra, &ea);
+	if (fpu_mmu_fixup)
+		mmufixup[0].reg = -1;
+	// The emitted predicates need an x87-representable CC surrogate, not
+	// Motorola extended infinity/unnormal encodings from the raw registers.
+	if (!regs.fp_exception)
+		fpp_set_fpsr(regs.fpsr);
 }
 
 static void get_features(void)
@@ -3661,34 +4825,36 @@ void fpu_modechange(void)
 {
 	uae_u32 temp_ext[8][3];
 
-	if (currprefs.fpu_mode == changed_prefs.fpu_mode)
-		return;
 	currprefs.fpu_mode = changed_prefs.fpu_mode;
+	// also a JIT setting can change what Automatic picks
+	if (fpu_core_wanted() == fpu_core_active)
+		return;
 
+#ifdef JIT
+	// Compiled code is for the old core: host FPU instructions on host
+	// values in regs.fp, or calls into the exact core on 80-bit ones. Throw
+	// it away (a cache state change flushes hard; set_cpu_caches() restores
+	// the state from the CACR).
+	if (currprefs.cachesize)
+		set_cache_state(0);
+#endif
 	set_cpu_caches(true);
+	// the condition codes as the old core keeps them (the host core with the
+	// JIT FPU computes them from regs.fp_result when read)
+	regs.fpsr = fpp_get_fpsr();
 	for (int i = 0; i < 8; i++) {
 		fpp_from_exten_fmovem(&regs.fp[i], &temp_ext[i][0], &temp_ext[i][1], &temp_ext[i][2]);
 	}
-	if (currprefs.fpu_mode > 0) {
-#ifdef WITH_SOFTFLOAT
-		fp_init_softfloat(currprefs.fpu_model);
-#endif
-#ifdef MSVC_LONG_DOUBLE
-		use_long_double = false;
-	} else if (currprefs.fpu_mode < 0) {
-		use_long_double = true;
-		fp_init_native_80();
-#endif
-	} else {
-#ifdef MSVC_LONG_DOUBLE
-		use_long_double = false;
-#endif
-		fp_init_native();
-	}
+	fpu_select_core();
 	get_features();
+	// the new core starts with its own rounding mode and precision (its
+	// defaults, or what it had before): the guest's FPCR applies to it too
+	fpp_set_fpcr(regs.fpcr);
 	for (int i = 0; i < 8; i++) {
 		fpp_to_exten_fmovem(&regs.fp[i], temp_ext[i][0], temp_ext[i][1], temp_ext[i][2]);
 	}
+	// regs.fp_result is the old core's: the FPSR holds the condition codes
+	fpu_fpsr_cc_written = true;
 }
 
 #endif
@@ -3713,45 +4879,29 @@ void fpu_reset (void)
 {
 #ifndef CPU_TESTER
 	currprefs.fpu_mode = changed_prefs.fpu_mode;
-	if (currprefs.fpu_mode > 0) {
-#ifdef WITH_SOFTFLOAT
-		fp_init_softfloat(currprefs.fpu_model);
+	fpu_select_core();
+#ifdef JIT
+	fp_jit_stats(); // reads AMIBERRY_JIT_FPU_STATS once
 #endif
-#ifdef MSVC_LONG_DOUBLE
-		use_long_double = false;
-	} else if (currprefs.fpu_mode < 0) {
-		use_long_double = true;
-		if (!fp_init_native_80()) {
-			use_long_double = false;
-			fp_init_softfloat(currprefs.fpu_model);
-		}
-#endif
-	} else {
-#ifdef MSVC_LONG_DOUBLE
-		use_long_double = false;
-#endif
-		fp_init_native();
-	}
 
-#if defined(CPU_i386) || defined(CPU_x86_64)
+#if defined(CPU_x86_64)
 #ifndef __MACH__
 #ifndef __ANDROID__
 	init_fpucw_x87();
 #endif
 #endif
 
-#ifdef MSVC_LONG_DOUBLE
-	init_fpucw_x87_80();
-#endif
 #endif
 #else
 	fp_init_softfloat(currprefs.fpu_model);
-	use_long_double = false;
 #endif
 
 	regs.fpu_exp_state = 0;
 	regs.fp_unimp_pend = 0;
 	regs.fp_ea_set = false;
+#ifndef CPU_TESTER
+	fpu_busy_until = 0;
+#endif
 	get_features();
 	fpp_set_fpcr (0);
 	fpp_set_fpsr (0);
@@ -3787,6 +4937,7 @@ uae_u8 *restore_fpu (uae_u8 *src)
 		fpp_to_exten_fmovem(&regs.fp[i], w1, w2, w3);
 	}
 	regs.fpcr = restore_u32 ();
+	fpu_jit_fpcr_changed();
 	regs.fpsr = restore_u32 ();
 	regs.fpiar = restore_u32 ();
 	regs.fp_ea_set = (flags & 0x00000001) != 0;
@@ -3798,6 +4949,11 @@ uae_u8 *restore_fpu (uae_u8 *src)
 	if (flags & 0x20000000) {
 		uae_u32 v = restore_u32();
 		regs.fpu_state = (v >> 0) & 15;
+#if defined(JIT) && defined(CPU_x86_64)
+		fpu_jit_x87_dirty = 0;
+#elif defined(JIT) && defined(CPU_AARCH64)
+		regs.fpu_jit_host_fpsr = 0;
+#endif
 		regs.fpu_exp_state = (v >> 4) & 15;
 		regs.fp_unimp_pend = (v >> 8) & 15;
 		regs.fp_exp_pend = (v >> 16) & 0xff;
@@ -3860,14 +5016,30 @@ uae_u8 *save_fpu(size_t *len, uae_u8 *dstptr)
 		save_u32 (w2);
 		save_u32 (w3);
 	}
+#if defined(JIT) && defined(CPU_x86_64)
+	// the x87 belongs to the thread that runs the compiled code; a parked CPU
+	// thread has merged it already (fpu_jit_x87_thread_sync())
+	if (!cpu_threaded_run || cpu_thread_is_worker())
+		fpu_jit_x87_thread_sync();
+#endif
 	save_u32 (regs.fpcr);
+#if defined(JIT) && defined(CPU_AARCH64)
+	// with the exceptions compiled code collected, without merging them here
+	save_u32 (regs.fpsr | fpu_jit_host_accrued());
+#else
 	save_u32 (regs.fpsr);
+#endif
 	save_u32 (regs.fpiar);
 
 	save_u32 (-1);
 	save_u32 (1);
 
 	v = regs.fpu_state;
+#if defined(JIT) && defined(CPU_x86_64)
+	// set by compiled code whose x87 status the main thread cannot read
+	if (fpu_jit_x87_dirty)
+		v = 1;
+#endif
 	v |= regs.fpu_exp_state << 4;
 	v |= regs.fp_unimp_pend << 8;
 	v |= regs.fp_exp_pend << 16;

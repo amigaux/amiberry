@@ -4,15 +4,51 @@ if(POLICY CMP0177)
     cmake_policy(SET CMP0177 NEW) # Normalize install() DESTINATION paths
 endif()
 
+# Prevent in-tree builds before project() can create a cache in the source tree.
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_CURRENT_BINARY_DIR)
+    message(FATAL_ERROR "In-tree builds are not supported. Use a separate build directory.")
+endif()
+
 # Before project(), which otherwise creates it empty
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON CACHE BOOL "Export compile_commands.json")
+# Deployment target: must be set before project() so it is part of the
+# initial compiler flags of every target, including the dependencies built
+# from source (SDL3, SDL3_image, libpng, FLAC); setting it later no longer
+# changes -m*-version-min. iOS defaults to 16.0, or 17.0 with the native
+# UI, which targets the oldest systems with Swift Observation (iOS 17.0 /
+# macOS 14.0). macOS without the native UI keeps the platform default.
+option(AMIBERRY_NATIVE_APPLE_UI "Build the native Apple UI layer (Swift) into the app; macOS and iOS only" OFF)
+option(AMIBERRY_NATIVE_WINDOWS_UI "Build the native Windows 11 UI (WinUI 3); Windows only" OFF)
+# The built-in ImGui GUI and its overlays (the on-screen keyboard, the
+# overlay frame): the native Apple and Windows apps have their own, and the
+# Android app's launcher, menus, dialogs and on-screen keyboard replace it
+# there; other builds keep it.
+option(AMIBERRY_NO_IMGUI "Build without the built-in ImGui GUI; the platform's own UI takes its place" OFF)
+if(AMIBERRY_NATIVE_APPLE_UI OR AMIBERRY_NATIVE_WINDOWS_UI OR AMIBERRY_NO_IMGUI)
+    set(AMIBERRY_IMGUI OFF)
+else()
+    set(AMIBERRY_IMGUI ON)
+endif()
+if(NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
+    if(DEFINED CMAKE_SYSTEM_NAME AND CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        if(AMIBERRY_NATIVE_APPLE_UI)
+            set(CMAKE_OSX_DEPLOYMENT_TARGET "17.0")
+        else()
+            set(CMAKE_OSX_DEPLOYMENT_TARGET "16.0")
+        endif()
+    elseif(AMIBERRY_NATIVE_APPLE_UI)
+        set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0")
+    endif()
+endif()
 
 project(amiberry
-    VERSION 8.4.2
+    VERSION 8.6.0
     LANGUAGES C CXX
     DESCRIPTION "Optimized Amiga emulator for various platforms"
     HOMEPAGE_URL "https://amiberry.com"
 )
+
+include(cmake/HostArchitecture.cmake)
 
 # Enforce C++17 explicitly across all toolchains
 set(CMAKE_CXX_STANDARD 17)
@@ -21,11 +57,6 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON CACHE BOOL "Enable PIC for all targets")
-
-# Prevent in-tree builds
-if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_CURRENT_BINARY_DIR)
-    message(FATAL_ERROR "In-tree builds are not supported. Use a separate build directory.")
-endif()
 
 # Set CMake module path
 set(CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR}/cmake ${CMAKE_MODULE_PATH})
@@ -38,7 +69,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
 endif()
 
 # Feature options
-option(USE_PCEM          "Use PCem for hardware emulation (no support for RISC-V)" ON)
+option(USE_86BOX        "Use 86Box for x86 bridgeboard and RTG hardware emulation" ON)
 option(USE_PPC "Enable PowerPC accelerator board support" ON)
 option(USE_QEMU_PPC "Enable QEMU-UAE PowerPC plugin support" ON)
 option(USE_LIBSERIALPORT "Use LibSerialPort for serial port emulation" ON)
@@ -49,22 +80,25 @@ option(USE_MPG123        "Use mpg123 for MP3 decoding" ON)
 option(USE_VIDEOGRAB     "Use SDL3 genlock video and camera input" ON)
 option(USE_FFMPEG        "Use FFmpeg 5.1+ media decoding" ON)
 option(USE_WEBP          "Use libwebp for still and animated WebP decoding" ON)
+cmake_dependent_option(USE_ZZ9000_CRYPTO "Enable ZZ9000 SDK crypto offload when OpenSSL 3 is available" ON "NOT ANDROID;NOT IOS;NOT MACOS_APP_STORE" OFF)
 option(USE_UAENET_PCAP   "Use libpcap for uaenet (Linux/macOS)" ON)
 option(USE_UAENET_TAP    "Use TAP backend for uaenet (Linux only)" ON)
 option(USE_ZSTD 	     "Use Zstandard for CHD compressed disk images" ON)
 option(USE_GPIOD         "Use GPIOD to control GPIO LEDs" OFF)
-option(USE_DBUS          "Use DBus to control the emulator" OFF)
 option(USE_OPENGL        "Use OpenGL for rendering" ON)
 cmake_dependent_option(USE_GLES "Use OpenGL ES instead of desktop OpenGL (for embedded Linux without GLX)" OFF "USE_OPENGL" OFF)
 option(USE_VULKAN        "Use Vulkan for rendering (experimental, mutually exclusive with USE_OPENGL)" OFF)
 option(USE_IPC_SOCKET    "Use a local socket for IPC control (Unix socket; named pipe on Windows)" ON)
-option(USE_JIT           "Enable 68K JIT recompiler (x86_64 and AArch64)" ON)
 option(WITH_LTO          "Enable Link Time Optimization" OFF)
 option(WITH_PGO_GENERATE "Generate profile data for Profile-Guided Optimization" OFF)
 option(WITH_PGO_USE      "Use profile data for Profile-Guided Optimization" OFF)
 option(WITH_OPTIMIZE     "Enable native CPU optimizations" OFF)
+option(WITH_STRIP        "Strip symbols from the Release binary" ON)
 option(BUNDLE_SDL        "Bundle SDL3 shared libraries into the package (for distros without SDL3)" OFF)
 option(BUILD_CPUTEST_GEN "Build the UAE 680x0 CPU tester corpus generator (host tool, not part of Amiberry)" OFF)
+
+# Deployment target applied to the app target under the Xcode generator.
+set(AMIBERRY_IOS_DEPLOYMENT_TARGET "${CMAKE_OSX_DEPLOYMENT_TARGET}")
 set(PGO_PROFILE_DIR "" CACHE PATH "Directory containing Profile-Guided Optimization data")
 set(QEMU_UAE_PLUGIN "" CACHE FILEPATH "Path to a prebuilt qemu-uae plugin artifact to bundle")
 set(QEMU_UAE_PLUGIN_DIR "" CACHE PATH "Directory containing the QEMU-UAE plugin artifact and any sidecar runtime files")
@@ -72,73 +106,14 @@ if(NOT QEMU_UAE_PLUGIN_DIR AND DEFINED ENV{QEMU_UAE_PLUGIN_DIR})
     set(QEMU_UAE_PLUGIN_DIR "$ENV{QEMU_UAE_PLUGIN_DIR}" CACHE PATH "Directory containing the QEMU-UAE plugin artifact and any sidecar runtime files" FORCE)
 endif()
 
-# Vulkan and OpenGL are mutually exclusive rendering backends.
-if(USE_VULKAN AND USE_OPENGL)
-    message(WARNING "USE_VULKAN and USE_OPENGL are mutually exclusive. Disabling USE_OPENGL.")
-    set(USE_OPENGL OFF CACHE BOOL "Use OpenGL for rendering" FORCE)
+# PCem was replaced by 86Box: warn about the removed option instead of
+# silently aliasing it to the new one.
+if(DEFINED USE_PCEM)
+    message(WARNING "USE_PCEM was removed: Amiberry uses 86Box for the x86 bridgeboards and RTG boards now. Set USE_86BOX instead; this USE_PCEM value is ignored.")
 endif()
 
-# Automatically disable PCem on architectures without a PCem backend
-string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" ARCH_LOWER)
-if(ARCH_LOWER MATCHES "riscv|loongarch")
-    if(USE_PCEM)
-        message(STATUS "Detected ${CMAKE_SYSTEM_PROCESSOR} architecture. Disabling USE_PCEM (no backend available).")
-    endif()
-    set(USE_PCEM OFF CACHE BOOL "Use PCem for hardware emulation (no backend for this architecture)" FORCE)
-endif()
-
-# Platform-specific feature gating
-if(ANDROID)
-    set(USE_VIDEOGRAB OFF CACHE BOOL "Genlock video input is not supported on Android yet" FORCE)
-    set(USE_FFMPEG OFF CACHE BOOL "FFmpeg media decoding is not supported on Android yet" FORCE)
-    set(USE_WEBP OFF CACHE BOOL "WebP media decoding is not supported on Android yet" FORCE)
-    set(USE_UAENET_PCAP OFF CACHE BOOL "Use libpcap for uaenet (Linux/macOS)" FORCE)
-    set(USE_UAENET_TAP OFF CACHE BOOL "TAP backend not supported on Android" FORCE)
-    set(USE_DBUS OFF CACHE BOOL "Use DBus to control the emulator" FORCE)
-    set(USE_IPC_SOCKET OFF CACHE BOOL "Use Unix socket for IPC control" FORCE)
-    set(USE_GPIOD OFF CACHE BOOL "Use GPIOD to control GPIO LEDs" FORCE)
-    set(USE_LIBMPEG2 OFF CACHE BOOL "Use LibMPEG2 for CD32 FMV support" FORCE)
-    set(USE_MPG123 OFF CACHE BOOL "Disable mpg123 on Android" FORCE)
-    set(USE_PPC OFF CACHE BOOL "PPC accelerator support requires the QEMU-UAE plugin on Android" FORCE)
-    set(USE_QEMU_PPC OFF CACHE BOOL "QEMU-UAE PPC plugin loading is not supported on Android yet" FORCE)
-    # Android 15+ (API 35) requires 16KB page size alignment for Play Store
-    add_link_options("-Wl,-z,max-page-size=16384")
-elseif(IOS)
-    set(USE_VIDEOGRAB OFF CACHE BOOL "Genlock video input is not supported on iOS yet" FORCE)
-    set(USE_FFMPEG OFF CACHE BOOL "FFmpeg media decoding is not supported on iOS yet" FORCE)
-    set(USE_WEBP OFF CACHE BOOL "WebP media decoding is not supported on iOS yet" FORCE)
-    set(USE_UAENET_PCAP OFF CACHE BOOL "pcap not available on iOS" FORCE)
-    set(USE_UAENET_TAP OFF CACHE BOOL "TAP backend not available on iOS" FORCE)
-    set(USE_DBUS OFF CACHE BOOL "DBus not available on iOS" FORCE)
-    set(USE_IPC_SOCKET OFF CACHE BOOL "IPC socket not available on iOS" FORCE)
-    set(USE_GPIOD OFF CACHE BOOL "GPIO not available on iOS" FORCE)
-    set(USE_LIBSERIALPORT OFF CACHE BOOL "Serial port not available on iOS" FORCE)
-    set(USE_PCEM OFF CACHE BOOL "PCem x86 emulation not available on iOS" FORCE)
-    set(USE_PPC OFF CACHE BOOL "PPC accelerator support is not available on iOS yet" FORCE)
-    set(USE_QEMU_PPC OFF CACHE BOOL "Dynamic QEMU-UAE PPC plugins are not available on iOS" FORCE)
-    set(USE_LIBMPEG2 OFF CACHE BOOL "LibMPEG2 not available on iOS" FORCE)
-    set(USE_VULKAN OFF CACHE BOOL "Vulkan not available on iOS (use Metal via SDL)" FORCE)
-    set(USE_PORTMIDI OFF CACHE BOOL "PortMidi not available on iOS" FORCE)
-    set(USE_LIBENET OFF CACHE BOOL "LibENET not available on iOS" FORCE)
-    set(USE_ZSTD OFF CACHE BOOL "ZSTD not available on iOS (for now)" FORCE)
-    set(USE_OPENGL ON CACHE BOOL "Use OpenGL ES for rendering on iOS" FORCE)
-    set(USE_GLES ON CACHE BOOL "Force OpenGL ES on iOS" FORCE)
-    message(STATUS "iOS build enabled: sandbox features disabled")
-elseif(WIN32)
-    set(USE_GPIOD OFF CACHE BOOL "GPIO not available on Windows" FORCE)
-    set(USE_DBUS OFF CACHE BOOL "DBus not available on Windows" FORCE)
-    set(USE_UAENET_PCAP OFF CACHE BOOL "Disable pcap on Windows initially" FORCE)
-    set(USE_LIBMPEG2 OFF CACHE BOOL "LibMPEG2 not available in vcpkg" FORCE)
-    set(USE_LIBSERIALPORT OFF CACHE BOOL "LibSerialPort not available in vcpkg for MinGW" FORCE)
-    set(USE_PORTMIDI OFF CACHE BOOL "PortMidi not available in vcpkg for MinGW" FORCE)
-
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
-        set(USE_MPG123 OFF CACHE BOOL "mpg123 vcpkg port broken on Windows ARM64 mingw" FORCE)
-        message(STATUS "Windows ARM64 detected: mpg123 disabled")
-    endif()
-elseif(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    set(USE_UAENET_TAP OFF CACHE BOOL "TAP backend only available on Linux" FORCE)
-endif()
+# Resolve platform restrictions before dependent options and validation.
+include(cmake/PlatformFeatures.cmake)
 
 if(QEMU_UAE_PLUGIN)
     if(NOT USE_PPC OR NOT USE_QEMU_PPC)
@@ -159,8 +134,8 @@ if(QEMU_UAE_PLUGIN)
     message(STATUS "Bundling QEMU-UAE PPC plugin: ${QEMU_UAE_PLUGIN}")
 endif()
 
-# macOS helpers use Objective-C++ for Cocoa window activation.
-if(CMAKE_SYSTEM_NAME MATCHES "Darwin" AND NOT IOS)
+# macOS and iOS helpers use Objective-C++ (Cocoa windows, NSURLSession).
+if(APPLE)
     enable_language(OBJCXX)
 endif()
 
@@ -172,7 +147,35 @@ if(MACOS_APP_STORE)
     add_compile_definitions(MACOS_APP_STORE)
     set(USE_LIBSERIALPORT OFF CACHE BOOL "Serial port not available in App Store sandbox" FORCE)
     set(USE_IPC_SOCKET OFF CACHE BOOL "IPC socket not available in App Store sandbox" FORCE)
-    message(STATUS "Mac App Store build enabled: sandbox entitlements, serial/IPC disabled")
+    # FFmpeg brings its own OpenSSL, which the App Store's export compliance
+    # counts as non-exempt encryption; the store build goes without genlock
+    # video files and the ZZ9000 SDK's media codecs.
+    set(USE_FFMPEG OFF CACHE BOOL "FFmpeg is left out of Mac App Store builds" FORCE)
+    # Only the system's encryption is left (curl's HTTPS): exempt.
+    set(AMIBERRY_MACOS_STORE_PLIST_KEYS "<key>ITSAppUsesNonExemptEncryption</key>
+        <false/>")
+    message(STATUS "Mac App Store build enabled: sandbox entitlements, serial/IPC/FFmpeg disabled")
+endif()
+
+# Mac App Store builds: the third-party libraries are built from source for
+# the app's deployment target and linked statically, as on iOS. Homebrew
+# builds its libraries for the build machine's macOS, and the newest of them
+# sets the app's real minimum. Only the store build's feature set (no
+# serial port or FFmpeg) is covered; OFF bundles Homebrew's as before.
+cmake_dependent_option(MACOS_DEPS_FROM_SOURCE "Build the Mac App Store build's third-party libraries from source and link them statically" ON "MACOS_APP_STORE" OFF)
+if(MACOS_DEPS_FROM_SOURCE)
+    # The fetched libraries are static, so there is nothing to bundle.
+    # CAPSImage and floppybridge stay plugins: they ask for SHARED.
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "Static third-party libraries" FORCE)
+    # Keep Homebrew and MacPorts out of every find_* call, so no library or
+    # header from them reaches the build; the rest comes from the SDK.
+    # pkg-config hints would lead straight back to them, so it finds nothing.
+    list(APPEND CMAKE_IGNORE_PREFIX_PATH /opt/homebrew /opt/local /usr/local)
+    set(ENV{PKG_CONFIG_LIBDIR} "${CMAKE_BINARY_DIR}/no-pkg-config")
+    unset(ENV{PKG_CONFIG_PATH})
+    # SDL3 and SDL_image have Objective-C sources (Cocoa, ImageIO).
+    enable_language(OBJC)
+    message(STATUS "macOS third-party libraries are built from source for macOS ${CMAKE_OSX_DEPLOYMENT_TARGET}")
 endif()
 
 # Pre-release version suffix
@@ -184,9 +187,20 @@ endif()
 
 # Project identity & metadata
 set(AMIBERRY_DISPLAY_NAME "Amiberry")
-set(PROJECT_COMPANY_NAME "BlitterStudio")
-set(PROJECT_COMPANY_NAMESPACE "com.blitterstudio")
 file(WRITE "${CMAKE_BINARY_DIR}/amiberry-product-version.txt" "${AMIBERRY_PRODUCT_VERSION}\n")
+
+# Which catalogue distribution the Apple licences screen shows. The source
+# offer itself is generated at build time by cmake/SourceOffer.cmake, so it
+# always names the revision this binary was actually built from.
+if(IOS)
+    set(AMIBERRY_DISTRIBUTION "ios")
+elseif(MACOS_APP_STORE)
+    set(AMIBERRY_DISTRIBUTION "macos-store")
+elseif(APPLE)
+    set(AMIBERRY_DISTRIBUTION "macos")
+else()
+    set(AMIBERRY_DISTRIBUTION "other")
+endif()
 
 # FreeBSD-specific paths and libraries
 if(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
@@ -195,13 +209,26 @@ if(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
 endif()
 
 # Install system and packaging
+# Haiku packages install into /boot/system using the platform's own
+# hierarchy: data files under data/, documentation under documentation/,
+# man pages under documentation/man (GNUInstallDirs would otherwise use
+# the GNU share/ layout everywhere). Seed the cache before the include so
+# GNUInstallDirs adopts these instead of its GNU defaults.
+if (CMAKE_SYSTEM_NAME STREQUAL "Haiku")
+    set(CMAKE_INSTALL_DATADIR "data" CACHE PATH "Object read-only architecture-independent data")
+    set(CMAKE_INSTALL_DOCDIR "documentation/packages/${PROJECT_NAME}" CACHE PATH "Documentation root")
+    set(CMAKE_INSTALL_MANDIR "documentation/man" CACHE PATH "Man documentation root")
+elseif(WIN32)
+    # Must be set before GNUInstallDirs computes the corresponding FULL paths.
+    # Existing build trees may still have GNUInstallDirs' old bin/lib defaults.
+    if(NOT DEFINED CMAKE_INSTALL_BINDIR OR CMAKE_INSTALL_BINDIR STREQUAL "bin")
+        set(CMAKE_INSTALL_BINDIR "." CACHE PATH "Executable installation directory" FORCE)
+    endif()
+    if(NOT DEFINED CMAKE_INSTALL_LIBDIR OR CMAKE_INSTALL_LIBDIR STREQUAL "lib")
+        set(CMAKE_INSTALL_LIBDIR "." CACHE PATH "Library installation directory" FORCE)
+    endif()
+endif ()
 include(GNUInstallDirs)
-if (WIN32)
-    # Windows apps conventionally live directly under their install folder,
-    # not in a Unix-style bin/ subdirectory.
-    set(CMAKE_INSTALL_BINDIR ".")
-    set(CMAKE_INSTALL_LIBDIR ".")
-endif()
 set(AMIBERRY_PACKAGE_METADATA_EXCLUDES
     PATTERN ".DS_Store" EXCLUDE
     PATTERN "._*" EXCLUDE
@@ -219,10 +246,20 @@ include(cmake/Dependencies.cmake)
 # Optional host tool, OFF by default: the 680x0 CPU tester corpus generator.
 # Needs SDL3/ZLIB, so it goes after dependency discovery.
 include(cmake/CpuTestGen.cmake)
+# Native Apple UI layer (Swift). Included after dependency discovery so the
+# Swift static library links into the fully-populated amiberry target.
+if(AMIBERRY_NATIVE_APPLE_UI)
+    include(cmake/AppleNativeUI.cmake)
+endif()
+
+# WinUI runs as a sibling process; publish it beside the core executable.
+if(AMIBERRY_NATIVE_WINDOWS_UI)
+    include(cmake/WindowsNativeUI.cmake)
+endif()
 
 # Install rules may need dependency targets, such as SDL3 and SDL3_image,
 # so include them after dependency discovery.
-if (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD" OR CMAKE_SYSTEM_NAME STREQUAL "Haiku")
     include(cmake/linux/install.cmake)
 elseif (IOS)
     include(cmake/ios/install.cmake)

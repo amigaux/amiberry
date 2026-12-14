@@ -386,7 +386,6 @@ int fork_exec(struct socket *so, char *ex, int do_pty)
 			setsockopt(so->s,SOL_SOCKET,SO_REUSEADDR,(char *)&opt,sizeof(int));
 			opt = 1;
 			setsockopt(so->s,SOL_SOCKET,SO_OOBINLINE,(char *)&opt,sizeof(int));
-			so_nosigpipe(so->s);
 		}
 		fd_nonblock(so->s);
 		

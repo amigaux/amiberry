@@ -16,8 +16,6 @@
 #include "amiberry_update.h"
 #include "amiberry_update_asset_policy.h"
 #include "amiberry_curl.h"
-#include "options.h"
-#include "threaddep/thread.h"
 
 #ifdef AMIBERRY_HAS_CURL
 #include <curl/curl.h>
@@ -261,11 +259,31 @@ struct DownloadContext {
 	std::atomic<bool>* cancel_flag = nullptr;
 };
 
-static std::thread s_update_thread;
+// The shared state is declared before the thread holder so it is destroyed
+// after it: statics are destroyed in reverse declaration order, and the
+// holder's destructor joins the thread, which must still find every shared
+// object alive.
 static std::mutex s_update_mutex;
 static std::atomic<bool> s_update_running{false};
 static std::atomic<bool> s_update_cancel{false};
 static UpdateInfo s_update_result;
+
+// A plain std::thread would call std::terminate() at exit when the process
+// ends while a check is still running (for example when graphics
+// initialization fails and main() returns without uae_quit(), so nothing
+// joins it). Cancelling and joining is safe here: curl's progress callback
+// checks s_update_cancel, so a transfer in flight stops on its own. If the
+// thread was never started or already joined, there is nothing to do.
+static struct UpdateThread {
+	std::thread thread;
+	~UpdateThread()
+	{
+		if (thread.joinable()) {
+			s_update_cancel.store(true);
+			thread.join();
+		}
+	}
+} s_update_thread;
 
 #ifdef _WIN32
 static std::string s_windows_restart_script;
@@ -342,8 +360,6 @@ static linux_release_arch get_linux_release_arch()
 {
 #if defined(__aarch64__) || defined(CPU_AARCH64)
 	return linux_release_arch::aarch64;
-#elif defined(__arm__) || defined(CPU_arm)
-	return linux_release_arch::armhf;
 #else
 	return linux_release_arch::x86_64;
 #endif
@@ -482,7 +498,9 @@ static bool http_get(const std::string& url, std::string& response_body, long& h
 }
 #endif // AMIBERRY_HAS_CURL
 
-static bool parse_release_json(const nlohmann::json& rel, UpdateInfo& out)
+// cancel_flag stops the SHA256SUMS request too, so cancelling the update
+// check (or exiting) never waits for that transfer to time out.
+static bool parse_release_json(const nlohmann::json& rel, UpdateInfo& out, std::atomic<bool>* cancel_flag)
 {
 	if (!rel.is_object()) {
 		return false;
@@ -584,8 +602,9 @@ static bool parse_release_json(const nlohmann::json& rel, UpdateInfo& out)
 		std::string sums_body;
 		long sums_code = 0;
 #ifdef AMIBERRY_HAS_CURL
-		if (http_get(sha256_url, sums_body, sums_code, nullptr) && sums_code >= 200 && sums_code < 300) {
+		if (http_get(sha256_url, sums_body, sums_code, cancel_flag) && sums_code >= 200 && sums_code < 300) {
 #else
+		(void)cancel_flag;
 		if (false) {
 #endif
 			out.sha256_expected = find_release_asset_sha256(sums_body, out.asset_name);
@@ -623,7 +642,7 @@ static bool read_release(UpdateChannel channel, UpdateInfo& out, std::atomic<boo
 	}
 
 	if (channel == UpdateChannel::Stable) {
-		if (!parse_release_json(doc, out)) {
+		if (!parse_release_json(doc, out, cancel_flag)) {
 			out.error_message = "GitHub latest release payload missing fields";
 			return false;
 		}
@@ -642,7 +661,7 @@ static bool read_release(UpdateChannel channel, UpdateInfo& out, std::atomic<boo
 		if (rel.contains("draft") && rel["draft"].is_boolean() && rel["draft"].get<bool>()) {
 			continue;
 		}
-		if (parse_release_json(rel, out)) {
+		if (parse_release_json(rel, out, cancel_flag)) {
 			return true;
 		}
 	}
@@ -695,6 +714,9 @@ UpdateMethod get_update_method()
 	return UpdateMethod::NOTIFY_ONLY;
 #elif defined(_WIN32)
 	return UpdateMethod::SELF_UPDATE;
+#elif defined(MACOS_APP_STORE)
+	// The App Store updates the app; an app updating itself is refused.
+	return UpdateMethod::DISABLED;
 #elif defined(AMIBERRY_MACOS)
 	return UpdateMethod::SELF_UPDATE;
 #else
@@ -1404,11 +1426,11 @@ void start_async_update_check(UpdateChannel channel)
 	s_update_running.store(true);
 	s_update_cancel.store(false);
 
-	if (s_update_thread.joinable()) {
-		s_update_thread.join();
+	if (s_update_thread.thread.joinable()) {
+		s_update_thread.thread.join();
 	}
 
-	s_update_thread = std::thread([channel]() {
+	s_update_thread.thread = std::thread([channel]() {
 		UpdateInfo result = check_for_updates(channel);
 		{
 			std::lock_guard<std::mutex> lock(s_update_mutex);
@@ -1425,18 +1447,27 @@ bool is_update_check_running()
 
 UpdateInfo get_async_update_result()
 {
-	if (s_update_thread.joinable() && !s_update_running.load()) {
-		s_update_thread.join();
+	if (s_update_thread.thread.joinable() && !s_update_running.load()) {
+		s_update_thread.thread.join();
 	}
 	std::lock_guard<std::mutex> lock(s_update_mutex);
 	return s_update_result;
 }
 
-void cancel_async_update_check()
+void cancel_async_update_check(bool wait_for_finish)
 {
 	s_update_cancel.store(true);
-	if (s_update_thread.joinable()) {
-		s_update_thread.join();
+	if (!wait_for_finish) {
+		// A restart does not need the check's result. The cancel flag
+		// aborts the transfer, but phases that never call the progress
+		// callback (DNS resolution) cannot be interrupted, so joining could
+		// block the restart on the network until the HTTP timeout. The
+		// thread stays owned and running: a later start_async_update_check()
+		// joins it once it is done, and a quit (or exit) joins it.
+		return;
+	}
+	if (s_update_thread.thread.joinable()) {
+		s_update_thread.thread.join();
 	}
 	s_update_running.store(false);
 }

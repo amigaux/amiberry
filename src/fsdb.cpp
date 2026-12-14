@@ -32,10 +32,10 @@
 
 TCHAR *nname_begin (TCHAR *nname)
 {
-	TCHAR *p = _tcsrchr (nname, FSDB_DIR_SEPARATOR);
-	if (p)
-		return p + 1;
-	return nname;
+	TCHAR *p = nname + uaetcslen (nname);
+	while (p != nname && !nname_is_separator (p[-1]))
+		--p;
+	return p;
 }
 
 #if !defined(_WIN32) || defined(AMIBERRY)
@@ -75,7 +75,11 @@ static FILE *get_fsdb (a_inode *dir, const TCHAR *mode)
 	if (!dir->nname)
 		return NULL;
 	n = build_nname (dir->nname, FSDB_FILE);
+#ifdef AMIBERRY
+	f = my_fopen (n, mode);
+#else
 	f = uae_tfopen (n, mode);
+#endif
 	xfree (n);
 	return f;
 }
@@ -85,7 +89,11 @@ static void kill_fsdb (a_inode *dir)
 	if (!dir->nname)
 		return;
 	TCHAR *n = build_nname (dir->nname, FSDB_FILE);
+#ifdef AMIBERRY
+	my_remove (n);
+#else
 	_wunlink (n);
+#endif
 	xfree (n);
 }
 
@@ -121,7 +129,11 @@ void fsdb_clean_dir (a_inode *dir)
 	if (!dir->nname)
 		return;
 	n = build_nname (dir->nname, FSDB_FILE);
+#ifdef AMIBERRY
+	f = my_fopen (n, _T("r+b"));
+#else
 	f = uae_tfopen (n, _T("r+b"));
+#endif
 	if (f == 0) {
 		xfree (n);
 		return;
@@ -321,9 +333,14 @@ void fsdb_dir_writeback (a_inode *dir)
 			changes_needed = 1;
 	}
 	if (! entries_needed) {
-		kill_fsdb (dir);
-		TRACE ((_T("fsdb removed\n")));
-		return;
+		/* Cached children cover only part of the directory: the aino cache
+		 * is recycled under memory pressure and children are added lazily,
+		 * so records of uncached entries live only in this file.  Keep it
+		 * and let fsdb_clean_dir () prune records whose files are gone.  */
+		f = get_fsdb (dir, _T("rb"));
+		if (! f)
+			return;
+		fclose (f);
 	}
 
 	if (! changes_needed) {

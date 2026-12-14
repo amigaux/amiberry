@@ -14,8 +14,6 @@
 #include <cstring>
 #include <sstream>
 #include <system_error>
-#include <sys/types.h>
-#include <sys/stat.h>
 #include "sysdeps.h"
 #include "uae.h"
 #include "options.h"
@@ -27,11 +25,16 @@
 #include "xwin.h"
 #include "drawing.h"
 #include "midiemu.h"
-#include "registry.h"
 #include "zfile.h"
 #include "zarchive.h"
+#include "amiberry_whdload_icon.h"
 
 extern void set_last_active_config_from_media(const char* filename);
+extern void forget_loaded_config();
+#ifdef LIBRETRO
+// libretro.cpp: shows a message in the frontend (RETRO_ENVIRONMENT_SET_MESSAGE).
+extern void libretro_show_whdboot_message(const char* text);
+#endif
 extern std::string current_dir;
 
 // Use configs with 8MB Fast RAM, to make it likely
@@ -113,6 +116,26 @@ static int safe_stoi(const std::string& s, const int default_val = 0)
 {
 	try { return std::stoi(s); }
 	catch (...) { return default_val; }
+}
+
+// The Amiga sees a host file without the owner execute bit as not
+// executable, and Android and Windows copy the tools instead of linking
+// them (a symlink's own permissions allow execution). Tools that were
+// downloaded, seeded or copied in without the bit must still run.
+static void ensure_executable(const std::filesystem::path& path)
+{
+#ifndef _WIN32
+	std::error_code ec;
+	if (!std::filesystem::is_regular_file(path, ec))
+		return;
+	std::filesystem::permissions(path,
+		std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec | std::filesystem::perms::others_exec,
+		std::filesystem::perm_options::add, ec);
+	if (ec)
+		write_log("WHDBooter - Could not make %s executable: %s\n", path.string().c_str(), ec.message().c_str());
+#else
+	(void)path;
+#endif
 }
 
 static void create_link_or_copy(const std::filesystem::path& source, const std::filesystem::path& link_path, const char* name)
@@ -339,8 +362,10 @@ void symlink_roms(struct uae_prefs* prefs)
 	}
 	write_log("WHDBoot - using kickstarts from %s\n", kickstart_path.c_str());
 
-	// These are all the kickstart rom files found in skick346.lha
-	//   http://aminet.net/package/util/boot/skick346
+	// The kickstart images WHDLoad's kickstart emulation may want, linked
+	// under the names WHDLoad expects. The matching .RTB relocation files
+	// come from skick346.lha (http://aminet.net/package/util/boot/skick346)
+	// and are downloaded on demand.
 
 	make_rom_symlink("kick31034.A1000", 2, prefs);
 	make_rom_symlink("kick33180.A500", 5, prefs);
@@ -427,6 +452,9 @@ void cd_auto_prefs(uae_prefs* prefs, char* filepath)
 	TCHAR tmp[MAX_DPATH];
 
 	write_log("\nCD Autoload: %s  \n\n", filepath);
+	// The CD builds a new machine: the configuration loaded before must not
+	// keep naming it (title, save name, Reload) (#2719).
+	forget_loaded_config();
 	set_last_active_config_from_media(filepath);
 
 	conf_path = get_configuration_path();
@@ -1100,6 +1128,7 @@ game_hardware_options parse_settings_from_json(uae_prefs* prefs, const char* fil
 	whdload_prefs.slave_count = game.value("slave_count", 0);
 	whdload_prefs.slave_default = game.value("slave_default", "");
 	whdload_prefs.slave_libraries = game.value("slave_libraries", false);
+	whdload_prefs.exp_chip = game.value("exp_chip", false);
 
 	write_log("WHDBooter - Selected Slave: %s \n", whdload_prefs.slave_default.c_str());
 
@@ -1530,6 +1559,177 @@ static std::string selected_slave_sub_path()
 	return whdload_prefs.sub_path;
 }
 
+// The icons in the game drawer `drawer` of an archive or a directory.
+static std::vector<WhdloadIcon> read_drawer_icons(const char* filepath, const std::string& drawer)
+{
+	// Icons with pictures stay far below this; anything bigger is not one.
+	constexpr uae_s64 max_icon_size = 1024 * 1024;
+	const auto is_icon_name = [](const std::string& name) {
+		const auto lower_name = lowercase_string(name);
+		return lower_name.length() > 5 &&
+			lower_name.compare(lower_name.length() - 5, 5, ".info") == 0;
+	};
+
+	std::vector<WhdloadIcon> icons;
+	const auto add_icon = [&](const std::string& name, const std::vector<uae_u8>& data) {
+		std::vector<std::string> tooltypes;
+		if (whdload_icon_tooltypes(data.data(), data.size(), tooltypes))
+			icons.push_back({ name.substr(0, name.length() - 5), whdload_icon_args(tooltypes) });
+	};
+
+	std::error_code ec;
+	if (std::filesystem::is_directory(filepath, ec))
+	{
+		const std::filesystem::path dir = drawer.empty()
+			? std::filesystem::path(filepath)
+			: std::filesystem::path(filepath) / drawer;
+		std::filesystem::directory_iterator it(dir, ec);
+		const std::filesystem::directory_iterator end;
+		for (; !ec && it != end; it.increment(ec))
+		{
+			std::error_code entry_ec;
+			const auto name = it->path().filename().string();
+			if (!it->is_regular_file(entry_ec) || entry_ec || !is_icon_name(name))
+				continue;
+			const auto size = it->file_size(entry_ec);
+			if (entry_ec || size == 0 || size > static_cast<uintmax_t>(max_icon_size))
+				continue;
+			std::vector<uae_u8> data(static_cast<size_t>(size));
+			std::ifstream file(it->path(), std::ios::binary);
+			if (file.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size())))
+				add_icon(name, data);
+		}
+		return icons;
+	}
+
+	// Archive members are opened by their node's full name: a path built with
+	// '/' does not match a member on Windows, where the names use '\'.
+	std::lock_guard<std::recursive_mutex> archive_guard(zarchive_access_mutex);
+	struct zvolume* zv = zfile_fopen_archive(filepath);
+	if (!zv)
+		return icons;
+	struct znode* node = zv->root.child;
+	std::istringstream components(drawer);
+	std::string component;
+	while (node && std::getline(components, component, '/'))
+	{
+		while (node && !(node->name && strcmpi(node->name, component.c_str()) == 0 && node->child))
+			node = node->sibling;
+		node = node ? node->child : nullptr;
+	}
+	for (; node; node = node->sibling)
+	{
+		if (node->type != ZNODE_FILE || !node->name || !node->fullname || !is_icon_name(node->name))
+			continue;
+		if (node->size <= 0 || node->size > max_icon_size)
+			continue;
+		struct zfile* f = zfile_open_archive(node->fullname, 0);
+		if (!f)
+			continue;
+		std::vector<uae_u8> data(static_cast<size_t>(node->size));
+		if (zfile_fread(data.data(), 1, data.size(), f) == data.size())
+			add_icon(node->name, data);
+	}
+	zfile_fclose_archive(zv); // closes the members' zfiles as well
+	return icons;
+}
+
+// WHDLoad options that the game's icon sets in its tool types: the CUSTOM1-5
+// values and the CUSTOM text. Applied before a per-game config, which keeps
+// the user's own choices.
+static void apply_icon_tooltypes(const char* filepath)
+{
+	auto& selected = whdload_prefs.selected_slave;
+	if (selected.filename.empty())
+		return;
+
+	const std::string drawer = selected_slave_sub_path();
+	const auto icons = read_drawer_icons(filepath, drawer);
+	const std::string drawer_name = drawer.substr(drawer.find_last_of('/') + 1);
+	const auto* icon = whdload_pick_icon(icons, drawer_name, selected.filename);
+	if (!icon)
+	{
+		if (!icons.empty())
+			write_log("WHDBooter - No single icon in \"%s\" starts %s; tool types not used\n",
+				drawer.c_str(), selected.filename.c_str());
+		return;
+	}
+
+	std::string applied;
+	for (int i = 1; i <= 5; ++i)
+	{
+		const auto& value = icon->args.custom[i - 1];
+		if (!value)
+			continue;
+		selected.get_custom(i).value = *value;
+		for (auto& slave : whdload_prefs.slaves)
+		{
+			if (strcmpi(slave.filename.c_str(), selected.filename.c_str()) == 0 && slave.sub_path == selected.sub_path)
+				slave.get_custom(i).value = *value;
+		}
+		applied += " CUSTOM" + std::to_string(i) + "=" + std::to_string(*value);
+	}
+	if (icon->args.custom_text)
+	{
+		whdload_prefs.custom = *icon->args.custom_text;
+		applied += " CUSTOM=\"" + whdload_prefs.custom + "\"";
+	}
+	if (!applied.empty())
+		write_log("WHDBooter - Tool types from icon %s.info:%s\n", icon->name.c_str(), applied.c_str());
+}
+
+// A per-game config restores only the selected slave's filename (and, from
+// configs saved since, its whdload_slave_sub_path). Re-pair it with the
+// auto-detected slave it names, so a slave from a drawer other than the
+// default doesn't boot from the default's drawer: keep an exact
+// filename + drawer match, else take the first slave with that filename.
+static void reconcile_auto_detected_slave()
+{
+	auto& selected = whdload_prefs.selected_slave;
+	if (!selected.has_sub_path || selected.filename.empty())
+		return;
+	const whdload_slave* by_name = nullptr;
+	for (const auto& slave : whdload_prefs.slaves)
+	{
+		if (strcmpi(slave.filename.c_str(), selected.filename.c_str()) != 0)
+			continue;
+		if (slave.sub_path == selected.sub_path)
+			return;
+		if (!by_name)
+			by_name = &slave;
+	}
+	if (by_name)
+		selected.sub_path = by_name->sub_path;
+}
+
+// True when the WHDBoot folder's Libs drawer holds one of the optional
+// Amiga libraries the download installs (the XPK stack with its
+// Compressors drawer, MMULib's 68040.library, explode.library,
+// medplayer.library). Those cannot ship inside boot-data.zip, which is
+// read-only in the bundle, so the download puts them in a real directory
+// the booter mounts as an extra volume and appends to LIBS:.
+static bool whdboot_downloaded_libraries_present()
+{
+	std::error_code ec;
+	const std::filesystem::path libraries_path = whdbooter_path / "Libs";
+	if (!std::filesystem::is_directory(libraries_path, ec))
+		return false;
+	try
+	{
+		for (const auto& entry : std::filesystem::directory_iterator(libraries_path))
+		{
+			if (entry.is_regular_file())
+				return true;
+		}
+	}
+	catch (const std::filesystem::filesystem_error& e)
+	{
+		write_log("WHDBooter - could not scan %s: %s\n",
+			libraries_path.string().c_str(), e.what());
+	}
+	return false;
+}
+
 void create_startup_sequence()
 {
 	std::ostringstream whd_bootscript;
@@ -1537,6 +1737,19 @@ void create_startup_sequence()
 
 	if (whdload_prefs.slave_libraries)
 		whd_bootscript << "DH3:C/Assign LIBS: DH3:LIBS/ ADD\n";
+
+	// The libraries downloaded on demand are mounted as DH4:; appending
+	// the volume to LIBS: also puts its Compressors drawer within reach of
+	// xpkmaster.library as LIBS:Compressors. The assign is guarded:
+	// DH4: is only mounted by set_booter_drives(), and a per-game config
+	// (or a script regenerated from the WHDLoad panel) may not have it, so
+	// a bare assign would stop the boot with an "insert volume" requester.
+	// "Assign DH4: EXISTS" only sets WARN when it is absent.
+	if (whdboot_downloaded_libraries_present())
+		whd_bootscript << "DH3:C/Assign >NIL: DH4: EXISTS\n"
+			"IF NOT WARN\n"
+			"DH3:C/Assign LIBS: DH4: ADD\n"
+			"ENDIF\n";
 
 	if (amiberry_options.use_jst_instead_of_whd)
 		whd_bootscript << "IF NOT EXISTS JST\n";
@@ -1568,6 +1781,11 @@ void create_startup_sequence()
 		else
 			whd_bootscript << " NOWRITECACHE";
 	}
+
+	// EXPCHIP: the slave's expansion memory must come from Chip RAM. JST
+	// has no such option.
+	if (whdload_prefs.exp_chip && !amiberry_options.use_jst_instead_of_whd)
+		whd_bootscript << " EXPCHIP";
 
 	// CUSTOM options
 	for (int i = 1; i <= 5; ++i) {
@@ -1612,7 +1830,7 @@ void create_startup_sequence()
 	// Launches utility program to quit the emulator (via a UAE trap in RTAREA)
 	if (whdload_prefs.quit_on_exit)
 	{
-		whd_bootscript << "DH0:C/AmiQuit\n";
+		whd_bootscript << "DH0:C/host-quit\n";
 	}
 
 	write_log("WHDBooter - Created Startup-Sequence  \n\n%s\n", whd_bootscript.str().c_str());
@@ -1662,6 +1880,23 @@ void set_booter_drives(uae_prefs* prefs, const char* filepath)
 	parsed = parse_text(tmp.c_str());
 	cfgfile_parse_line(prefs, parsed, 0);
 	xfree(parsed);
+
+	// The optional Amiga libraries (downloaded on demand) get their own
+	// read-write volume, so nothing ever writes into the bundled
+	// boot-data.zip.
+	if (whdboot_downloaded_libraries_present())
+	{
+		boot_path = whdbooter_path / "Libs";
+		tmp = "filesystem2=rw,DH4:Libs:" + boot_path.string() + ",-10";
+		parsed = parse_text(tmp.c_str());
+		cfgfile_parse_line(prefs, parsed, 0);
+		xfree(parsed);
+
+		tmp = "uaehf4=dir,rw,DH4:Libs::" + boot_path.string() + ",-10";
+		parsed = parse_text(tmp.c_str());
+		cfgfile_parse_line(prefs, parsed, 0);
+		xfree(parsed);
+	}
 
 	tmp = "filesystem2=rw,DH1:Games:\"" + std::string(filepath) + "\",0";
 	parsed = parse_text(tmp.c_str());
@@ -1724,6 +1959,10 @@ void whdload_auto_prefs(uae_prefs* prefs, const char* filepath, const bool prese
 	_tcscpy(android_vkbd_toggle, prefs->vkbd_toggle);
 #endif
 
+	// A WHDLoad game builds a new machine, or loads the game's own
+	// configuration below: the configuration loaded before must not keep
+	// naming it (title, save name, Reload) (#2719).
+	forget_loaded_config();
 	set_last_active_config_from_media(filepath);
 
 	config_loaded = false;
@@ -1734,8 +1973,10 @@ void whdload_auto_prefs(uae_prefs* prefs, const char* filepath, const bool prese
 	whdload_prefs.slave_count = 0;
 	whdload_prefs.slave_default.clear();
 	whdload_prefs.slave_libraries = false;
+	whdload_prefs.exp_chip = false;
 	whdload_prefs.slaves.clear();
 	whdload_prefs.selected_slave = whdload_slave{};
+	whdload_prefs.custom.clear();
 
 	write_log("WHDBooter Launched\n");
 	if (amiberry_options.use_jst_instead_of_whd)
@@ -1838,12 +2079,15 @@ void whdload_auto_prefs(uae_prefs* prefs, const char* filepath, const bool prese
 		}
 	}
 
+	apply_icon_tooltypes(filepath);
+
 	build_uae_config_filename(whdload_prefs.filename);
 	if (!preserve_quickstart_hardware && std::filesystem::exists(uae_config))
 	{
 		write_log("WHDBooter - %s found. Loading Config for WHDLoad options.\n", uae_config.c_str());
 		target_cfgfile_load(prefs, uae_config.c_str(), CONFIG_TYPE_DEFAULT, 0);
 		config_loaded = true;
+		reconcile_auto_detected_slave();
 	}
 	else if (preserve_quickstart_hardware && std::filesystem::exists(uae_config))
 	{
@@ -1863,16 +2107,65 @@ void whdload_auto_prefs(uae_prefs* prefs, const char* filepath, const bool prese
 
 	if (!whdload_host_writes_suppressed && std::filesystem::exists(whd_startup))
 	{
+		const char* boot_tool = amiberry_options.use_jst_instead_of_whd ? "JST" : "WHDLoad";
+		if (!std::filesystem::exists(whdbooter_path / boot_tool))
+		{
+			// WHDLoad (Bert Jahn, whdload.de), JST (freeware, Aminet) and the
+			// skick346 kickstart RTB files are not bundled with Amiberry: their
+			// licences forbid redistribution. They are downloaded only on
+			// request, so say what is missing, where it comes from and how to
+			// get it - worded for the front end in use - instead of fetching
+			// anything silently.
+			const char* boot_tool_source = amiberry_options.use_jst_instead_of_whd
+				? "JST (freeware) comes from Aminet (aminet.net/game/patch/jst.lha)"
+				: "WHDLoad by Bert Jahn comes from whdload.de";
+			char message[512];
+#if defined(LIBRETRO)
+			// The core cannot download anything: tell the user where the
+			// missing tool belongs.
+			snprintf(message, sizeof message, "%s is not installed. %s. Put it in '%s'.",
+				boot_tool, boot_tool_source, (whdbooter_path / boot_tool).string().c_str());
+			write_log("WHDBooter - %s\n", message);
+			libretro_show_whdboot_message(message);
+#elif defined(AMIBERRY_NATIVE_HOST)
+			snprintf(message, sizeof message,
+				"%s is not installed.\n%s.\nDownload it with App Settings \u2192 WHDLoad, "
+				"or the Paths panel's 'Update WHDBooter files' button.",
+				boot_tool, boot_tool_source);
+			write_log("WHDBooter - %s\n", message);
+			// Immediate where the main thread runs this (quick play, a
+			// drop); otherwise it waits for the next settings window.
+			if (is_mainthread())
+				native_host_message(boot_tool, message);
+			else
+				native_host_message_deferred(message);
+#elif defined(__ANDROID__)
+			snprintf(message, sizeof message,
+				"%s is not installed.\n%s.\nDownload it from App Settings \u2192 WHDLoad.",
+				boot_tool, boot_tool_source);
+			write_log("WHDBooter - %s\n", message);
+			gui_message("%s", message);
+#else
+			snprintf(message, sizeof message,
+				"%s is not installed.\n%s.\nUse the Paths panel's 'Update WHDBooter files' button "
+				"or --download-whdboot to download it.", boot_tool, boot_tool_source);
+			write_log("WHDBooter - %s\n", message);
+			gui_message("%s", message);
+#endif
+		}
 		if (amiberry_options.use_jst_instead_of_whd)
 		{
+			ensure_executable(whdbooter_path / "JST");
 			create_link_or_copy(whdbooter_path / "JST", temp_base / "c" / "JST", "JST");
 		}
 		else
 		{
+			ensure_executable(whdbooter_path / "WHDLoad");
 			create_link_or_copy(whdbooter_path / "WHDLoad", temp_base / "c" / "WHDLoad", "WHDLoad");
 		}
 
-		create_link_or_copy(whdbooter_path / "AmiQuit", temp_base / "c" / "AmiQuit", "AmiQuit");
+		ensure_executable(whdbooter_path / "host-quit");
+		create_link_or_copy(whdbooter_path / "host-quit", temp_base / "c" / "host-quit", "host-quit");
 		create_link_or_copy(kickstart_path, temp_base / "devs" / "Kickstarts", "Kickstarts");
 	}
 #if DEBUG

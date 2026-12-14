@@ -230,7 +230,9 @@ static void mmu030_flush_cache(uaecptr addr)
 		memset(&atc_data_cache_write, 0xff, sizeof atc_data_cache_write);
 	} else {
 		uae_u32 idx = ((addr & mmu030.translation.page.imask) >> mmu030.translation.page.size3m) | 7;
-		for (int i = 0; i < MMUFASTCACHE_ENTRIES030; i++) {
+		// Direct-mapped by (page | fc): entries for this page can only live in these 8 slots.
+		uae_u32 base = idx & (MMUFASTCACHE_ENTRIES030 - 1) & ~7;
+		for (uae_u32 i = base; i < base + 8; i++) {
 			if ((atc_data_cache_read[i].log | 7) == idx)
 				atc_data_cache_read[i].log = 0xffffffff;
 			if ((atc_data_cache_write[i].log | 7) == idx)
@@ -263,22 +265,6 @@ static void mmu030_flush_atc_page_fc(uaecptr logical_addr, uae_u32 fc_base, uae_
     for (i=0; i<ATC030_NUM_ENTRIES; i++) {
         if (((fc_base&fc_mask)==(mmu030.atc[i].logical.fc&fc_mask)) &&
             (mmu030.atc[i].logical.addr == logical_addr) &&
-            mmu030.atc[i].logical.valid) {
-            mmu030.atc[i].logical.valid = false;
-#if MMU030_OP_DBG_MSG
-            write_log(_T("ATC: Flushing %08X\n"), mmu030.atc[i].physical.addr);
-#endif
-		}
-    }
-	mmu030_flush_cache(logical_addr);
-}
-
-/* This function flushes ATC entries depending on their logical address */
-static void mmu030_flush_atc_page(uaecptr logical_addr) {
-    int i;
-	logical_addr &= mmu030.translation.page.imask;
-    for (i=0; i<ATC030_NUM_ENTRIES; i++) {
-        if ((mmu030.atc[i].logical.addr == logical_addr) &&
             mmu030.atc[i].logical.valid) {
             mmu030.atc[i].logical.valid = false;
 #if MMU030_OP_DBG_MSG
@@ -528,7 +514,8 @@ static bool mmu_op30_pload (uaecptr pc, uae_u32 opcode, uae_u16 next, uaecptr ex
     write_log (_T("PLOAD%c: Create ATC entry for %08X, FC = %i\n"), write?'W':'R', extra, fc);
 #endif
 
-    mmu030_flush_atc_page(extra);
+    /* replaces only this page's entry for this function code */
+    mmu030_flush_atc_page_fc(extra, fc, 7);
     mmu030_table_search(extra, fc, write, 0);
 	return false;
 }
@@ -679,7 +666,7 @@ TT_info mmu030_decode_tt(uae_u32 TT) {
  * If !(tt&TT_RMW) neither the read nor the write portion
  * of a read-modify-write cycle is transparently translated! */
 
-static int mmu030_do_match_ttr(uae_u32 tt, TT_info comp, uaecptr addr, uae_u32 fc, bool write)
+static inline int mmu030_do_match_ttr(uae_u32 tt, TT_info comp, uaecptr addr, uae_u32 fc, bool write)
 {
 	if (tt & TT_ENABLE)	{	/* transparent translation enabled */
 
@@ -740,7 +727,7 @@ static int mmu030_match_ttr(uaecptr addr, uae_u32 fc, bool write)
     return (tt0|tt1);
 }
 
-static int mmu030_match_ttr_access(uaecptr addr, uae_u32 fc, bool write)
+static inline int mmu030_match_ttr_access(uaecptr addr, uae_u32 fc, bool write)
 {
     int tt0, tt1;
 	if (!tt_enabled)
@@ -1051,18 +1038,31 @@ static void mmu030_atc_handle_history_bit(int entry_num) {
 	}
 }
 
+// A hardware bus error while accessing a descriptor only sets hardware_bus_error,
+// so raise it for the table search's CATCH, which needs the access direction.
+static void desc_bus_error_check(bool read)
+{
+	if (hardware_bus_error) {
+		hardware_bus_error = 0;
+		bBusErrorReadWrite = read;
+		THROW(2);
+	}
+}
 static void desc_put_long(uaecptr addr, uae_u32 v)
 {
 	x_phys_put_long(addr, v);
+	desc_bus_error_check(false);
 }
 static uae_u32 desc_get_long(uaecptr addr)
 {
-	return x_phys_get_long(addr);
+	uae_u32 v = x_phys_get_long(addr);
+	desc_bus_error_check(true);
+	return v;
 }
 static void desc_get_quad(uaecptr addr, uae_u32 *descr)
 {
-	descr[0] = x_phys_get_long(addr);
-	descr[1] = x_phys_get_long(addr + 4);
+	descr[0] = desc_get_long(addr);
+	descr[1] = desc_get_long(addr + 4);
 }
 
 
@@ -1214,10 +1214,10 @@ static uae_u32 mmu030_table_search(uaecptr addr, uae_u32 fc, bool write, int lev
      * tables A, B, C and D and one indirect descriptor */
     uae_u32 descr[2];
     uae_u32 descr_type;
-	uaecptr descr_addr[7];
-	uaecptr descr_types[7];
+	TRY_VOLATILE uaecptr descr_addr[7];
+	TRY_VOLATILE uaecptr descr_types[7];
 	uaecptr table_addr = 0;
-    uaecptr page_addr = 0;
+    TRY_VOLATILE uaecptr page_addr = 0;
     uaecptr indirect_addr = 0;
     uae_u32 table_index = 0;
     uae_u32 limit = 0;
@@ -1225,7 +1225,7 @@ static uae_u32 mmu030_table_search(uaecptr addr, uae_u32 fc, bool write, int lev
     bool super = (fc&4) ? true : false;
     bool super_violation = false;
     bool write_protected = false;
-    uae_u8 cache_inhibit = CACHE_ENABLE_ALL;
+    TRY_VOLATILE uae_u8 cache_inhibit = CACHE_ENABLE_ALL;
     bool descr_modified = false;
         
     mmu030.status = 0; /* Reset status */
@@ -1236,7 +1236,7 @@ static uae_u32 mmu030_table_search(uaecptr addr, uae_u32 fc, bool write, int lev
     int addr_position = 1;
     int next_size = 0;
     int descr_size = 8;
-    int descr_num = 0;
+    TRY_VOLATILE int descr_num = 0;
     bool early_termination = false;
     int old_s;
     int i;
@@ -1677,6 +1677,8 @@ static void mmu030_ptest_atc_search(uaecptr logical_addr, uae_u32 fc, bool write
         return;
     }
     
+    /* the ATC holds page-aligned addresses */
+    logical_addr &= mmu030.translation.page.imask;
     for (i = 0; i < ATC030_NUM_ENTRIES; i++) {
         if ((mmu030.atc[i].logical.fc == fc) &&
             (mmu030.atc[i].logical.addr == logical_addr) &&
@@ -1812,9 +1814,10 @@ static uae_u32 *mmu030fixup_rte_areg(int reg, uae_u16 sr)
 }
 #endif
 
-// dir 0: the fault is being framed, in the mode of the faulting instruction.
+// dir 0: the fault is being framed, in the mode of the faulting instruction;
+// sr is not used.
 // dir 1: the frame is being resumed by RTE, sr is the SR it restores.
-static void mmu030fixupmod(uae_u8 data, int dir, int idx, uae_u16 sr = 0)
+static void mmu030fixupmod(uae_u8 data, int dir, int idx, uae_u16 sr)
 {
 #if MMU030_REG_FIXUP
 	if (!data)
@@ -1832,7 +1835,9 @@ static void mmu030fixupmod(uae_u8 data, int dir, int idx, uae_u16 sr = 0)
 		struct mmufixup *m = &mmufixup[idx];
 		m->value += adj;
 	}
+#if MMU030_DEBUG
 	write_log("fixup %04x %d %d\n", mmu030_opcode & 0xffff, reg, adj);
+#endif
 #endif
 }
 
@@ -1879,27 +1884,23 @@ void mmu030_page_fault(uaecptr addr, bool read, int flags, uae_u32 fc)
 	regs.wb2_status = 0;
 	if (fc & 1) {
 		regs.mmu_ssw = MMU030_SSW_DF | (MMU030_SSW_DF << 1);
-		if (!(mmu030_state[1] & MMU030_STATEFLAG1_LASTWRITE)) {
+		// Debugger translation probes do not apply the side effects, so they
+		// must not record them either: a later frame would carry the record.
+		if (!(mmu030_state[1] & MMU030_STATEFLAG1_LASTWRITE) && !mmu_debugger) {
 			regs.wb2_status = mmu030fixupreg(0);
-			if (!mmu_debugger) {
-				mmu030fixupmod(regs.wb2_status, 0, 0);
-			}
+			mmu030fixupmod(regs.wb2_status, 0, 0, 0);
 			regs.wb3_status = mmu030fixupreg(1);
-			if (!mmu_debugger) {
-				mmu030fixupmod(regs.wb3_status, 0, 1);
-			}
+			mmu030fixupmod(regs.wb3_status, 0, 1, 0);
 		}
 	} else {
 		// only used by data fault but word sounds nice
 		flags = MMU030_SSW_SIZE_W;
 		if (currprefs.cpu_compatible) {
-			regs.wb2_status = mmu030fixupreg(0);
 			if (!mmu_debugger) {
-				mmu030fixupmod(regs.wb2_status, 0, 0);
-			}
-			regs.wb3_status = mmu030fixupreg(1);
-			if (!mmu_debugger) {
-				mmu030fixupmod(regs.wb3_status, 0, 1);
+				regs.wb2_status = mmu030fixupreg(0);
+				mmu030fixupmod(regs.wb2_status, 0, 0, 0);
+				regs.wb3_status = mmu030fixupreg(1);
+				mmu030fixupmod(regs.wb3_status, 0, 1, 0);
 			}
 			regs.mmu_ssw = MMU030_SSW_FB | MMU030_SSW_RB;
 		} else {
@@ -1930,6 +1931,7 @@ void mmu030_page_fault(uaecptr addr, bool read, int flags, uae_u32 fc)
 
 	ismoves030 = false;
 	islrmw030 = false;
+	hardware_bus_error = 0;
 
 #if 0
 	if (mmu030_state[1] & MMU030_STATEFLAG1_SUBACCESS0)
@@ -1939,23 +1941,6 @@ void mmu030_page_fault(uaecptr addr, bool read, int flags, uae_u32 fc)
 #endif
 
 	THROW(2);
-}
-
-void mmu030_hardware_bus_error(uaecptr addr, uae_u32 v, bool read, bool ins, int size)
-{
-	int flags = size == sz_byte ? MMU030_SSW_SIZE_B : (size == sz_word ? MMU030_SSW_SIZE_W : MMU030_SSW_SIZE_L);
-	int fc;
-	if (ismoves030) {
-		fc = read ? regs.sfc : regs.dfc;
-	} else {
-		fc = (regs.s ? 4 : 0) | (ins ? 2 : 1);
-	}
-	if (!read) {
-		mmu030_data_buffer_out = v;
-	} else {
-		flags |= MMU030_SSW_RW;
-	}
-	mmu030_page_fault(addr, read, flags, fc);
 }
 
 bool mmu030_is_super_access(bool read)
@@ -2157,7 +2142,7 @@ static int mmu030_logical_is_in_atc(uaecptr addr, uae_u32 fc, bool write) {
  * create a new ATC entry and then look up the physical address. 
  */
 
-STATIC_INLINE void cacheablecheck(uaecptr addr)
+static inline void cacheablecheck(uaecptr addr)
 {
 	if (mmu030_cache_state == CACHE_ENABLE_ALL) {
 		// MMU didn't inhibit caches, use hardware cache state
@@ -2167,185 +2152,231 @@ STATIC_INLINE void cacheablecheck(uaecptr addr)
 
 void mmu030_put_long(uaecptr addr, uae_u32 val, uae_u32 fc)
 {
-	const uaecptr laddr = addr;
+	uaecptr paddr = addr;
+	if (islrmw030) {
+		mmu030_put_generic(addr, val, fc, sz_long, MMU030_SSW_RM | MMU030_SSW_SIZE_L);
+		return;
+	}
  	mmu030_cache_state = CACHE_ENABLE_ALL;
 	if (fc != 7 && (!tt_enabled || !mmu030_match_ttr_access(addr,fc,true)) && mmu030.enabled) {
 #if MMU_DPAGECACHE030
 		uae_u32 idx1 = ((addr & mmu030.translation.page.imask) >> mmu030.translation.page.size3m) | fc;
 		uae_u32 idx2 = idx1 & (MMUFASTCACHE_ENTRIES030 - 1);
 		if (atc_data_cache_write[idx2].log == idx1) {
-			addr = atc_data_cache_write[idx2].phys | (addr & mmu030.translation.page.mask);
+			paddr = atc_data_cache_write[idx2].phys | (addr & mmu030.translation.page.mask);
 			mmu030_cache_state = atc_data_cache_write[idx2].cs;
 		} else
 #endif
 		{
 			int atc_line_num = mmu030_logical_is_in_atc(addr, fc, true);
 			if (atc_line_num>=0) {
-				addr = mmu030_put_atc(addr, atc_line_num, fc, MMU030_SSW_SIZE_L);
+				paddr = mmu030_put_atc(addr, atc_line_num, fc, MMU030_SSW_SIZE_L);
 			} else {
 				mmu030_table_search(addr,fc,true,0);
-				addr = mmu030_put_atc(addr, mmu030_logical_is_in_atc(addr,fc,true), fc, MMU030_SSW_SIZE_L);
+				paddr = mmu030_put_atc(addr, mmu030_logical_is_in_atc(addr,fc,true), fc, MMU030_SSW_SIZE_L);
 			}
 		}
 	}
-	cacheablecheck(addr);
+	cacheablecheck(paddr);
 	if (unlikely(buserror_regions_active))
-		buserror_region_mmu030(laddr, addr, 4, false, MMU030_SSW_SIZE_L, fc);
-	x_phys_put_long(addr,val);
+		buserror_region_mmu030(addr, paddr, 4, false, MMU030_SSW_SIZE_L, fc);
+	x_phys_put_long(paddr, val);
+
+	if (hardware_bus_error) {
+		mmu030_page_fault(addr, false, MMU030_SSW_SIZE_L, fc);
+	}
 }
 
 void mmu030_put_word(uaecptr addr, uae_u16 val, uae_u32 fc)
 {
-	const uaecptr laddr = addr;
+	uaecptr paddr = addr;
+	if (islrmw030) {
+		mmu030_put_generic(addr, val, fc, sz_word, MMU030_SSW_RM | MMU030_SSW_SIZE_W);
+		return;
+	}
  	mmu030_cache_state = CACHE_ENABLE_ALL;
 	if (fc != 7 && (!tt_enabled || !mmu030_match_ttr_access(addr,fc,true)) && mmu030.enabled) {
 #if MMU_DPAGECACHE030
 		uae_u32 idx1 = ((addr & mmu030.translation.page.imask) >> mmu030.translation.page.size3m) | fc;
 		uae_u32 idx2 = idx1 & (MMUFASTCACHE_ENTRIES030 - 1);
 		if (atc_data_cache_write[idx2].log == idx1) {
-			addr = atc_data_cache_write[idx2].phys | (addr & mmu030.translation.page.mask);
+			paddr = atc_data_cache_write[idx2].phys | (addr & mmu030.translation.page.mask);
 			mmu030_cache_state = atc_data_cache_write[idx2].cs;
 		} else
 #endif
 		{
 			int atc_line_num = mmu030_logical_is_in_atc(addr, fc, true);
 			if (atc_line_num>=0) {
-				addr = mmu030_put_atc(addr, atc_line_num, fc, MMU030_SSW_SIZE_W);
+				paddr = mmu030_put_atc(addr, atc_line_num, fc, MMU030_SSW_SIZE_W);
 			} else {
 				mmu030_table_search(addr, fc, true, 0);
-				addr = mmu030_put_atc(addr,  mmu030_logical_is_in_atc(addr,fc,true), fc, MMU030_SSW_SIZE_W);
+				paddr = mmu030_put_atc(addr,  mmu030_logical_is_in_atc(addr,fc,true), fc, MMU030_SSW_SIZE_W);
 			}
 		}
 	}
-	cacheablecheck(addr);
+	cacheablecheck(paddr);
 	if (unlikely(buserror_regions_active))
-		buserror_region_mmu030(laddr, addr, 2, false, MMU030_SSW_SIZE_W, fc);
-	x_phys_put_word(addr,val);
+		buserror_region_mmu030(addr, paddr, 2, false, MMU030_SSW_SIZE_W, fc);
+	x_phys_put_word(paddr, val);
+
+	if (hardware_bus_error) {
+		mmu030_page_fault(addr, false, MMU030_SSW_SIZE_W, fc);
+	}
 }
 
 void mmu030_put_byte(uaecptr addr, uae_u8 val, uae_u32 fc)
 {
-	const uaecptr laddr = addr;
+	uaecptr paddr = addr;
+	if (islrmw030) {
+		mmu030_put_generic(addr, val, fc, sz_byte, MMU030_SSW_RM | MMU030_SSW_SIZE_B);
+		return;
+	}
  	mmu030_cache_state = CACHE_ENABLE_ALL;
 	if (fc != 7 && (!tt_enabled || !mmu030_match_ttr_access(addr,fc,true)) && mmu030.enabled) {
 #if MMU_DPAGECACHE030
 		uae_u32 idx1 = ((addr & mmu030.translation.page.imask) >> mmu030.translation.page.size3m) | fc;
 		uae_u32 idx2 = idx1 & (MMUFASTCACHE_ENTRIES030 - 1);
 		if (atc_data_cache_write[idx2].log == idx1) {
-			addr = atc_data_cache_write[idx2].phys | (addr & mmu030.translation.page.mask);
+			paddr = atc_data_cache_write[idx2].phys | (addr & mmu030.translation.page.mask);
 			mmu030_cache_state = atc_data_cache_write[idx2].cs;
 		} else
 #endif
 		{
 			int atc_line_num = mmu030_logical_is_in_atc(addr, fc, true);
 			if (atc_line_num>=0) {
-				addr = mmu030_put_atc(addr, atc_line_num, fc, MMU030_SSW_SIZE_B);
+				paddr = mmu030_put_atc(addr, atc_line_num, fc, MMU030_SSW_SIZE_B);
 			} else {
 				mmu030_table_search(addr, fc, true, 0);
-				addr = mmu030_put_atc(addr, mmu030_logical_is_in_atc(addr,fc,true), fc, MMU030_SSW_SIZE_B);
+				paddr = mmu030_put_atc(addr, mmu030_logical_is_in_atc(addr,fc,true), fc, MMU030_SSW_SIZE_B);
 			}
 		}
 	}
-	cacheablecheck(addr);
+	cacheablecheck(paddr);
 	if (unlikely(buserror_regions_active))
-		buserror_region_mmu030(laddr, addr, 1, false, MMU030_SSW_SIZE_B, fc);
-	x_phys_put_byte(addr,val);
+		buserror_region_mmu030(addr, paddr, 1, false, MMU030_SSW_SIZE_B, fc);
+	x_phys_put_byte(paddr, val);
+
+	if (hardware_bus_error) {
+		mmu030_page_fault(addr, false, MMU030_SSW_SIZE_B, fc);
+	}
 }
 
 
 uae_u32 mmu030_get_long(uaecptr addr, uae_u32 fc)
 {
-	const uaecptr laddr = addr;
+	uaecptr paddr = addr;
+	if (islrmw030) {
+		return mmu030_get_generic(addr, fc, sz_long, MMU030_SSW_RM | MMU030_SSW_SIZE_L);
+	}
  	mmu030_cache_state = CACHE_ENABLE_ALL;
 	if (fc != 7 && (!tt_enabled || !mmu030_match_ttr_access(addr,fc,false)) && mmu030.enabled) {
 #if MMU_DPAGECACHE030
 		uae_u32 idx1 = ((addr & mmu030.translation.page.imask) >> mmu030.translation.page.size3m) | fc;
 		uae_u32 idx2 = idx1 & (MMUFASTCACHE_ENTRIES030 - 1);
 		if (atc_data_cache_read[idx2].log == idx1) {
-			addr = atc_data_cache_read[idx2].phys | (addr & mmu030.translation.page.mask);
+			paddr = atc_data_cache_read[idx2].phys | (addr & mmu030.translation.page.mask);
 			mmu030_cache_state = atc_data_cache_read[idx2].cs;
 		} else
 #endif
 		{
 			int atc_line_num = mmu030_logical_is_in_atc(addr, fc, false);
 			if (atc_line_num>=0) {
-				addr = mmu030_get_atc(addr, atc_line_num, fc, MMU030_SSW_SIZE_L);
+				paddr = mmu030_get_atc(addr, atc_line_num, fc, MMU030_SSW_SIZE_L);
 			} else {
 				mmu030_table_search(addr, fc, false, 0);
-				addr = mmu030_get_atc(addr, mmu030_logical_is_in_atc(addr,fc,false), fc, MMU030_SSW_SIZE_L);
+				paddr = mmu030_get_atc(addr, mmu030_logical_is_in_atc(addr,fc,false), fc, MMU030_SSW_SIZE_L);
 			}
 		}
 	}
-	cacheablecheck(addr);
+	cacheablecheck(paddr);
 	if (unlikely(buserror_regions_active))
-		buserror_region_mmu030(laddr, addr, 4, true, MMU030_SSW_SIZE_L, fc);
-	uae_u32 v = x_phys_get_long(addr);
+		buserror_region_mmu030(addr, paddr, 4, true, MMU030_SSW_SIZE_L, fc);
+	uae_u32 v = x_phys_get_long(paddr);
+
+	if (hardware_bus_error) {
+		mmu030_page_fault(addr, true, MMU030_SSW_SIZE_L, fc);
+	}
 	return v;
 }
 
 uae_u16 mmu030_get_word(uaecptr addr, uae_u32 fc)
 {
-	const uaecptr laddr = addr;
+	uaecptr paddr = addr;
+	if (islrmw030) {
+		return mmu030_get_generic(addr, fc, sz_word, MMU030_SSW_RM | MMU030_SSW_SIZE_W);
+	}
  	mmu030_cache_state = CACHE_ENABLE_ALL;
 	if (fc != 7 && (!tt_enabled || !mmu030_match_ttr_access(addr,fc,false)) && mmu030.enabled) {
 #if MMU_DPAGECACHE030
 		uae_u32 idx1 = ((addr & mmu030.translation.page.imask) >> mmu030.translation.page.size3m) | fc;
 		uae_u32 idx2 = idx1 & (MMUFASTCACHE_ENTRIES030 - 1);
 		if (atc_data_cache_read[idx2].log == idx1) {
-			addr = atc_data_cache_read[idx2].phys | (addr & mmu030.translation.page.mask);
+			paddr = atc_data_cache_read[idx2].phys | (addr & mmu030.translation.page.mask);
 			mmu030_cache_state = atc_data_cache_read[idx2].cs;
 		} else
 #endif
 		{
 			int atc_line_num = mmu030_logical_is_in_atc(addr, fc, false);
 		    if (atc_line_num>=0) {
-				addr = mmu030_get_atc(addr, atc_line_num, fc, MMU030_SSW_SIZE_W);
+				paddr = mmu030_get_atc(addr, atc_line_num, fc, MMU030_SSW_SIZE_W);
 			} else {
 				mmu030_table_search(addr, fc, false, 0);
-				addr = mmu030_get_atc(addr, mmu030_logical_is_in_atc(addr,fc,false), fc, MMU030_SSW_SIZE_W);
+				paddr = mmu030_get_atc(addr, mmu030_logical_is_in_atc(addr,fc,false), fc, MMU030_SSW_SIZE_W);
 			}
 		}
 	}
-	cacheablecheck(addr);
+	cacheablecheck(paddr);
 	if (unlikely(buserror_regions_active))
-		buserror_region_mmu030(laddr, addr, 2, true, MMU030_SSW_SIZE_W, fc);
-	uae_u16 v = x_phys_get_word(addr);
+		buserror_region_mmu030(addr, paddr, 2, true, MMU030_SSW_SIZE_W, fc);
+	uae_u16 v = x_phys_get_word(paddr);
+
+	if (hardware_bus_error) {
+		mmu030_page_fault(addr, true, MMU030_SSW_SIZE_W, fc);
+	}
 	return v;
 }
 
 uae_u8 mmu030_get_byte(uaecptr addr, uae_u32 fc)
 {
-	const uaecptr laddr = addr;
+	uaecptr paddr = addr;
+	if (islrmw030) {
+		return mmu030_get_generic(addr, fc, sz_byte, MMU030_SSW_RM | MMU030_SSW_SIZE_B);
+	}
  	mmu030_cache_state = CACHE_ENABLE_ALL;
 	if (fc != 7 && (!tt_enabled || !mmu030_match_ttr_access(addr,fc,false)) && mmu030.enabled) {
 #if MMU_DPAGECACHE030
 		uae_u32 idx1 = ((addr & mmu030.translation.page.imask) >> mmu030.translation.page.size3m) | fc;
 		uae_u32 idx2 = idx1 & (MMUFASTCACHE_ENTRIES030 - 1);
 		if (atc_data_cache_read[idx2].log == idx1) {
-			addr = atc_data_cache_read[idx2].phys | (addr & mmu030.translation.page.mask);
+			paddr = atc_data_cache_read[idx2].phys | (addr & mmu030.translation.page.mask);
 			mmu030_cache_state = atc_data_cache_read[idx2].cs;
 		} else
 #endif
 		{
 			int atc_line_num = mmu030_logical_is_in_atc(addr, fc, false);
 			if (atc_line_num>=0) {
-				addr = mmu030_get_atc(addr, atc_line_num, fc, MMU030_SSW_SIZE_B);
+				paddr = mmu030_get_atc(addr, atc_line_num, fc, MMU030_SSW_SIZE_B);
 			} else {
 				mmu030_table_search(addr, fc, false, 0);
-				addr = mmu030_get_atc(addr, mmu030_logical_is_in_atc(addr,fc,false), fc, MMU030_SSW_SIZE_B);
+				paddr = mmu030_get_atc(addr, mmu030_logical_is_in_atc(addr,fc,false), fc, MMU030_SSW_SIZE_B);
 			}
 		}
 	}
-	cacheablecheck(addr);
+	cacheablecheck(paddr);
 	if (unlikely(buserror_regions_active))
-		buserror_region_mmu030(laddr, addr, 1, true, MMU030_SSW_SIZE_B, fc);
-	uae_u8 v = x_phys_get_byte(addr);
+		buserror_region_mmu030(addr, paddr, 1, true, MMU030_SSW_SIZE_B, fc);
+	uae_u8 v = x_phys_get_byte(paddr);
+
+	if (hardware_bus_error) {
+		mmu030_page_fault(addr, true, MMU030_SSW_SIZE_B, fc);
+	}
 	return v;
 }
 
 
 uae_u32 mmu030_get_ilong(uaecptr addr, uae_u32 fc)
 {
+	uaecptr paddr = addr;
 	uae_u32 v;
 #if MMU_IPAGECACHE030
 	if (((addr & mmu030.translation.page.imask) | fc) == mmu030.mmu030_last_logical_address) {
@@ -2355,7 +2386,7 @@ uae_u32 mmu030_get_ilong(uaecptr addr, uae_u32 fc)
 #else
 		mmu030_cache_state = mmu030.mmu030_cache_state;
 		v = x_phys_get_ilong(mmu030.mmu030_last_physical_address + (addr & mmu030.translation.page.mask));
-		return v;
+		goto done;
 #endif
 	}
 	mmu030.mmu030_last_logical_address = 0xffffffff;
@@ -2365,19 +2396,25 @@ uae_u32 mmu030_get_ilong(uaecptr addr, uae_u32 fc)
 	if (fc != 7 && (!tt_enabled || !mmu030_match_ttr_access(addr, fc, false)) && mmu030.enabled) {
 		int atc_line_num = mmu030_logical_is_in_atc(addr, fc, false);
 		if (atc_line_num >= 0) {
-			addr = mmu030_get_i_atc(addr, atc_line_num, fc, MMU030_SSW_SIZE_L);
+			paddr = mmu030_get_i_atc(addr, atc_line_num, fc, MMU030_SSW_SIZE_L);
 		} else {
 			mmu030_table_search(addr, fc, false, 0);
-			addr = mmu030_get_i_atc(addr, mmu030_logical_is_in_atc(addr, fc, false), fc, MMU030_SSW_SIZE_L);
+			paddr = mmu030_get_i_atc(addr, mmu030_logical_is_in_atc(addr, fc, false), fc, MMU030_SSW_SIZE_L);
 		}
 	}
-	cacheablecheck(addr);
-	v = x_phys_get_ilong(addr);
+	cacheablecheck(paddr);
+	v = x_phys_get_ilong(paddr);
+done:
+	if (hardware_bus_error) {
+		mmu030_page_fault(addr, true, MMU030_SSW_SIZE_L, fc);
+	}
+
 	return v;
 }
 
 uae_u16 mmu030_get_iword(uaecptr addr, uae_u32 fc)
 {
+	uaecptr paddr = addr;
 	uae_u16 v;
 #if MMU_IPAGECACHE030
 	if (((addr & mmu030.translation.page.imask) | fc) == mmu030.mmu030_last_logical_address) {
@@ -2387,7 +2424,7 @@ uae_u16 mmu030_get_iword(uaecptr addr, uae_u32 fc)
 #else
 		mmu030_cache_state = mmu030.mmu030_cache_state;
 		v = x_phys_get_iword(mmu030.mmu030_last_physical_address + (addr & mmu030.translation.page.mask));
-		return v;
+		goto done;
 #endif
 	}
 	mmu030.mmu030_last_logical_address = 0xffffffff;
@@ -2397,14 +2434,20 @@ uae_u16 mmu030_get_iword(uaecptr addr, uae_u32 fc)
 	if (fc != 7 && (!tt_enabled || !mmu030_match_ttr_access(addr, fc, false)) && mmu030.enabled) {
 		int atc_line_num = mmu030_logical_is_in_atc(addr, fc, false);
 		if (atc_line_num >= 0) {
-			addr = mmu030_get_i_atc(addr, atc_line_num, fc, MMU030_SSW_SIZE_W);
+			paddr = mmu030_get_i_atc(addr, atc_line_num, fc, MMU030_SSW_SIZE_W);
 		} else {
 			mmu030_table_search(addr, fc, false, 0);
-			addr = mmu030_get_i_atc(addr, mmu030_logical_is_in_atc(addr, fc, false), fc, MMU030_SSW_SIZE_W);
+			paddr = mmu030_get_i_atc(addr, mmu030_logical_is_in_atc(addr, fc, false), fc, MMU030_SSW_SIZE_W);
 		}
 	}
-	cacheablecheck(addr);
-	v = x_phys_get_iword(addr);
+	cacheablecheck(paddr);
+	v = x_phys_get_iword(paddr);
+
+done:
+	if (hardware_bus_error) {
+		mmu030_page_fault(addr, true, MMU030_SSW_SIZE_W, fc);
+	}
+
 	return v;
 }
 
@@ -2412,34 +2455,38 @@ uae_u16 mmu030_get_iword(uaecptr addr, uae_u32 fc)
 
 static void mmu030_put_generic_lrmw(uaecptr addr, uae_u32 val, uae_u32 fc, int size, int flags)
 {
-	const uaecptr laddr = addr;
- 	mmu030_cache_state = CACHE_ENABLE_ALL;
+	uaecptr paddr = addr;
+	mmu030_cache_state = CACHE_ENABLE_ALL;
 	if (fc != 7 && (!tt_enabled || !mmu030_match_lrmw_ttr_access(addr,fc)) && mmu030.enabled) {
 		int atc_line_num = mmu030_logical_is_in_atc(addr, fc, true);
 		if (atc_line_num>=0) {
-			addr = mmu030_put_atc_generic(addr, atc_line_num, fc, flags);
+			paddr = mmu030_put_atc_generic(addr, atc_line_num, fc, flags);
 		} else {
 			mmu030_table_search(addr, fc, true, 0);
 			atc_line_num = mmu030_logical_is_in_atc(addr, fc, true);
-			addr = mmu030_put_atc_generic(addr, atc_line_num, fc, flags);
+			paddr = mmu030_put_atc_generic(addr, atc_line_num, fc, flags);
 		}
 	}
 
-	cacheablecheck(addr);
+	cacheablecheck(paddr);
 	if (unlikely(buserror_regions_active))
-		buserror_region_mmu030(laddr, addr, size == sz_byte ? 1 : (size == sz_word ? 2 : 4), false, flags, fc);
+		buserror_region_mmu030(addr, paddr, size == sz_byte ? 1 : (size == sz_word ? 2 : 4), false, flags, fc);
 	if (size == sz_byte)
-		x_phys_put_byte(addr, val);
+		x_phys_put_byte(paddr, val);
 	else if (size == sz_word)
-		x_phys_put_word(addr, val);
+		x_phys_put_word(paddr, val);
 	else
-		x_phys_put_long(addr, val);
+		x_phys_put_long(paddr, val);
+
+	if (hardware_bus_error) {
+		mmu030_page_fault(addr, false, flags, fc);
+	}
 }
 
 void mmu030_put_generic(uaecptr addr, uae_u32 val, uae_u32 fc, int size, int flags)
 {
-	const uaecptr laddr = addr;
- 	mmu030_cache_state = CACHE_ENABLE_ALL;
+	uaecptr paddr = addr;
+	mmu030_cache_state = CACHE_ENABLE_ALL;
 
 	if (flags & MMU030_SSW_RM) {
 		mmu030_put_generic_lrmw(addr, val, fc, size, flags);
@@ -2449,84 +2496,97 @@ void mmu030_put_generic(uaecptr addr, uae_u32 val, uae_u32 fc, int size, int fla
 	if (fc != 7 && (!tt_enabled || !mmu030_match_ttr_access(addr,fc,true)) && mmu030.enabled) {
 		int atc_line_num = mmu030_logical_is_in_atc(addr, fc, true);
 		if (atc_line_num>=0) {
-			addr = mmu030_put_atc_generic(addr, atc_line_num, fc, flags);
+			paddr = mmu030_put_atc_generic(addr, atc_line_num, fc, flags);
 		} else {
 			mmu030_table_search(addr, fc, true, 0);
 			atc_line_num = mmu030_logical_is_in_atc(addr, fc, true);
-			addr = mmu030_put_atc_generic(addr, atc_line_num, fc, flags);
+			paddr = mmu030_put_atc_generic(addr, atc_line_num, fc, flags);
 		}
 	}
 
-	cacheablecheck(addr);
+	cacheablecheck(paddr);
 	if (unlikely(buserror_regions_active))
-		buserror_region_mmu030(laddr, addr, size == sz_byte ? 1 : (size == sz_word ? 2 : 4), false, flags, fc);
+		buserror_region_mmu030(addr, paddr, size == sz_byte ? 1 : (size == sz_word ? 2 : 4), false, flags, fc);
 	if (size == sz_byte)
-		x_phys_put_byte(addr, val);
+		x_phys_put_byte(paddr, val);
 	else if (size == sz_word)
-		x_phys_put_word(addr, val);
+		x_phys_put_word(paddr, val);
 	else
-		x_phys_put_long(addr, val);
+		x_phys_put_long(paddr, val);
+
+	if (hardware_bus_error) {
+		mmu030_page_fault(addr, false, flags, fc);
+	}
 }
 
 static uae_u32 mmu030_get_generic_lrmw(uaecptr addr, uae_u32 fc, int size, int flags)
 {
-	const uaecptr laddr = addr;
+	uaecptr paddr = addr;
 	uae_u32 v;
 	mmu030_cache_state = CACHE_ENABLE_ALL;
 	if (fc != 7 && (!tt_enabled || !mmu030_match_lrmw_ttr_access(addr,fc)) && mmu030.enabled) {
 		int atc_line_num = mmu030_logical_is_in_atc(addr, fc, true);
 		if (atc_line_num>=0) {
-			addr = mmu030_get_atc_generic(addr, atc_line_num, fc, flags, true);
+			paddr = mmu030_get_atc_generic(addr, atc_line_num, fc, flags, true);
 		} else {
 			mmu030_table_search(addr, fc, true, 0);
 			atc_line_num = mmu030_logical_is_in_atc(addr, fc, true);
-			addr = mmu030_get_atc_generic(addr, atc_line_num, fc, flags, true);
+			paddr = mmu030_get_atc_generic(addr, atc_line_num, fc, flags, true);
 		}
 	}
 
-	cacheablecheck(addr);
+	cacheablecheck(paddr);
 	if (unlikely(buserror_regions_active))
-		buserror_region_mmu030(laddr, addr, size == sz_byte ? 1 : (size == sz_word ? 2 : 4), true, flags, fc);
+		buserror_region_mmu030(addr, paddr, size == sz_byte ? 1 : (size == sz_word ? 2 : 4), true, flags, fc);
 	if (size == sz_byte)
-		v = x_phys_get_byte(addr);
+		v = x_phys_get_byte(paddr);
 	else if (size == sz_word)
-		v = x_phys_get_word(addr);
+		v = x_phys_get_word(paddr);
 	else
-		v = x_phys_get_long(addr);
+		v = x_phys_get_long(paddr);
+
+	if (hardware_bus_error) {
+		mmu030_page_fault(addr, true, flags, fc);
+	}
 
 	return v;
 }
 
 uae_u32 mmu030_get_generic(uaecptr addr, uae_u32 fc, int size, int flags)
 {
-	const uaecptr laddr = addr;
+	uaecptr paddr = addr;
 	uae_u32 v;
 	mmu030_cache_state = CACHE_ENABLE_ALL;
 
 	if (flags & MMU030_SSW_RM) {
-		return mmu030_get_generic_lrmw(addr, fc, size, flags);
+		v = mmu030_get_generic_lrmw(addr, fc, size, flags);
+		return v;
 	}
 
 	if (fc != 7 && (!tt_enabled || !mmu030_match_ttr_access(addr,fc,false)) && mmu030.enabled) {
 		int atc_line_num = mmu030_logical_is_in_atc(addr, fc, false);
 		if (atc_line_num>=0) {
-			addr = mmu030_get_atc_generic(addr, atc_line_num, fc, flags, false);
+			paddr = mmu030_get_atc_generic(addr, atc_line_num, fc, flags, false);
 		} else {
 			mmu030_table_search(addr, fc, false, 0);
 			atc_line_num = mmu030_logical_is_in_atc(addr, fc, false);
-			addr = mmu030_get_atc_generic(addr, atc_line_num, fc, flags, false);
+			paddr = mmu030_get_atc_generic(addr, atc_line_num, fc, flags, false);
 		}
 	}
 
-	cacheablecheck(addr);
+	cacheablecheck(paddr);
 	if (unlikely(buserror_regions_active))
-		buserror_region_mmu030(laddr, addr, size == sz_byte ? 1 : (size == sz_word ? 2 : 4), true, flags, fc);
+		buserror_region_mmu030(addr, paddr, size == sz_byte ? 1 : (size == sz_word ? 2 : 4), true, flags, fc);
 	if (size == sz_byte)
-		v = x_phys_get_byte(addr);
+		v = x_phys_get_byte(paddr);
 	else if (size == sz_word)
-		v = x_phys_get_word(addr);
+		v = x_phys_get_word(paddr);
 	else
-		v = x_phys_get_long(addr);
+		v = x_phys_get_long(paddr);
+
+	if (hardware_bus_error) {
+		mmu030_page_fault(addr, true, flags, fc);
+	}
 
 	return v;
 }
@@ -2534,16 +2594,17 @@ uae_u32 mmu030_get_generic(uaecptr addr, uae_u32 fc, int size, int flags)
 uae_u8 uae_mmu030_check_fc(uaecptr addr, bool write, uae_u32 size)
 {
 	uae_u32 fc = regs.fc030;
+	bool checkwrite = write || islrmw030;
  	mmu030_cache_state = CACHE_ENABLE_ALL;
-	if (fc != 7 && (!tt_enabled || !mmu030_match_ttr_access(addr,fc,write)) && mmu030.enabled) {
-		uae_u32 flags = mmu030_size[size];
-		int atc_line_num = mmu030_logical_is_in_atc(addr, fc, write);
+	if (fc != 7 && (!tt_enabled || !(islrmw030 ? mmu030_match_lrmw_ttr_access(addr, fc) : mmu030_match_ttr_access(addr, fc, write))) && mmu030.enabled) {
+		uae_u32 flags = mmu030_size[size] | (islrmw030 ? MMU030_SSW_RM : 0);
+		int atc_line_num = mmu030_logical_is_in_atc(addr, fc, checkwrite);
 		if (atc_line_num>=0) {
-			addr = mmu030_get_atc_generic(addr, atc_line_num, fc, flags, write);
+			addr = mmu030_get_atc_generic(addr, atc_line_num, fc, flags, checkwrite);
 		} else {
-			mmu030_table_search(addr, fc, write, 0);
-			atc_line_num = mmu030_logical_is_in_atc(addr, fc, write);
-			addr = mmu030_get_atc_generic(addr, atc_line_num, fc, flags, false);
+			mmu030_table_search(addr, fc, checkwrite, 0);
+			atc_line_num = mmu030_logical_is_in_atc(addr, fc, checkwrite);
+			addr = mmu030_get_atc_generic(addr, atc_line_num, fc, flags, checkwrite);
 		}
 	}
 	// MMU inhibited
@@ -2746,6 +2807,11 @@ uaecptr debug_mmu030_translate(uaecptr addr, int fc, bool write, struct mmu_debu
 	}
 	mmu030_table_search(addr, fc, false, 0);
 	return mmu030_get_addr_atc(addr, mmu030_logical_is_in_atc(addr, fc, write), fc, write);
+}
+
+bool mmu030_translation_enabled(void)
+{
+	return mmu030.enabled;
 }
 
 uaecptr mmu030_translate(uaecptr addr, bool super, bool data, bool write)
@@ -3078,11 +3144,12 @@ void m68k_do_rte_mmu030 (uaecptr a7)
 			mmu030_ad_v[i].val = get_long_mmu030(a7 + 0x5c - (i + 1) * 4);
 		}
 
-		regs.wb2_status = v >> 8;
-		regs.wb3_status = mmu030_state_2 >> 8;
+		// Consumed here: left in regs, a later frame would store it again.
+		uae_u8 wb2_status = v >> 8;
+		uae_u8 wb3_status = mmu030_state_2 >> 8;
 		mmu030_state_2 &= 0x00ff;
-		mmu030fixupmod(regs.wb2_status, 1, -1, sr);
-		mmu030fixupmod(regs.wb3_status, 1, -1, sr);
+		mmu030fixupmod(wb2_status, 1, -1, sr);
+		mmu030fixupmod(wb3_status, 1, -1, sr);
 
 		// did we have data fault but DF bit cleared?
 		if (ssw & (MMU030_SSW_DF << 1) && !(ssw & MMU030_SSW_DF)) {
@@ -3549,11 +3616,12 @@ void m68k_do_rte_mmu030c (uaecptr a7)
 			mmu030_ad_v[i].val = get_long_mmu030c(a7 + 0x5c - (i + 1) * 4);
 		}
 
-		regs.wb2_status = v >> 8;
-		regs.wb3_status = mmu030_state_2 >> 8;
+		// Consumed here: left in regs, a later frame would store it again.
+		uae_u8 wb2_status = v >> 8;
+		uae_u8 wb3_status = mmu030_state_2 >> 8;
 		mmu030_state_2 &= 0x00ff;
-		mmu030fixupmod(regs.wb2_status, 1, -1, sr);
-		mmu030fixupmod(regs.wb3_status, 1, -1, sr);
+		mmu030fixupmod(wb2_status, 1, -1, sr);
+		mmu030fixupmod(wb3_status, 1, -1, sr);
 
 		// did we have data fault but DF bit cleared?
 		if (ssw & (MMU030_SSW_DF << 1) && !(ssw & MMU030_SSW_DF)) {

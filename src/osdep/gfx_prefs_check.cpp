@@ -57,6 +57,23 @@ void gfx_DisplayChangeRequested(const int mode)
 	display_change_requested = mode;
 }
 
+// A change reaches this check for two vsyncs (set_config_changed(), then
+// config_check_vsync()), but the blocks below apply their part and return
+// early, so a commit that spans several blocks needs a pass for each. A block
+// that returned early asks for another pass; bounded, so a block whose
+// condition never settles cannot keep re-running, and reset once a pass
+// finds nothing left.
+static int extra_passes = 0;
+
+static int applied_part()
+{
+	if (extra_passes < 8) {
+		extra_passes++;
+		set_config_changed();
+	}
+	return 1;
+}
+
 int check_prefs_changed_gfx()
 {
 	int c = 0;
@@ -75,8 +92,50 @@ int check_prefs_changed_gfx()
 			service_transport_reset();
 	}
 
-	if (!config_changed && !display_change_requested)
+#ifdef AMIBERRY
+	// Keyboard shortcuts: the running emulation listens for the new keys.
+	// Checked on every frame, as native_code is, rather than in the
+	// config_changed passes below: blocks there return early, and a change
+	// left for a later pass can run out of passes.
+	{
+		bool hotkeys_changed = false;
+		const auto copy_hotkey = [&hotkeys_changed](TCHAR* current, const TCHAR* changed, const size_t size) {
+			if (_tcscmp(current, changed)) {
+				_tcsncpy(current, changed, size - 1);
+				current[size - 1] = 0;
+				hotkeys_changed = true;
+			}
+		};
+#define COPY_HOTKEY(field) copy_hotkey(currprefs.field, changed_prefs.field, sizeof currprefs.field / sizeof(TCHAR))
+		COPY_HOTKEY(open_gui);
+		COPY_HOTKEY(quit_amiberry);
+		COPY_HOTKEY(action_replay);
+		COPY_HOTKEY(fullscreen_toggle);
+		COPY_HOTKEY(minimize);
+		COPY_HOTKEY(left_amiga);
+		COPY_HOTKEY(right_amiga);
+		COPY_HOTKEY(screenshot);
+		COPY_HOTKEY(debugger_trigger);
+#undef COPY_HOTKEY
+		if (hotkeys_changed)
+			target_hotkeys_changed(&currprefs);
+	}
+#endif
+	// Debugging features and the GDB port, from the Misc panel or a loaded
+	// configuration: gdb_server_poll() opens, moves or closes the listener
+	// when they change. SegTracker and fsdebug are read at the next boot.
+	currprefs.debugging_features = changed_prefs.debugging_features;
+	currprefs.gdb_port = changed_prefs.gdb_port;
+
+	if (currprefs.multithreaded_denise != changed_prefs.multithreaded_denise) {
+		set_multithreaded_denise(changed_prefs.multithreaded_denise);
+		currprefs.multithreaded_denise = changed_prefs.multithreaded_denise;
+	}
+
+	if (!config_changed && !display_change_requested) {
+		extra_passes = 0;
 		return 0;
+	}
 
 	// Runtime config loads (IPC, D-Bus) change the active config name.
 	refreshtitle();
@@ -485,13 +544,14 @@ int check_prefs_changed_gfx()
 		if (setpause)
 			setpaused(1);
 
-		return 1;
+		return applied_part();
 	}
 
 	bool changed = false;
 	for (int i = 0; i < MAX_CHIPSET_REFRESH_TOTAL; i++) {
-		if (currprefs.cr[i].rate != changed_prefs.cr[i].rate ||
-			currprefs.cr[i].locked != changed_prefs.cr[i].locked) {
+		// Every field of an entry (lace, vsync, resolution, commands...)
+		// can change, not only the rate and lock the panel edits.
+		if (std::memcmp(&currprefs.cr[i], &changed_prefs.cr[i], sizeof(struct chipset_refresh)) != 0) {
 			memcpy(&currprefs.cr[i], &changed_prefs.cr[i], sizeof(struct chipset_refresh));
 			changed = true;
 		}
@@ -502,7 +562,7 @@ int check_prefs_changed_gfx()
 	if (currprefs.chipset_refreshrate != changed_prefs.chipset_refreshrate) {
 		currprefs.chipset_refreshrate = changed_prefs.chipset_refreshrate;
 		init_hz();
-		return 1;
+		return applied_part();
 	}
 
 	if (
@@ -527,7 +587,7 @@ int check_prefs_changed_gfx()
 		get_custom_limits(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
 		fixup_prefs_dimensions(&changed_prefs);
 
-		return 1;
+		return applied_part();
 	}
 
 	//currprefs.win32_norecyclebin = changed_prefs.win32_norecyclebin;
@@ -625,7 +685,7 @@ int check_prefs_changed_gfx()
 #ifndef	_DEBUG
 		setpriority(currprefs.active_capture_priority);
 #endif
-		return 1;
+		return applied_part();
 	}
 
 	if (currprefs.samplersoundcard != changed_prefs.samplersoundcard ||
@@ -648,14 +708,19 @@ int check_prefs_changed_gfx()
 		currprefs.parallel_postscript_detection = changed_prefs.parallel_postscript_detection;
 		_tcscpy(currprefs.ghostscript_parameters, changed_prefs.ghostscript_parameters);
 #ifdef PARALLEL_PORT
-		//closeprinter();
+		// What the reset would do: close the old printer (or print file)
+		// and open the new one, so a printer picked while running prints.
+		initparallel();
 #endif
 	}
 	if (_tcscmp(currprefs.sername, changed_prefs.sername) ||
+		currprefs.use_serial != changed_prefs.use_serial ||
 		currprefs.serial_hwctsrts != changed_prefs.serial_hwctsrts ||
 		currprefs.serial_direct != changed_prefs.serial_direct ||
 		currprefs.serial_demand != changed_prefs.serial_demand) {
 		_tcscpy(currprefs.sername, changed_prefs.sername);
+		// Serial is on with a port: a port picked while running opens it.
+		currprefs.use_serial = changed_prefs.use_serial;
 		currprefs.serial_hwctsrts = changed_prefs.serial_hwctsrts;
 		currprefs.serial_demand = changed_prefs.serial_demand;
 		currprefs.serial_direct = changed_prefs.serial_direct;
@@ -710,7 +775,7 @@ int check_prefs_changed_gfx()
 			imgui_osk_set_language(currprefs.vkbd_language);
 			imgui_osk_set_numpad(currprefs.vkbd_numpad);
 			vkbd_key = get_hotkey_from_config(string(currprefs.vkbd_toggle));
-			vkbd_button = SDL_GetGamepadButtonFromString(currprefs.vkbd_toggle);
+			vkbd_button = gamepad_button_from_config(currprefs.vkbd_toggle);
 			imgui_osk_init();
 		}
 		else
@@ -722,7 +787,7 @@ int check_prefs_changed_gfx()
 
 #ifdef __ANDROID__
 		// Start remains a menu fallback unless explicitly bound to the OSK.
-		enter_gui_button = SDL_GetGamepadButtonFromString(currprefs.open_gui);
+		enter_gui_button = gamepad_button_from_config(currprefs.open_gui);
 		if (enter_gui_button == SDL_GAMEPAD_BUTTON_INVALID
 			&& vkbd_button != SDL_GAMEPAD_BUTTON_START)
 			enter_gui_button = SDL_GAMEPAD_BUTTON_START;
@@ -745,10 +810,13 @@ int check_prefs_changed_gfx()
 		{
 			AmigaMonitor* mon = &AMonitors[0];
 			on_screen_joystick_init(mon->amiga_renderer);
-			int sw = 0, sh = 0;
-			if (g_renderer)
+			// Without a renderer (none could be created) there is nothing to
+			// lay the controls out on yet.
+			if (g_renderer) {
+				int sw = 0, sh = 0;
 				g_renderer->get_drawable_size(mon->amiga_window, &sw, &sh);
-			on_screen_joystick_update_layout(sw, sh, g_renderer->render_quad);
+				on_screen_joystick_update_layout(sw, sh, g_renderer->render_quad);
+			}
 			on_screen_joystick_set_enabled(true);
 		}
 		else
@@ -764,6 +832,7 @@ int check_prefs_changed_gfx()
 		return 1;
 	}
 
+	extra_passes = 0;
 	return 0;
 }
 

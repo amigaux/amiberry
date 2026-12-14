@@ -53,6 +53,7 @@ struct mmu_atc_line mmu_atc_array[ATC_TYPE][ATC_SLOTS][ATC_WAYS];
 bool mmu_pagesize_8k;
 int mmu_pageshift, mmu_pageshift1m;
 uae_u8 mmu_cache_state;
+bool mmu_phys_plain;
 uae_u8 cache_default_ins, cache_default_data;
 
 int mmu060_state;
@@ -62,6 +63,8 @@ static bool locked_rmw_cycle;
 bool rmw_cycle;
 static bool ismoves;
 bool mmu_ttr_enabled, mmu_ttr_enabled_ins, mmu_ttr_enabled_data;
+uae_u8 mmu_write_region_tables[2][512];
+uae_u8 *mmu_write_region = mmu_write_region_tables[0];
 int mmu_atc_ways[2];
 int way_random;
 
@@ -131,11 +134,46 @@ void mmu_make_transparent_region(uaecptr baseaddr, uae_u32 size, int datamode)
 #endif
 }
 
+static void flush_shortcut_cache(uaecptr addr, bool super);
+
+// Mirrors mmu_match_ttr_write() and the regs.mmu_enabled test in mmu_put_*.
+static void mmu_update_write_region(uae_u32 tc)
+{
+	uae_u8 saved = mmu_cache_state;
+	uae_u8 def = cache_default_data & ~CACHE_DISABLE_ALLOCATE;
+	for (int super = 0; super < 2; super++) {
+		for (int r = 0; r < 256; r++) {
+			uaecptr addr = (uaecptr)r << 24;
+			int idx = (super << 8) | r;
+			int res = TTR_NO_MATCH;
+			if (mmu_ttr_enabled) {
+				res = mmu_do_match_ttr(regs.dtt0, addr, super != 0);
+				if (res == TTR_NO_MATCH)
+					res = mmu_do_match_ttr(regs.dtt1, addr, super != 0);
+			}
+			if (res == TTR_OK_MATCH) {
+				mmu_write_region_tables[0][idx] = mmu_cache_state;
+				mmu_write_region_tables[1][idx] = mmu_cache_state;
+			} else if (res == TTR_NO_MATCH && !regs.mmu_enabled && !(tc & MMU_TCR_DWO)) {
+				mmu_write_region_tables[0][idx] = def;
+				mmu_write_region_tables[1][idx] = def | CACHE_DISABLE_ALLOCATE;
+			} else {
+				mmu_write_region_tables[0][idx] = MMU_WRITE_REGION_SLOW;
+				mmu_write_region_tables[1][idx] = MMU_WRITE_REGION_SLOW;
+			}
+		}
+	}
+	mmu_cache_state = saved;
+	mmu_set_cache_default_data(cache_default_data);
+}
+
 void mmu_tt_modified (void)
 {
+	flush_shortcut_cache(0xffffffff, 0);
 	mmu_ttr_enabled_ins = ((regs.itt0 | regs.itt1) & MMU_TTR_BIT_ENABLED) != 0;
 	mmu_ttr_enabled_data = ((regs.dtt0 | regs.dtt1) & MMU_TTR_BIT_ENABLED) != 0;
 	mmu_ttr_enabled = mmu_ttr_enabled_ins || mmu_ttr_enabled_data;
+	mmu_update_write_region(regs.tcr);
 }
 
 
@@ -361,13 +399,13 @@ static void flush_shortcut_cache(uaecptr addr, bool super)
 		memset(&atc_data_cache_read, 0xff, sizeof atc_data_cache_read);
 		memset(&atc_data_cache_write, 0xff, sizeof atc_data_cache_write);
 	} else {
-		for (int i = 0; i < MMUFASTCACHE_ENTRIES; i++) {
-			uae_u32 idx = ((addr & mmu_pagemaski) >> mmu_pageshift1m) | (super ? 1 : 0);
-			if (atc_data_cache_read[i].log == idx)
-				atc_data_cache_read[i].log = 0xffffffff;
-			if (atc_data_cache_write[i].log == idx)
-				atc_data_cache_write[i].log = 0xffffffff;
-		}
+		// Direct-mapped: an entry for idx can only live in slot idx & (MMUFASTCACHE_ENTRIES - 1).
+		uae_u32 idx = ((addr & mmu_pagemaski) >> mmu_pageshift1m) | (super ? 1 : 0);
+		uae_u32 i = idx & (MMUFASTCACHE_ENTRIES - 1);
+		if (atc_data_cache_read[i].log == idx)
+			atc_data_cache_read[i].log = 0xffffffff;
+		if (atc_data_cache_write[i].log == idx)
+			atc_data_cache_write[i].log = 0xffffffff;
 	}
 #endif
 }
@@ -375,18 +413,6 @@ static void flush_shortcut_cache(uaecptr addr, bool super)
 static ALWAYS_INLINE int mmu_get_fc(bool super, bool data)
 {
 	return (super ? 4 : 0) | (data ? 1 : 2);
-}
-
-void mmu_hardware_bus_error(uaecptr addr, uae_u32 v, bool read, bool ins, int size)
-{
-	uae_u32 fc;
-	
-	if (ismoves) {
-		fc = read ? regs.sfc : regs.dfc;
-	} else {
-		fc = (regs.s ? 4 : 0) | (ins ? 2 : 1);
-	}
-	mmu_bus_error(addr, v, fc, !read, size, 0, true);
 }
 
 bool mmu_is_super_access(bool read)
@@ -528,12 +554,13 @@ void mmu_bus_error(uaecptr addr, uae_u32 val, int fc, bool write, int size,uae_u
 	rmw_cycle = false;
 	locked_rmw_cycle = false;
 	regs.mmu_fault_addr = addr;
+	hardware_bus_error = 0;
 
 #if 0
 	activate_debugger ();
 #endif
 
-	cache_default_data &= ~CACHE_DISABLE_ALLOCATE;
+	mmu_set_cache_default_data(cache_default_data & ~CACHE_DISABLE_ALLOCATE);
 
 	THROW(2);
 }
@@ -546,66 +573,6 @@ void mmu_bus_error(uaecptr addr, uae_u32 val, int fc, bool write, int size,uae_u
  * read from mmu with the long path (and allocate ATC entry if needed)
  */
 
-/* check if an address matches a ttr */
-static int mmu_do_match_ttr(uae_u32 ttr, uaecptr addr, bool super)
-{
-	if (ttr & MMU_TTR_BIT_ENABLED)	{	/* TTR enabled */
-		uae_u8 msb, mask;
-		
-		msb = ((addr ^ ttr) & MMU_TTR_LOGICAL_BASE) >> 24;
-		mask = (ttr & MMU_TTR_LOGICAL_MASK) >> 16;
-		
-		if (!(msb & ~mask)) {
-			
-			if ((ttr & MMU_TTR_BIT_SFIELD_ENABLED) == 0) {
-				if (((ttr & MMU_TTR_BIT_SFIELD_SUPER) == 0) != (super == 0)) {
-					return TTR_NO_MATCH;
-				}
-			}
-			if (ttr & MMU_TTR_CACHE_DISABLE) {
-				mmu_cache_state = CACHE_DISABLE_MMU;
-			} else {
-				mmu_cache_state = CACHE_ENABLE_ALL;
-				if (ttr & MMU_TTR_CACHE_MODE) {
-					mmu_cache_state |= CACHE_ENABLE_COPYBACK;
-				}
-			}
-			return (ttr & MMU_TTR_BIT_WRITE_PROTECT) ? TTR_NO_WRITE : TTR_OK_MATCH;
-		}
-	}
-	return TTR_NO_MATCH;
-}
-
-int mmu_match_ttr_ins(uaecptr addr, bool super)
-{
-	int res;
-	
-	if (!mmu_ttr_enabled_ins)
-		return TTR_NO_MATCH;
-	res = mmu_do_match_ttr(regs.itt0, addr, super);
-	if (res == TTR_NO_MATCH)
-		res = mmu_do_match_ttr(regs.itt1, addr, super);
-	return res;
-}
-
-int mmu_match_ttr(uaecptr addr, bool super, bool data)
-{
-	int res;
-	
-	if (!mmu_ttr_enabled)
-		return TTR_NO_MATCH;
-	if (data) {
-		res = mmu_do_match_ttr(regs.dtt0, addr, super);
-		if (res == TTR_NO_MATCH)
-			res = mmu_do_match_ttr(regs.dtt1, addr, super);
-	} else {
-		res = mmu_do_match_ttr(regs.itt0, addr, super);
-		if (res == TTR_NO_MATCH)
-			res = mmu_do_match_ttr(regs.itt1, addr, super);
-	}
-	return res;
-}
-
 void mmu_bus_error_ttr_write_fault(uaecptr addr, bool super, bool data, uae_u32 val, int size)
  {
 	 uae_u32 status = 0;
@@ -616,39 +583,29 @@ void mmu_bus_error_ttr_write_fault(uaecptr addr, bool super, bool data, uae_u32 
 	mmu_bus_error(addr, val, mmu_get_fc (super, data), true, size, status, false);
 }
 
-int mmu_match_ttr_write(uaecptr addr, bool super, bool data, uae_u32 val, int size)
+// A hardware bus error while accessing a descriptor only sets hardware_bus_error,
+// so raise it for the table walk's CATCH.
+static void desc_bus_error_check(void)
 {
-	int res = TTR_NO_MATCH;
-	if (mmu_ttr_enabled) {
-		res = mmu_match_ttr(addr, super, data);
+	if (hardware_bus_error) {
+		hardware_bus_error = 0;
+		THROW(2);
 	}
-	if (res == TTR_NO_WRITE || (res == TTR_NO_MATCH && !regs.mmu_enabled && (regs.tcr & MMU_TCR_DWO)))
-		mmu_bus_error_ttr_write_fault(addr, super, data, val, size);
-	return res;
 }
-
-int mmu_match_ttr_maybe_write(uaecptr addr, bool super, bool data, int size, bool write)
-{
-	int res = TTR_NO_MATCH;
-	if (mmu_ttr_enabled) {
-		res = mmu_match_ttr(addr, super, data);
-	}
-	if (write && ((res == TTR_NO_WRITE) || (res == TTR_NO_MATCH && !regs.mmu_enabled && (regs.tcr & MMU_TCR_DWO))))
-		mmu_bus_error_ttr_write_fault(addr, super, data, 0, size);
-	return res;
-}
-
 // Descriptor read accesses can use data cache but never allocate new cache lines.
 static uae_u32 desc_get_long(uaecptr addr)
 {
 	mmu_cache_state = ce_cachable[addr >>16] | CACHE_DISABLE_ALLOCATE;
-	return x_phys_get_long(addr);
+	uae_u32 v = x_phys_get_long(addr);
+	desc_bus_error_check();
+	return v;
 }
 // Write accesses probably are always pushed to memory
 static void desc_put_long(uaecptr addr, uae_u32 v)
 {
 	mmu_cache_state = CACHE_DISABLE_MMU;
 	x_phys_put_long(addr, v);
+	desc_bus_error_check();
 }
 
 /*
@@ -853,6 +810,48 @@ static void mmu_add_cache(uaecptr addr, uaecptr phys, bool super, bool data, boo
 	}
 }
 
+uaecptr REGPARAM2 mmu_translate_ins_slow(uaecptr addr, int size)
+{
+	bool super = regs.s != 0;
+	mmu_cache_state = cache_default_ins;
+	int ttr = mmu_match_ttr_ins(addr, super);
+	if (ttr == TTR_NO_MATCH && regs.mmu_enabled)
+		return mmu_translate(addr, 0, super, false, false, size);
+	// TTR hit or MMU off: identity mapping. With MMU off the cache state comes
+	// from cache_default_*, which exceptions change temporarily, so only the
+	// plain path (which ignores the cache state) may keep it.
+	if (ttr != TTR_NO_MATCH || mmu_phys_plain)
+		mmu_add_cache(addr, addr & mmu_pagemaski, super, false, false);
+	return addr;
+}
+
+uaecptr REGPARAM2 mmu_translate_data_read_slow(uaecptr addr, int size)
+{
+	bool super = regs.s != 0;
+	mmu_cache_state = cache_default_data;
+	int ttr = mmu_match_ttr(addr, super, true);
+	if (ttr == TTR_NO_MATCH && regs.mmu_enabled)
+		return mmu_translate(addr, 0, super, true, false, size);
+	if (ttr != TTR_NO_MATCH || mmu_phys_plain)
+		mmu_add_cache(addr, addr & mmu_pagemaski, super, true, false);
+	return addr;
+}
+
+uaecptr REGPARAM2 mmu_translate_data_write_slow(uaecptr addr, uae_u32 val, int size)
+{
+	bool super = regs.s != 0;
+	mmu_cache_state = cache_default_data;
+	int ttr = TTR_NO_MATCH;
+	if (mmu_ttr_enabled)
+		ttr = mmu_match_ttr_write(addr, super, true, val, size);
+	if (ttr == TTR_NO_MATCH && regs.mmu_enabled)
+		return mmu_translate(addr, val, super, true, true, size);
+	// TTR_NO_WRITE has already faulted, so this is a writable identity mapping.
+	if (ttr != TTR_NO_MATCH || mmu_phys_plain)
+		mmu_add_cache(addr, addr & mmu_pagemaski, super, true, true);
+	return addr;
+}
+
 uaecptr debug_mmu_translate(uaecptr addr, uae_u32 val, bool super, bool data, bool write, int size, struct mmu_debug_data **mdd)
 {
 	memset(&mddm, 0, sizeof(struct mmu_debug_data));
@@ -997,14 +996,14 @@ static void misalignednotfirstcheck(uaecptr addr)
 	misalignednotfirst (addr);
 }
 
-uae_u16 REGPARAM2 mmu_get_word_unaligned(uaecptr addr, bool data)
+uae_u16 REGPARAM2 mmu_get_word_unaligned(uaecptr addr)
 {
 	uae_u16 res;
 
-	res = (uae_u16)mmu_get_byte(addr, data, sz_word) << 8;
+	res = (uae_u16)mmu_get_byte(addr, true, sz_word) << 8;
 	SAVE_EXCEPTION;
 	TRY(prb) {
-		res |= mmu_get_byte(addr + 1, data, sz_word);
+		res |= mmu_get_byte(addr + 1, true, sz_word);
 		RESTORE_EXCEPTION;
 	}
 	CATCH(prb) {
@@ -1015,15 +1014,15 @@ uae_u16 REGPARAM2 mmu_get_word_unaligned(uaecptr addr, bool data)
 	return res;
 }
 
-uae_u32 REGPARAM2 mmu_get_long_unaligned(uaecptr addr, bool data)
+uae_u32 REGPARAM2 mmu_get_long_unaligned(uaecptr addr)
 {
 	uae_u32 res;
 
 	if (likely(!(addr & 1))) {
-		res = (uae_u32)mmu_get_word(addr, data, sz_long) << 16;
+		res = (uae_u32)mmu_get_word(addr, sz_long) << 16;
 		SAVE_EXCEPTION;
 		TRY(prb) {
-			res |= mmu_get_word(addr + 2, data, sz_long);
+			res |= mmu_get_word(addr + 2, sz_long);
 			RESTORE_EXCEPTION;
 		}
 		CATCH(prb) {
@@ -1032,12 +1031,12 @@ uae_u32 REGPARAM2 mmu_get_long_unaligned(uaecptr addr, bool data)
 			THROW_AGAIN(prb);
 		} ENDTRY
 	} else {
-		res = (uae_u32)mmu_get_byte(addr, data, sz_long) << 8;
+		res = (uae_u32)mmu_get_byte(addr, true, sz_long) << 8;
 		SAVE_EXCEPTION;
 		TRY(prb) {
-			res = (res | mmu_get_byte(addr + 1, data, sz_long)) << 8;
-			res = (res | mmu_get_byte(addr + 2, data, sz_long)) << 8;
-			res |= mmu_get_byte(addr + 3, data, sz_long);
+			res = (res | mmu_get_byte(addr + 1, true, sz_long)) << 8;
+			res = (res | mmu_get_byte(addr + 2, true, sz_long)) << 8;
+			res |= mmu_get_byte(addr + 3, true, sz_long);
 			RESTORE_EXCEPTION;
 		}
 		CATCH(prb) {
@@ -1351,31 +1350,45 @@ void REGPARAM2 dfc_put_byte(uaecptr addr, uae_u8 val)
 
 void mmu_get_move16(uaecptr addr, uae_u32 *v, bool data, int size)
 {
+	uaecptr paddr;
 	bool super = regs.s != 0;
 
 	addr &= ~15;
+	paddr = addr;
 	if ((!mmu_ttr_enabled || mmu_match_ttr(addr,super,data) == TTR_NO_MATCH) && regs.mmu_enabled) {
-		addr = mmu_translate(addr, 0, super, data, false, size);
+		paddr = mmu_translate(addr, 0, super, data, false, size);
 	}
 	// MOVE16 read and cache miss: do not allocate new cache line
 	mmu_cache_state |= CACHE_DISABLE_ALLOCATE;
 	for (int i = 0; i < 4; i++) {
-		v[i] = x_phys_get_long(addr + i * 4);
+		v[i] = x_phys_get_long(paddr + i * 4);
+		if (hardware_bus_error)
+			break;
+	}
+	if (hardware_bus_error) {
+		mmu_bus_error(addr, v[0], FC_DATA, false, size, MMU_FSLW_RE, true);
 	}
 }
 
 void mmu_put_move16(uaecptr addr, uae_u32 *val, bool data, int size)
 {
+	uaecptr paddr;
 	bool super = regs.s != 0;
 
 	addr &= ~15;
+	paddr = addr;
 	if ((!mmu_ttr_enabled || mmu_match_ttr_write(addr,super,data,val[0],size) == TTR_NO_MATCH) && regs.mmu_enabled) {
-		addr = mmu_translate(addr, val[0], super, data, true, size);
+		paddr = mmu_translate(addr, val[0], super, data, true, size);
 	}
 	// MOVE16 write invalidates existing line and also does not allocate new cache lines.
 	mmu_cache_state = CACHE_DISABLE_MMU;
 	for (int i = 0; i < 4; i++) {
-		x_phys_put_long(addr + i * 4, val[i]);
+		x_phys_put_long(paddr + i * 4, val[i]);
+		if (hardware_bus_error)
+			break;
+	}
+	if (hardware_bus_error) {
+		mmu_bus_error(addr, val[0], FC_DATA, true, size, MMU_FSLW_WE, true);
 	}
 }
 
@@ -1408,9 +1421,6 @@ void REGPARAM2 mmu_op_real(uae_u32 opcode, uae_u16 extra)
 		flush_internals();
 #ifdef WITH_PPC
 		uae_ppc_mark_code_cache_dirty();
-#endif
-#ifdef USE_JIT
-		flush_icache(0);
 #endif
 	} else if ((opcode & 0x0FD8) == 0x0548) { // PTEST (68040)
 		bool write;
@@ -1527,6 +1537,13 @@ void REGPARAM2 mmu_set_funcs(void)
 	if (currprefs.mmu_model != 68040 && currprefs.mmu_model != 68060)
 		return;
 
+	bool plain = !(currprefs.cpu_memory_cycle_exact || currprefs.cpu_compatible);
+	if (plain != mmu_phys_plain) {
+		// MMU-off identity entries are only cached in plain mode.
+		mmu_phys_plain = plain;
+		flush_shortcut_cache(0xffffffff, 0);
+	}
+
 	x_phys_get_iword = phys_get_word;
 	x_phys_get_ilong = phys_get_long;
 	x_phys_get_byte = phys_get_byte;
@@ -1594,6 +1611,7 @@ uae_u16 REGPARAM2 mmu_set_tc(uae_u16 tc)
 			cache_default_data = (dc & 1) ? CACHE_ENABLE_COPYBACK | CACHE_ENABLE_ALL : CACHE_ENABLE_ALL;
 	}
 
+	mmu_update_write_region(tc);
 	mmu_flush_atc_all(true);
 
 	write_log(_T("%d MMU: TC=%04x enabled=%d page8k=%d PC=%08x\n"), currprefs.mmu_model, tc, regs.mmu_enabled, mmu_pagesize_8k, m68k_getpc());
@@ -1803,17 +1821,17 @@ void REGPARAM2 mmu060_put_rmw_bitfield (uae_u32 dst, uae_u32 bdata[2], uae_u32 v
 
 
 #ifndef __cplusplus
-jmp_buf __exbuf;
+uae_jmp_buf __exbuf;
 int     __exvalue;
 #define MAX_TRY_STACK 256
 static int s_try_stack_size=0;
-static jmp_buf s_try_stack[MAX_TRY_STACK];
-jmp_buf* __poptry(void) {
+static uae_jmp_buf s_try_stack[MAX_TRY_STACK];
+uae_jmp_buf* __poptry(void) {
 	if (s_try_stack_size>0) {
 		s_try_stack_size--;
 		if (s_try_stack_size == 0)
 			return NULL;
-		memcpy(&__exbuf,&s_try_stack[s_try_stack_size-1],sizeof(jmp_buf));
+		memcpy(&__exbuf,&s_try_stack[s_try_stack_size-1],sizeof(uae_jmp_buf));
 		// fprintf(stderr,"pop jmpbuf=%08x\n",s_try_stack[s_try_stack_size][0]);
 		return &s_try_stack[s_try_stack_size-1];
 	}
@@ -1823,10 +1841,10 @@ jmp_buf* __poptry(void) {
 		abort();
 	}
 }
-void __pushtry(jmp_buf* j) {
+void __pushtry(uae_jmp_buf* j) {
 	if (s_try_stack_size<MAX_TRY_STACK) {
 		// fprintf(stderr,"push jmpbuf=%08x\n",(*j)[0]);
-		memcpy(&s_try_stack[s_try_stack_size],j,sizeof(jmp_buf));
+		memcpy(&s_try_stack[s_try_stack_size],j,sizeof(uae_jmp_buf));
 		s_try_stack_size++;
 	} else {
 		fprintf(stderr,"try stack overflow...\n");

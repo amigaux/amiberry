@@ -4,11 +4,9 @@
 #include "amiberry_gfx.h"
 #include "imgui_panels.h"
 #include "gui/gui_handling.h"
-#include "fsdb_host.h"
 #include "amiberry_update.h"
 #include "amiberry_update_asset_policy.h"
 #include "target.h"
-#include "irenderer.h"
 #ifdef USE_OPENGL
 #include "opengl_renderer.h"
 #include "gl_platform.h"
@@ -363,11 +361,19 @@ void render_panel_about()
 	ImGui::Separator();
 	ImGui::Spacing();
 
-	render_update_section();
+#ifdef __ANDROID__
+	// The app store updates the Android app.
+	constexpr bool show_update_section = false;
+#else
+	constexpr bool show_update_section = true;
+#endif
+	if (show_update_section) {
+		render_update_section();
 
-	ImGui::Spacing();
-	ImGui::Separator();
-	ImGui::Spacing();
+		ImGui::Spacing();
+		ImGui::Separator();
+		ImGui::Spacing();
+	}
 
 	static auto about_long_text =
 		"This program is free software: you can redistribute it and/or modify\n"

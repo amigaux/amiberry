@@ -30,7 +30,6 @@
 #include "zfile.h"
 #include "uae.h"
 #include "gui.h"
-#include "debug.h"
 #ifdef WITH_SNDBOARD
 #include "sndboard.h"
 #endif
@@ -710,14 +709,21 @@ static void do_extra_channels(int idx, int ch, int *data1, int *data2, int *data
 	} else if (ch == 1) {
 		int datas[1];
 		samplexx_anti_handler(datas, idx, 1);
+		// A mono stream goes to both sides, mixed with each side's own sample
 		int d1 = *data1 + datas[0];
 		if (d1 < -32768)
 			d1 = -32768;
 		if (d1 > 32767)
 			d1 = 32767;
 		*data1 = d1;
-		if (data2)
-			*data2 = d1;
+		if (data2) {
+			int d2 = *data2 + datas[0];
+			if (d2 < -32768)
+				d2 = -32768;
+			if (d2 > 32767)
+				d2 = 32767;
+			*data2 = d2;
+		}
 	} else if (ch > 2) {
 		int datas[AUDIO_CHANNEL_MAX_STREAM_CH];
 		samplexx_anti_handler(datas, idx, 6);
@@ -2082,7 +2088,7 @@ void audio_reset (void)
 		for (i = 0; i < AUDIO_CHANNELS_PAULA; i++) {
 			cdp = &audio_channel[i];
 			memset (cdp, 0, sizeof *audio_channel);
-			cdp->per = static_cast<int>(PERIOD_MAX) - 1;
+			cdp->per = PERIOD_MAX;
 			cdp->data.mixvol = 0;
 			cdp->evtime = MAX_EV;
 		}
@@ -2226,6 +2232,11 @@ void set_audio (void)
 	sound_paula_volume[0] = sound_paula_volume[1] = (100 - currprefs.sound_volume_paula) * 32768 / 100;
 #ifdef WITH_SNDBOARD
 	sndboard_ext_volume();
+#endif
+#ifdef AHI
+	// The AHI stream is separate from Paula's, so refresh its gain here too:
+	// with Paula sound off, init_audio() below never reaches set_volume().
+	ahi_apply_volume();
 #endif
 
 	if (1) { // always reset if (1 || ch >= 0) {
@@ -2735,7 +2746,7 @@ void AUDxPER (int nr, uae_u16 v)
 		per = PERIOD_MIN_NONCE * CYCLE_UNIT;
 	}
 
-	if (cdp->per == PERIOD_MAX - 1 && per != PERIOD_MAX - 1) {
+	if (cdp->per >= PERIOD_MAX && per < PERIOD_MAX) {
 		cdp->evtime = CYCLE_UNIT;
 		if (isaudio ()) {
 			schedule_audio ();
@@ -2877,7 +2888,7 @@ uae_u8 *restore_audio (int nr, uae_u8 *src)
 	acd->len = restore_u16 ();
 	acd->wlen = restore_u16 ();
 	uae_u16 p = restore_u16 ();
-	acd->per = p ? p * CYCLE_UNIT : static_cast<int>(PERIOD_MAX);
+	acd->per = p ? p * CYCLE_UNIT : PERIOD_MAX;
 	acd->dat = acd->dat2 = restore_u16 ();
 	acd->lc = restore_u32 ();
 	acd->pt = restore_u32 ();
@@ -2909,7 +2920,7 @@ uae_u8 *save_audio (int nr, size_t *len, uae_u8 *dstptr)
 	save_u8 ((acd->dr ? 1 : 0) | (acd->dsr ? 2 : 0) | 0x80);
 	save_u16 (acd->len);
 	save_u16 (acd->wlen);
-	save_u16 (acd->per == PERIOD_MAX ? 0 : acd->per / CYCLE_UNIT);
+	save_u16 (acd->per >= PERIOD_MAX ? 0 : acd->per / CYCLE_UNIT);
 	save_u16 (acd->dat);
 	save_u32 (acd->lc);
 	save_u32 (acd->pt);

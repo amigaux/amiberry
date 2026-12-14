@@ -31,11 +31,12 @@ permissions:
 
 env:
   QEMU_UAE_RELEASE_REPO: BlitterStudio/amiberry-qemu-uae
-  QEMU_UAE_RELEASE_TAG: v11.0.1-amiberry.7
+  QEMU_UAE_RELEASE_TAG: v11.1.4-amiberry.2
   GH_TOKEN: ${{ github.token }}
 
 jobs:
   build-macOS:
+    name: build-macOS-${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.arch == 'intel' && 120 || 45 }}
     permissions:
@@ -78,7 +79,6 @@ jobs:
 
           glib_prefix="$(brew --prefix glib)"
           test -f "$glib_prefix/lib/libglib-2.0.0.dylib"
-          test -f "$glib_prefix/lib/libgmodule-2.0.0.dylib"
 
       - name: Install dependencies (Homebrew)
         run: |
@@ -106,7 +106,32 @@ jobs:
 
       - name: Build for macOS (${{ matrix.name }})
         run: |
-          cmake -B build -DQEMU_UAE_PLUGIN="$QEMU_UAE_PLUGIN" && cmake --build build -j$(sysctl -n hw.ncpu)
+          cmake -B build -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" -DQEMU_UAE_PLUGIN="$QEMU_UAE_PLUGIN" && cmake --build build -j$(sysctl -n hw.ncpu)
+
+      # GPL/LGPL compliance: record which Homebrew libraries this leg's build
+      # actually bundled, at the exact keg versions. The merge job turns the
+      # per-arch scans into the third-party source archive attached to the
+      # release. Tag builds only; PR/branch builds are untouched.
+      - name: Scan bundled third-party libraries (release tags)
+        if: github.ref_type == 'tag'
+        run: |
+          case "${{ matrix.arch }}" in
+            intel) scan_arch=x86_64 ;;
+            *) scan_arch=arm64 ;;
+          esac
+          python3 packaging/sources/collect-third-party-sources.py scan \
+            --app build/Amiberry.app \
+            --variant macos \
+            --arch "$scan_arch" \
+            --out "third-party-scan-${scan_arch}.json"
+
+      - name: Upload third-party scan for the release
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@v7
+        with:
+          name: third-party-scan-${{ matrix.arch }}
+          path: third-party-scan-*.json
+          retention-days: 1
 
       - name: Archive intermediate app bundle
         run: |
@@ -126,6 +151,11 @@ jobs:
     permissions:
       contents: read
       actions: write
+    env:
+      # Pull requests from forks get no repository secrets, so signing and
+      # notarization run only where the Apple credentials are available. The
+      # bundle and dependency checks above run for every pull request.
+      SIGN_MACOS: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     steps:
       - name: Check out repository code
         uses: actions/checkout@v6
@@ -411,6 +441,7 @@ jobs:
           fi
 
       - name: Install the Apple certificate
+        if: env.SIGN_MACOS == 'true'
         env:
           APPLE_DEVID_CERT_BASE64: ${{ secrets.APPLE_DEVID_CERT_BASE64 }}
           APPLE_DEVID_CERT_P12_PASSWORD: ${{ secrets.APPLE_DEVID_CERT_P12_PASSWORD }}
@@ -428,6 +459,7 @@ jobs:
           security list-keychains -d user -s $KEYCHAIN_PATH
 
       - name: Codesign the dylibs
+        if: env.SIGN_MACOS == 'true'
         env:
           CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
         run: |
@@ -443,22 +475,26 @@ jobs:
           done
 
       - name: Codesign the app
+        if: env.SIGN_MACOS == 'true'
         env:
           CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
         run: |
           codesign -s "$CODESIGN_IDENTITY" -f -o runtime,hard --entitlements packaging/macos/Amiberry.entitlements universal-app/Amiberry.app
 
       - name: Verify app entitlements and signature
+        if: env.SIGN_MACOS == 'true'
         run: |
           codesign -d --entitlements :- universal-app/Amiberry.app
           codesign --verify --deep --strict universal-app/Amiberry.app
           echo "Signature verification passed"
 
       - name: Create a zip to send to the notary service
+        if: env.SIGN_MACOS == 'true'
         run: |
           ditto -c -k --keepParent universal-app/Amiberry.app Amiberry-${{ github.sha }}-macOS-universal.zip
 
       - name: Send the file to be notarized by Apple
+        if: env.SIGN_MACOS == 'true'
         run: |
           set -uo pipefail
           ZIP="Amiberry-${{ github.sha }}-macOS-universal.zip"
@@ -484,8 +520,22 @@ jobs:
           fi
 
       - name: Staple the notary receipt to the application bundle
+        if: env.SIGN_MACOS == 'true'
         run: |
-          xcrun stapler staple universal-app/Amiberry.app
+          # Right after notarization is accepted, fetching the ticket from
+          # Apple's CloudKit service can fail ("The network connection was
+          # lost", error 68) until it has propagated: retry with a pause.
+          for attempt in 1 2 3 4 5 6; do
+            if xcrun stapler staple universal-app/Amiberry.app; then
+              break
+            fi
+            if [ "$attempt" -eq 6 ]; then
+              echo "::error::Stapling failed after $attempt attempts"
+              exit 1
+            fi
+            echo "Stapling failed (attempt $attempt); retrying in 30 seconds"
+            sleep 30
+          done
           rm Amiberry-${{ github.sha }}-macOS-universal.zip
 
       - name: Create DMG package
@@ -514,16 +564,42 @@ jobs:
           cp packaging/dmg/AppDMGBackground.tiff "$STAGING/.background/background.tiff"
 
           # Create a writable DMG, apply Finder layout/background, then compress.
+          # A runner's disk image services can briefly refuse a new image with
+          # "Resource busy", so retry the create with backoff.
           RW_DMG="${DMG_NAME}-rw.dmg"
-          hdiutil create -volname "Amiberry" \
-            -srcfolder "$STAGING" \
-            -ov -format UDRW \
-            "$RW_DMG"
+          for attempt in 1 2 3 4 5; do
+            if hdiutil create -volname "Amiberry" \
+              -srcfolder "$STAGING" \
+              -ov -format UDRW \
+              "$RW_DMG"; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "::error::hdiutil create failed after $attempt attempts"
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
 
           DEVICE=""
+
+          # Spotlight/QuickLook or diskimages-helper can still hold the
+          # freshly-scripted volume open ("Resource busy", hdiutil exit 16),
+          # so retry with backoff and force-detach only as a last resort.
+          detach_dmg() {
+            local dev="$1" i
+            for i in 1 2 3 4 5; do
+              if hdiutil detach "$dev"; then
+                return 0
+              fi
+              sleep $((i * 5))
+            done
+            hdiutil detach -force "$dev"
+          }
+
           cleanup() {
             if [ -n "$DEVICE" ]; then
-              hdiutil detach "$DEVICE" || true
+              detach_dmg "$DEVICE" || true
             fi
           }
           trap cleanup EXIT
@@ -535,7 +611,7 @@ jobs:
           fi
 
           osascript packaging/dmg/AppDMGSetup.scpt "Amiberry"
-          hdiutil detach "$DEVICE"
+          detach_dmg "$DEVICE"
           DEVICE=""
           trap - EXIT
 
@@ -552,10 +628,45 @@ jobs:
           path: Amiberry-*.dmg
           retention-days: 7
 
+      # GPL/LGPL compliance: build the third-party source archive for this
+      # release from the per-arch scans of the two build legs, and offer it
+      # next to the DMG. Tag builds only.
+      - name: Download third-party scans
+        if: github.ref_type == 'tag'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: third-party-scan-*
+          path: third-party-scans
+          merge-multiple: true
+
+      - name: Collect third-party sources for the release
+        if: github.ref_type == 'tag'
+        env:
+          # For homebrew-core history lookups when a pinned (e.g. Intel) keg
+          # is older than the current formula.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 packaging/sources/collect-third-party-sources.py assemble \
+            --scan third-party-scans/third-party-scan-x86_64.json \
+            --scan third-party-scans/third-party-scan-arm64.json \
+            --tag "${{ github.ref_name }}" \
+            --out "amiberry-${{ github.ref_name }}-third-party-sources.tar.xz"
+
+      - name: Upload third-party sources for the release
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@v7
+        with:
+          name: amiberry-third-party-sources
+          path: amiberry-*-third-party-sources.tar.xz
+          retention-days: 7
+
   build-ubuntu:
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container }}
-    timeout-minutes: 30
+    # The 24.04-amd64 job also runs the test suite, except the slow settings
+    # tests: test-settings-schema runs the schema test against its package,
+    # and settings-apply.yml runs the apply test nightly.
+    timeout-minutes: 45
     permissions:
       contents: read
       actions: write
@@ -661,7 +772,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build file zip libflac-dev libmpeg2-4-dev libpng-dev libwebp-dev libasound2-dev libmpg123-dev libportmidi-dev libserialport-dev libenet-dev libpcap-dev libzstd-dev libcurl4-openssl-dev nlohmann-json3-dev libdbus-1-dev libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev
+          sudo apt-get install -y build-essential cmake ninja-build file zip libflac-dev libmpeg2-4-dev libpng-dev libwebp-dev libasound2-dev libmpg123-dev libportmidi-dev libserialport-dev libenet-dev libpcap-dev libzstd-dev libcurl4-openssl-dev libssl-dev nlohmann-json3-dev libdbus-1-dev libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev
 
       - name: Install SDL3 and SDL3_image
         if: matrix.sdl_source == 'setup-sdl'
@@ -685,7 +796,7 @@ jobs:
 
       - name: Verify QEMU-UAE plugin dependencies
         run: |
-          for needed in libglib-2.0.so.0 libgmodule-2.0.so.0 libz.so.1; do
+          for needed in libglib-2.0.so.0 libz.so.1; do
             readelf -d "$QEMU_UAE_PLUGIN" | grep -F "Shared library: [$needed]"
           done
 
@@ -717,7 +828,8 @@ jobs:
           sudo apt-get install -y ripgrep python3 ffmpeg
           # Retain the compiled /usr installation while relocation tests run its copied binary.
           sudo cmake --install build
-          tests/run_tests.sh /usr/bin/amiberry
+          pkg-config --atleast-version=3.0.0 libcrypto
+          tests/run_tests.sh --skip-slow /usr/bin/amiberry
 
       - name: Verify QEMU-UAE plugin in DEB
         run: |
@@ -746,6 +858,61 @@ jobs:
           name: ${{ matrix.artifact_name }}
           path: amiberry-*.zip
 
+  test-host-architecture:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository code
+        uses: actions/checkout@v6
+
+      - name: Verify the 64-bit host ABI policy
+        run: bash tests/test_host_architecture.sh
+
+  # The test suite's settings schema test (one of tests/run_tests.sh's
+  # SLOW_TESTS) against the Ubuntu 24.04 package, beside the other jobs: it
+  # regenerates the availability, transition and preset tables and loads
+  # every preset level (about 12 minutes). The other slow test, the settings
+  # apply test, runs nightly (settings-apply.yml).
+  test-settings-schema:
+    needs: [build-ubuntu]
+    # Another Ubuntu leg's failure does not stop it; a failed 24.04 leg
+    # leaves no package, and the download fails.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Check out repository code
+        uses: actions/checkout@v6
+
+      - name: Download Ubuntu 24.04 package
+        uses: actions/download-artifact@v8
+        with:
+          name: amiberry-ubuntu-24.04-amd64
+          path: package
+
+      - name: Install the package
+        run: |
+          apt-get update
+          apt-get install -y python3 unzip
+          cd package
+          # Tag builds upload the package zipped for the release.
+          for archive in *.zip; do
+            if [ -e "$archive" ]; then unzip -o "$archive"; fi
+          done
+          apt-get install -y ./amiberry_*.deb
+
+      - name: Run test_settings_schema.sh
+        env:
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+          AMIBERRY_BIN: /usr/bin/amiberry
+        run: sh tests/test_settings_schema.sh
+
   build-appimage:
     runs-on: ${{ matrix.runner }}
     container: ubuntu:22.04
@@ -766,7 +933,7 @@ jobs:
         run: |
           apt-get update
           # setup-sdl lists SDL releases with the GitHub CLI.
-          apt-get install -y sudo git gh ca-certificates curl build-essential cmake ninja-build pkg-config patchelf binutils file dpkg xz-utils ripgrep python3 ffmpeg libflac-dev libmpeg2-4-dev libpng-dev libwebp-dev libasound2-dev libmpg123-dev libportmidi-dev libserialport-dev libenet-dev libpcap-dev libzstd-dev libcurl4-openssl-dev nlohmann-json3-dev libdbus-1-dev libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev
+          apt-get install -y sudo git gh ca-certificates curl build-essential cmake ninja-build pkg-config patchelf binutils file dpkg xz-utils ripgrep python3 ffmpeg libflac-dev libmpeg2-4-dev libpng-dev libwebp-dev libasound2-dev libmpg123-dev libportmidi-dev libserialport-dev libenet-dev libpcap-dev libzstd-dev libcurl4-openssl-dev libssl-dev nlohmann-json3-dev libdbus-1-dev libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev
 
       - name: Check out repository code
         uses: actions/checkout@v6
@@ -979,8 +1146,8 @@ jobs:
           bash -euo pipefail -c '
             QEMU_PLUGIN="$1"
             test -f "$QEMU_PLUGIN"
-            dnf install -y ffmpeg-free-devel libwebp-devel
-            for needed in libglib-2.0.so.0 libgmodule-2.0.so.0 libz.so.1; do
+            dnf install -y ffmpeg-free-devel libwebp-devel openssl-devel
+            for needed in libglib-2.0.so.0 libz.so.1; do
               readelf -d "$QEMU_PLUGIN" | grep -F "Shared library: [$needed]"
             done
             cmake -B build -G Ninja -DCMAKE_INSTALL_PREFIX=/usr -DDISTRO_CODENAME=${{ matrix.codename }} -DQEMU_UAE_PLUGIN="$QEMU_PLUGIN"
@@ -1010,6 +1177,7 @@ jobs:
         path: amiberry-*.zip
 
   build-debian-amd64:
+    name: build-debian-${{ matrix.name }}-amd64
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -1049,8 +1217,8 @@ jobs:
               QEMU_PLUGIN="$1"
               test -f "$QEMU_PLUGIN"
               apt-get update
-              apt-get install -y libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev libwebp-dev
-              for needed in libglib-2.0.so.0 libgmodule-2.0.so.0 libz.so.1; do
+              apt-get install -y libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev libwebp-dev libssl-dev
+              for needed in libglib-2.0.so.0 libz.so.1; do
                 readelf -d "$QEMU_PLUGIN" | grep -F "Shared library: [$needed]"
               done
               cmake -B build -G Ninja -DCMAKE_INSTALL_PREFIX=/usr -DDISTRO_CODENAME=${{ matrix.codename }} -DQEMU_UAE_PLUGIN="$QEMU_PLUGIN" ${{ matrix.extra_cmake_args }}
@@ -1058,6 +1226,9 @@ jobs:
               cpack -G DEB --config build/CPackConfig.cmake
               dpkg-deb -c /build/amiberry_*.deb | grep -E "/amiberry/qemu-uae\\.so$"
               dpkg-deb -I /build/amiberry_*.deb control | grep -E "Depends: .*libglib2\\.0-0"
+              dpkg-deb -I /build/amiberry_*.deb control | grep -E "Depends: .*libavcodec"
+              dpkg-deb -I /build/amiberry_*.deb control | grep -E "Depends: .*libwebpdemux"
+              dpkg-deb -I /build/amiberry_*.deb control | grep -E "Depends: .*libssl3"
             ' bash "$QEMU_PLUGIN"
 
       - name: Upload artifact
@@ -1080,6 +1251,7 @@ jobs:
           path: "amiberry-*.zip"
 
   build-debian-arm64:
+    name: build-debian-${{ matrix.name }}-arm64
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -1119,15 +1291,20 @@ jobs:
             QEMU_PLUGIN="$1"
             test -f "$QEMU_PLUGIN"
             apt-get update
-            apt-get install -y libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev libwebp-dev
-            for needed in libglib-2.0.so.0 libgmodule-2.0.so.0 libz.so.1; do
+            # This job cross-compiles; the FFmpeg and WebP headers and libraries
+            # must be the arm64 ones, or CMake silently drops ZZ9000 media codecs.
+            apt-get install -y libavformat-dev:arm64 libavcodec-dev:arm64 libavutil-dev:arm64 libswscale-dev:arm64 libswresample-dev:arm64 libwebp-dev:arm64 libssl-dev:arm64
+            for needed in libglib-2.0.so.0 libz.so.1; do
               readelf -d "$QEMU_PLUGIN" | grep -F "Shared library: [$needed]"
             done
-            cmake -DCMAKE_TOOLCHAIN_FILE=cmake/Toolchain-aarch64-linux-gnu.cmake -B build -G Ninja -DCMAKE_INSTALL_PREFIX=/usr -DDISTRO_CODENAME=${{ matrix.codename }} -DQEMU_UAE_PLUGIN="$QEMU_PLUGIN" ${{ matrix.extra_cmake_args }}
+            cmake -DCMAKE_TOOLCHAIN_FILE=cmake/Toolchain-aarch64-linux-gnu.cmake -DOPENSSL_CRYPTO_LIBRARY=/usr/lib/aarch64-linux-gnu/libcrypto.so -B build -G Ninja -DCMAKE_INSTALL_PREFIX=/usr -DDISTRO_CODENAME=${{ matrix.codename }} -DQEMU_UAE_PLUGIN="$QEMU_PLUGIN" ${{ matrix.extra_cmake_args }}
             cmake --build build -j$(nproc)
             cpack -G DEB --config build/CPackConfig.cmake
             dpkg-deb -c /build/amiberry_*.deb | grep -E "/amiberry/qemu-uae\\.so$"
             dpkg-deb -I /build/amiberry_*.deb control | grep -E "Depends: .*libglib2\\.0-0"
+            dpkg-deb -I /build/amiberry_*.deb control | grep -E "Depends: .*libavcodec"
+            dpkg-deb -I /build/amiberry_*.deb control | grep -E "Depends: .*libwebpdemux"
+            dpkg-deb -I /build/amiberry_*.deb control | grep -E "Depends: .*libssl3"
           ' bash "$QEMU_PLUGIN"
 
     - name: Upload artifact
@@ -1157,9 +1334,7 @@ jobs:
     runs-on: windows-2025
     # Cold-cache runs (vcpkg + llvm-mingw downloads) finish in ~24 min,
     # warm-cache runs in ~10-15 min — see build-windows-arm64 for comparison.
-    # Release signing can require manual SignPath approval, so keep enough
-    # headroom for the build, signing round-trip, and approval window.
-    timeout-minutes: 120
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: write
@@ -1185,7 +1360,10 @@ jobs:
         id: cache-llvm-mingw
         uses: actions/cache@v5
         with:
-          path: C:/llvm-mingw
+          # Under runner.temp rather than a fixed C:/ path: actions/cache
+          # stores paths relative to the workspace, and some runners keep
+          # the workspace on D:, where a C:/ entry restores to D:/.
+          path: ${{ runner.temp }}/llvm-mingw-toolchain
           key: llvm-mingw-${{ env.LLVM_MINGW_TAG }}-${{ env.LLVM_MINGW_FLAVOR }}
 
       - name: Install llvm-mingw
@@ -1199,15 +1377,16 @@ jobs:
           Write-Host "Downloading $url"
           Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\llvm-mingw.zip"
           Expand-Archive -Path "$env:RUNNER_TEMP\llvm-mingw.zip" -DestinationPath "$env:RUNNER_TEMP\llvm-mingw"
-          New-Item -ItemType Directory -Force -Path "C:/llvm-mingw" | Out-Null
-          # The archive extracts into a single subdir named $base; flatten.
-          Move-Item "$env:RUNNER_TEMP\llvm-mingw\$base\*" "C:/llvm-mingw" -Force
+          # The archive extracts into a single subdir named $base.
+          Move-Item "$env:RUNNER_TEMP\llvm-mingw\$base" "$env:RUNNER_TEMP\llvm-mingw-toolchain"
 
       - name: Expose llvm-mingw to subsequent steps
         shell: pwsh
         run: |
-          "LLVM_MINGW_ROOT=C:/llvm-mingw" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "C:/llvm-mingw/bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          $root = "$env:RUNNER_TEMP/llvm-mingw-toolchain" -replace '\\', '/'
+          if (-not (Test-Path "$root/bin/clang.exe")) { throw "llvm-mingw is missing from $root" }
+          "LLVM_MINGW_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "$root/bin" | Out-File -FilePath $env:GITHUB_PATH -Append
 
       - name: Bootstrap vcpkg
         shell: pwsh
@@ -1250,7 +1429,7 @@ jobs:
         shell: bash
         run: |
           cmake --build out/build/windows-release -j$NUMBER_OF_PROCESSORS
-          for library in avcodec avformat avutil swresample swscale webp webpdemux; do
+          for library in avcodec avformat avutil swresample swscale webp webpdemux libcrypto; do
             find out/build/windows-release -maxdepth 1 -iname "*${library}*.dll" -print -quit | grep -q .
           done
 
@@ -1260,9 +1439,10 @@ jobs:
           rm -rf out/install/windows-release
           rm -rf out/package/windows-release
           cmake --install out/build/windows-release --prefix out/install/windows-release
-          for library in avcodec avformat avutil swresample swscale webp webpdemux; do
+          for library in avcodec avformat avutil swresample swscale webp webpdemux libcrypto; do
             find out/install/windows-release -maxdepth 1 -iname "*${library}*.dll" -print -quit | grep -q .
           done
+          test -s out/install/windows-release/licences/openssl.txt
 
       - name: Package (Portable ZIP)
         shell: bash
@@ -1493,165 +1673,6 @@ jobs:
         run: |
           cpack -G INNOSETUP --config out/build/windows-release/CPackConfig.cmake
 
-      - name: Detect SignPath configuration
-        id: signpath-config
-        shell: pwsh
-        env:
-          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
-          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
-          SIGNPATH_TEST_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_TEST_SIGNING_POLICY_SLUG || vars.SIGNPATH_SIGNING_POLICY_SLUG }}
-          SIGNPATH_RELEASE_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_RELEASE_SIGNING_POLICY_SLUG }}
-          SIGNPATH_ARTIFACT_CONFIGURATION_SLUG: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
-        run: |
-          if ($env:GITHUB_EVENT_NAME -eq "pull_request") {
-            "enabled=false" >> $env:GITHUB_OUTPUT
-            Write-Host "SignPath disabled for pull_request events."
-            exit 0
-          }
-
-          $isReleaseTag = $env:GITHUB_REF_TYPE -eq "tag"
-          if ($isReleaseTag) {
-            $policyKind = "release"
-            $signingPolicySlug = $env:SIGNPATH_RELEASE_SIGNING_POLICY_SLUG
-            $signingPolicySetting = "SIGNPATH_RELEASE_SIGNING_POLICY_SLUG"
-            $waitTimeoutSeconds = "5400"
-          } else {
-            $policyKind = "test"
-            $signingPolicySlug = $env:SIGNPATH_TEST_SIGNING_POLICY_SLUG
-            $signingPolicySetting = "SIGNPATH_TEST_SIGNING_POLICY_SLUG (or legacy SIGNPATH_SIGNING_POLICY_SLUG)"
-            $waitTimeoutSeconds = "1200"
-          }
-
-          $required = [ordered]@{
-            SIGNPATH_API_TOKEN = $env:SIGNPATH_API_TOKEN
-            SIGNPATH_ORGANIZATION_ID = $env:SIGNPATH_ORGANIZATION_ID
-            SIGNPATH_PROJECT_SLUG = $env:SIGNPATH_PROJECT_SLUG
-            SIGNPATH_ARTIFACT_CONFIGURATION_SLUG = $env:SIGNPATH_ARTIFACT_CONFIGURATION_SLUG
-            AMIBERRY_PRODUCT_VERSION = $env:AMIBERRY_PRODUCT_VERSION
-          }
-          $missing = @()
-          foreach ($item in $required.GetEnumerator()) {
-            if ([string]::IsNullOrWhiteSpace($item.Value)) {
-              $missing += $item.Key
-            }
-          }
-          if ([string]::IsNullOrWhiteSpace($signingPolicySlug)) {
-            $missing += $signingPolicySetting
-          }
-          $missing = $missing | Sort-Object
-
-          if ($missing.Count -gt 0) {
-            if ($isReleaseTag) {
-              throw "SignPath release signing is required for release tags, but the following settings are missing: $($missing -join ', ')"
-            }
-            "enabled=false" >> $env:GITHUB_OUTPUT
-            Write-Host "SignPath disabled because the following settings are missing: $($missing -join ', ')"
-            exit 0
-          }
-
-          "enabled=true" >> $env:GITHUB_OUTPUT
-          "signing-policy-slug=$signingPolicySlug" >> $env:GITHUB_OUTPUT
-          "policy-kind=$policyKind" >> $env:GITHUB_OUTPUT
-          "wait-timeout-seconds=$waitTimeoutSeconds" >> $env:GITHUB_OUTPUT
-          "product-version=$($env:AMIBERRY_PRODUCT_VERSION)" >> $env:GITHUB_OUTPUT
-          Write-Host "SignPath $policyKind signing enabled with policy '$signingPolicySlug'."
-
-      - name: Upload unsigned Windows artifacts for SignPath
-        if: steps.signpath-config.outputs.enabled == 'true'
-        id: signpath-unsigned
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.artifact_name }}-signpath-unsigned
-          path: |
-            amiberry-*.zip
-            amiberry-*.exe
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
-
-      - name: Submit SignPath signing request
-        if: steps.signpath-config.outputs.enabled == 'true'
-        id: signpath
-        uses: SignPath/github-action-submit-signing-request@v2
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
-          signing-policy-slug: ${{ steps.signpath-config.outputs.signing-policy-slug }}
-          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
-          github-artifact-id: ${{ steps.signpath-unsigned.outputs.artifact-id }}
-          wait-for-completion: true
-          wait-for-completion-timeout-in-seconds: ${{ steps.signpath-config.outputs.wait-timeout-seconds }}
-          output-artifact-directory: signpath-signed
-          parameters: |
-            version: "${{ steps.signpath-config.outputs.product-version }}"
-
-      - name: Replace unsigned artifacts with signed outputs
-        if: steps.signpath-config.outputs.enabled == 'true'
-        shell: pwsh
-        run: |
-          $downloadDir = Join-Path $PWD "signpath-signed"
-          if (-not (Test-Path $downloadDir)) {
-            throw "Signed artifact directory '$downloadDir' was not created."
-          }
-
-          $portableZip = Get-ChildItem $downloadDir -Recurse -File -Filter "amiberry-*-portable.zip" | Select-Object -First 1
-          if (-not $portableZip) {
-            throw "Signed portable ZIP was not found in '$downloadDir'."
-          }
-
-          $installer = Get-ChildItem $downloadDir -Recurse -File -Filter "amiberry-*.exe" | Select-Object -First 1
-          if (-not $installer) {
-            throw "Signed installer EXE was not found in '$downloadDir'."
-          }
-
-          Copy-Item $portableZip.FullName $PWD -Force
-          Copy-Item $installer.FullName $PWD -Force
-          Write-Host "Replaced workspace artifacts with SignPath-signed outputs."
-
-      - name: Verify SignPath-signed artifacts
-        if: steps.signpath-config.outputs.enabled == 'true'
-        shell: pwsh
-        run: |
-          $installer = Get-ChildItem "$PWD/amiberry-*.exe" | Select-Object -First 1
-          if (-not $installer) {
-            throw "Signed installer EXE not found in workspace."
-          }
-
-          $installerSignature = Get-AuthenticodeSignature $installer.FullName
-          if ($installerSignature.Status -eq "NotSigned" -or -not $installerSignature.SignerCertificate) {
-            throw "Installer EXE is missing an Authenticode signature."
-          }
-          Write-Host "Installer signature status: $($installerSignature.Status)"
-
-          $portableZip = Get-ChildItem "$PWD/amiberry-*-portable.zip" | Select-Object -First 1
-          if (-not $portableZip) {
-            throw "Signed portable ZIP not found in workspace."
-          }
-
-          $verifyRoot = Join-Path $PWD "portable-signed-smoke"
-          Remove-Item -Recurse -Force $verifyRoot -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory -Path $verifyRoot | Out-Null
-          Expand-Archive -Path $portableZip.FullName -DestinationPath $verifyRoot
-
-          $portableExe = Get-ChildItem $verifyRoot -Recurse -File -Filter "Amiberry.exe" | Select-Object -First 1
-          if (-not $portableExe) {
-            throw "Portable ZIP is missing Amiberry.exe after SignPath signing."
-          }
-          $portablePlugin = Get-ChildItem $verifyRoot -Recurse -File -Filter "qemu-uae.dll" | Select-Object -First 1
-          if (-not $portablePlugin) {
-            throw "Portable ZIP is missing qemu-uae.dll after SignPath signing."
-          }
-
-          $portableSignature = Get-AuthenticodeSignature $portableExe.FullName
-          if ($portableSignature.Status -eq "NotSigned" -or -not $portableSignature.SignerCertificate) {
-            throw "Portable ZIP Amiberry.exe is missing an Authenticode signature."
-          }
-          Write-Host "Portable EXE signature status: $($portableSignature.Status)"
-
-          Write-Host "QEMU-UAE plugin present after SignPath signing: $($portablePlugin.FullName)"
-
       - name: Upload artifact
         if: github.ref_type != 'tag'
         uses: actions/upload-artifact@v7
@@ -1683,9 +1704,8 @@ jobs:
     runs-on: windows-11-arm
     # Cold-cache runs finish in ~24 min, warm-cache runs in ~8 min. The
     # extra time vs. x64 mostly comes from the InnoSetup-via-Chocolatey
-    # install path (windows-11-arm doesn't preinstall ISCC). Release signing
-    # can require manual SignPath approval, so match build-windows headroom.
-    timeout-minutes: 120
+    # install path (windows-11-arm doesn't preinstall ISCC).
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: write
@@ -1711,7 +1731,8 @@ jobs:
         id: cache-llvm-mingw
         uses: actions/cache@v5
         with:
-          path: C:/llvm-mingw
+          # See build-windows: the workspace drive differs between runners.
+          path: ${{ runner.temp }}/llvm-mingw-toolchain
           key: llvm-mingw-${{ env.LLVM_MINGW_TAG }}-${{ env.LLVM_MINGW_FLAVOR }}
 
       - name: Install llvm-mingw
@@ -1725,15 +1746,16 @@ jobs:
           Write-Host "Downloading $url"
           Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\llvm-mingw.zip"
           Expand-Archive -Path "$env:RUNNER_TEMP\llvm-mingw.zip" -DestinationPath "$env:RUNNER_TEMP\llvm-mingw"
-          New-Item -ItemType Directory -Force -Path "C:/llvm-mingw" | Out-Null
-          # The archive extracts into a single subdir named $base; flatten.
-          Move-Item "$env:RUNNER_TEMP\llvm-mingw\$base\*" "C:/llvm-mingw" -Force
+          # The archive extracts into a single subdir named $base.
+          Move-Item "$env:RUNNER_TEMP\llvm-mingw\$base" "$env:RUNNER_TEMP\llvm-mingw-toolchain"
 
       - name: Expose llvm-mingw to subsequent steps
         shell: pwsh
         run: |
-          "LLVM_MINGW_ROOT=C:/llvm-mingw" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "C:/llvm-mingw/bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          $root = "$env:RUNNER_TEMP/llvm-mingw-toolchain" -replace '\\', '/'
+          if (-not (Test-Path "$root/bin/clang.exe")) { throw "llvm-mingw is missing from $root" }
+          "LLVM_MINGW_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "$root/bin" | Out-File -FilePath $env:GITHUB_PATH -Append
 
       - name: Bootstrap vcpkg
         shell: pwsh
@@ -1751,7 +1773,7 @@ jobs:
           # Include LLVM_MINGW_TAG so a toolchain bump invalidates the
           # cache (avoids ABI mismatches between deps built with one
           # toolchain and binaries linked with another).
-          key: ${{ runner.os }}-arm64-vcpkg-${{ env.LLVM_MINGW_TAG }}-${{ hashFiles('vcpkg.json', 'cmake/Toolchain-aarch64-w64-mingw32.cmake') }}
+          key: ${{ runner.os }}-arm64-vcpkg-${{ env.LLVM_MINGW_TAG }}-${{ hashFiles('vcpkg.json', 'cmake/Toolchain-aarch64-w64-mingw32.cmake', 'cmake/vcpkg/**') }}
           restore-keys: |
             ${{ runner.os }}-arm64-vcpkg-${{ env.LLVM_MINGW_TAG }}-
 
@@ -1776,7 +1798,7 @@ jobs:
           cmake --build out/build/windows-arm64-release -j$NUMBER_OF_PROCESSORS
           # vcpkg's FFmpeg port does not configure for arm64-mingw, so this
           # build has WebP but not the FFmpeg codecs (see vcpkg.json).
-          for library in webp webpdemux; do
+          for library in webp webpdemux libcrypto; do
             find out/build/windows-arm64-release -maxdepth 1 -iname "*${library}*.dll" -print -quit | grep -q .
           done
 
@@ -1786,9 +1808,10 @@ jobs:
           rm -rf out/install/windows-arm64-release
           rm -rf out/package/windows-arm64-release
           cmake --install out/build/windows-arm64-release --prefix out/install/windows-arm64-release
-          for library in webp webpdemux; do
+          for library in webp webpdemux libcrypto; do
             find out/install/windows-arm64-release -maxdepth 1 -iname "*${library}*.dll" -print -quit | grep -q .
           done
+          test -s out/install/windows-arm64-release/licences/openssl.txt
 
       - name: Package (Portable ZIP)
         shell: bash
@@ -1953,165 +1976,6 @@ jobs:
         run: |
           cpack -G INNOSETUP --config out/build/windows-arm64-release/CPackConfig.cmake
 
-      - name: Detect SignPath configuration
-        id: signpath-config
-        shell: pwsh
-        env:
-          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
-          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
-          SIGNPATH_TEST_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_TEST_SIGNING_POLICY_SLUG || vars.SIGNPATH_SIGNING_POLICY_SLUG }}
-          SIGNPATH_RELEASE_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_RELEASE_SIGNING_POLICY_SLUG }}
-          SIGNPATH_ARTIFACT_CONFIGURATION_SLUG: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
-        run: |
-          if ($env:GITHUB_EVENT_NAME -eq "pull_request") {
-            "enabled=false" >> $env:GITHUB_OUTPUT
-            Write-Host "SignPath disabled for pull_request events."
-            exit 0
-          }
-
-          $isReleaseTag = $env:GITHUB_REF_TYPE -eq "tag"
-          if ($isReleaseTag) {
-            $policyKind = "release"
-            $signingPolicySlug = $env:SIGNPATH_RELEASE_SIGNING_POLICY_SLUG
-            $signingPolicySetting = "SIGNPATH_RELEASE_SIGNING_POLICY_SLUG"
-            $waitTimeoutSeconds = "5400"
-          } else {
-            $policyKind = "test"
-            $signingPolicySlug = $env:SIGNPATH_TEST_SIGNING_POLICY_SLUG
-            $signingPolicySetting = "SIGNPATH_TEST_SIGNING_POLICY_SLUG (or legacy SIGNPATH_SIGNING_POLICY_SLUG)"
-            $waitTimeoutSeconds = "1200"
-          }
-
-          $required = [ordered]@{
-            SIGNPATH_API_TOKEN = $env:SIGNPATH_API_TOKEN
-            SIGNPATH_ORGANIZATION_ID = $env:SIGNPATH_ORGANIZATION_ID
-            SIGNPATH_PROJECT_SLUG = $env:SIGNPATH_PROJECT_SLUG
-            SIGNPATH_ARTIFACT_CONFIGURATION_SLUG = $env:SIGNPATH_ARTIFACT_CONFIGURATION_SLUG
-            AMIBERRY_PRODUCT_VERSION = $env:AMIBERRY_PRODUCT_VERSION
-          }
-          $missing = @()
-          foreach ($item in $required.GetEnumerator()) {
-            if ([string]::IsNullOrWhiteSpace($item.Value)) {
-              $missing += $item.Key
-            }
-          }
-          if ([string]::IsNullOrWhiteSpace($signingPolicySlug)) {
-            $missing += $signingPolicySetting
-          }
-          $missing = $missing | Sort-Object
-
-          if ($missing.Count -gt 0) {
-            if ($isReleaseTag) {
-              throw "SignPath release signing is required for release tags, but the following settings are missing: $($missing -join ', ')"
-            }
-            "enabled=false" >> $env:GITHUB_OUTPUT
-            Write-Host "SignPath disabled because the following settings are missing: $($missing -join ', ')"
-            exit 0
-          }
-
-          "enabled=true" >> $env:GITHUB_OUTPUT
-          "signing-policy-slug=$signingPolicySlug" >> $env:GITHUB_OUTPUT
-          "policy-kind=$policyKind" >> $env:GITHUB_OUTPUT
-          "wait-timeout-seconds=$waitTimeoutSeconds" >> $env:GITHUB_OUTPUT
-          "product-version=$($env:AMIBERRY_PRODUCT_VERSION)" >> $env:GITHUB_OUTPUT
-          Write-Host "SignPath $policyKind signing enabled with policy '$signingPolicySlug'."
-
-      - name: Upload unsigned Windows artifacts for SignPath
-        if: steps.signpath-config.outputs.enabled == 'true'
-        id: signpath-unsigned
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.artifact_name }}-signpath-unsigned
-          path: |
-            amiberry-*.zip
-            amiberry-*.exe
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
-
-      - name: Submit SignPath signing request
-        if: steps.signpath-config.outputs.enabled == 'true'
-        id: signpath
-        uses: SignPath/github-action-submit-signing-request@v2
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
-          signing-policy-slug: ${{ steps.signpath-config.outputs.signing-policy-slug }}
-          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
-          github-artifact-id: ${{ steps.signpath-unsigned.outputs.artifact-id }}
-          wait-for-completion: true
-          wait-for-completion-timeout-in-seconds: ${{ steps.signpath-config.outputs.wait-timeout-seconds }}
-          output-artifact-directory: signpath-signed
-          parameters: |
-            version: "${{ steps.signpath-config.outputs.product-version }}"
-
-      - name: Replace unsigned artifacts with signed outputs
-        if: steps.signpath-config.outputs.enabled == 'true'
-        shell: pwsh
-        run: |
-          $downloadDir = Join-Path $PWD "signpath-signed"
-          if (-not (Test-Path $downloadDir)) {
-            throw "Signed artifact directory '$downloadDir' was not created."
-          }
-
-          $portableZip = Get-ChildItem $downloadDir -Recurse -File -Filter "amiberry-*-portable.zip" | Select-Object -First 1
-          if (-not $portableZip) {
-            throw "Signed portable ZIP was not found in '$downloadDir'."
-          }
-
-          $installer = Get-ChildItem $downloadDir -Recurse -File -Filter "amiberry-*.exe" | Select-Object -First 1
-          if (-not $installer) {
-            throw "Signed installer EXE was not found in '$downloadDir'."
-          }
-
-          Copy-Item $portableZip.FullName $PWD -Force
-          Copy-Item $installer.FullName $PWD -Force
-          Write-Host "Replaced workspace artifacts with SignPath-signed outputs."
-
-      - name: Verify SignPath-signed artifacts
-        if: steps.signpath-config.outputs.enabled == 'true'
-        shell: pwsh
-        run: |
-          $installer = Get-ChildItem "$PWD/amiberry-*.exe" | Select-Object -First 1
-          if (-not $installer) {
-            throw "Signed installer EXE not found in workspace."
-          }
-
-          $installerSignature = Get-AuthenticodeSignature $installer.FullName
-          if ($installerSignature.Status -eq "NotSigned" -or -not $installerSignature.SignerCertificate) {
-            throw "Installer EXE is missing an Authenticode signature."
-          }
-          Write-Host "Installer EXE signature status: $($installerSignature.Status)"
-
-          $portableZip = Get-ChildItem "$PWD/amiberry-*-windows-arm64-portable.zip" | Select-Object -First 1
-          if (-not $portableZip) {
-            throw "Signed portable ZIP not found in workspace."
-          }
-
-          $verifyRoot = Join-Path $PWD "portable-signed-smoke"
-          Remove-Item -Recurse -Force $verifyRoot -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory -Path $verifyRoot | Out-Null
-          Expand-Archive -Path $portableZip.FullName -DestinationPath $verifyRoot
-
-          $portableExe = Get-ChildItem $verifyRoot -Recurse -File -Filter "Amiberry.exe" | Select-Object -First 1
-          if (-not $portableExe) {
-            throw "Portable ZIP is missing Amiberry.exe after SignPath signing."
-          }
-          $portablePlugin = Get-ChildItem $verifyRoot -Recurse -File -Filter "qemu-uae.dll" | Select-Object -First 1
-          if (-not $portablePlugin) {
-            throw "Portable ZIP is missing qemu-uae.dll after SignPath signing."
-          }
-
-          $portableSignature = Get-AuthenticodeSignature $portableExe.FullName
-          if ($portableSignature.Status -eq "NotSigned" -or -not $portableSignature.SignerCertificate) {
-            throw "Portable ZIP Amiberry.exe is missing an Authenticode signature."
-          }
-          Write-Host "Portable EXE signature status: $($portableSignature.Status)"
-
-          Write-Host "QEMU-UAE plugin present after SignPath signing: $($portablePlugin.FullName)"
-
       - name: Upload artifact
         if: github.ref_type != 'tag'
         uses: actions/upload-artifact@v7
@@ -2130,6 +1994,68 @@ jobs:
           path: |
             amiberry-*.zip
             amiberry-*.exe
+          retention-days: 7
+
+  # Signs both Windows architectures with the Certum SimplySign cloud
+  # certificate: the installer EXE, and Amiberry.exe inside the portable ZIP.
+  # One job signs both, so there is a single SimplySign login per release,
+  # and the signing secrets live in the windows-signing environment, out of
+  # reach of the jobs that run the build.
+  sign-windows:
+    needs: [build-windows, build-windows-arm64]
+    if: github.ref_type == 'tag'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    environment: windows-signing
+    steps:
+      - name: Check out signing script
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Download Windows x64 artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: amiberry-windows-x64
+          path: windows-artifacts/amiberry-windows-x64
+
+      - name: Download Windows arm64 artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: amiberry-windows-arm64
+          path: windows-artifacts/amiberry-windows-arm64
+
+      - name: Sign with Certum SimplySign
+        shell: pwsh
+        env:
+          CERTUM_OTPAUTH_URI: ${{ secrets.CERTUM_OTPAUTH_URI }}
+          CERTUM_USERNAME: ${{ secrets.CERTUM_USERNAME }}
+          CERTUM_CERT_THUMBPRINT: ${{ vars.CERTUM_CERT_THUMBPRINT }}
+        run: |
+          .github/scripts/sign-windows-certum.ps1 -ArtifactDirectory `
+            windows-artifacts/amiberry-windows-x64, `
+            windows-artifacts/amiberry-windows-arm64
+
+      - name: Replace Windows x64 artifacts with signed ones
+        uses: actions/upload-artifact@v7
+        with:
+          name: amiberry-windows-x64
+          path: |
+            windows-artifacts/amiberry-windows-x64/amiberry-*.zip
+            windows-artifacts/amiberry-windows-x64/amiberry-*.exe
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+      - name: Replace Windows arm64 artifacts with signed ones
+        uses: actions/upload-artifact@v7
+        with:
+          name: amiberry-windows-arm64
+          path: |
+            windows-artifacts/amiberry-windows-arm64/amiberry-*.zip
+            windows-artifacts/amiberry-windows-arm64/amiberry-*.exe
+          if-no-files-found: error
+          overwrite: true
           retention-days: 7
 
   build-libretro:
@@ -2254,7 +2180,7 @@ jobs:
           path: amiberry/libretro/amiberry_libretro.info
 
   create-release:
-    needs: [merge-macOS-universal, build-appimage, smoke-appimage-mount, smoke-appimage-extract, build-fedora, build-ubuntu, build-debian-amd64, build-debian-arm64, build-windows, build-windows-arm64, build-libretro]
+    needs: [merge-macOS-universal, build-appimage, smoke-appimage-mount, smoke-appimage-extract, build-fedora, build-ubuntu, test-settings-schema, build-debian-amd64, build-debian-arm64, build-windows, build-windows-arm64, sign-windows, build-libretro]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     if: github.ref_type == 'tag' && (startsWith(github.ref_name, 'v') || startsWith(github.ref_name, 'preview-v'))
@@ -2277,7 +2203,7 @@ jobs:
       - name: Generate SHA256SUMS
         run: |
           cd artifacts
-          sha256sum amiberry-*.zip amiberry-*.exe amiberry-libretro-*.* amiberry_libretro.info Amiberry-*.dmg Amiberry-*.AppImage Amiberry-*.AppImage.zsync 2>/dev/null | tee SHA256SUMS
+          sha256sum amiberry-*.zip amiberry-*.exe amiberry-libretro-*.* amiberry_libretro.info Amiberry-*.dmg Amiberry-*.AppImage Amiberry-*.AppImage.zsync amiberry-*-third-party-sources.tar.xz 2>/dev/null | tee SHA256SUMS
           cat SHA256SUMS
 
       - name: Create Release
@@ -2288,7 +2214,7 @@ jobs:
           omitBodyDuringUpdate: true
           generateReleaseNotes: true
           body: |
-            Windows release binaries are signed through SignPath. See the Code signing policy: https://amiberry.com/code-signing-policy
+            Windows release binaries are signed with a Certum open source code signing certificate. See the Code signing policy: https://amiberry.com/code-signing-policy
           artifacts: |
             artifacts/amiberry-*.zip
             artifacts/amiberry-libretro-*.*
@@ -2297,6 +2223,7 @@ jobs:
             artifacts/Amiberry-*.dmg
             artifacts/Amiberry-*.AppImage
             artifacts/Amiberry-*.AppImage.zsync
+            artifacts/amiberry-*-third-party-sources.tar.xz
             artifacts/SHA256SUMS
 
   update-repos:

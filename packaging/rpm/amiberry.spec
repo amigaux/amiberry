@@ -2,7 +2,7 @@
 %global debug_package %{nil}
 
 Name:           amiberry
-Version:        8.4.2
+Version:        8.6.0
 Release:        1%{?dist}
 Summary:        Optimized Amiga emulator for ARM64, AMD64 and RISC-V platforms
 
@@ -27,6 +27,7 @@ BuildRequires:  enet-devel
 BuildRequires:  libpcap-devel
 BuildRequires:  libzstd-devel
 BuildRequires:  libcurl-devel
+BuildRequires:  openssl-devel >= 3.0
 BuildRequires:  json-devel
 
 Requires:       glibc
@@ -34,11 +35,6 @@ Requires:       libstdc++
 Requires:       SDL3
 Requires:       SDL3_image
 Requires:       flac
-Requires:       libavcodec-free
-Requires:       libavformat-free
-Requires:       libavutil-free
-Requires:       libswresample-free
-Requires:       libswscale-free
 Requires:       libwebp
 Requires:       mpg123
 Requires:       zlib
@@ -94,6 +90,22 @@ fi
 %{_mandir}/man1/amiberry.1.gz
 
 %changelog
+* Mon Nov 16 2026 Dimitris Panokostas <midwan@gmail.com> - 8.6.0-1
+- Release v8.6.0
+- The CPU runs on its own thread on multi-core hosts for 68020-68060 configurations at the fastest speed
+- Exact 80-bit FPU core with ARM64 JIT support; A1200-accurate 68020 cycle-exact timing; FPU timing in cycle-exact mode
+- x86 bridgeboards and PC graphics chips use 86Box instead of PCem; image sharing through the clipboard
+- WinUAE and amitorture fixes for the CPU, MMU, FPU, JIT, chipset, Picasso96, sound boards, AHI, MIDI and bsdsocket
+- 32-bit hosts are no longer supported
+
+* Tue Oct 27 2026 Dimitris Panokostas <midwan@gmail.com> - 8.5.0-1
+- Release v8.5.0
+- WHDBooter: WHDLoad, JST, RTB files and the XPK, MMULib, explode and medplayer libraries are downloaded from their authors' sites; host-quit replaces AmiQuit
+- LhA archives read with Lhasa; LZX archives with a new decoder; an LZX archive in the ROMs folder no longer crashes the ROM scan
+- PearPC removed (PPC uses QEMU); DBus control removed in favour of IPC, with new SETTINGS_* commands
+- Fixed RTG Zorro II/III switch and Blizzard board crashes, a ZZ9000 slirp reboot hang and media/state hotkey requesters
+- Many configuration save/load fixes; third-party source archive published with each release
+
 * Mon Oct 19 2026 Dimitris Panokostas <midwan@gmail.com> - 8.4.2-1
 - Bugfix release v8.4.2
 - Linux AppImages for x86_64 and aarch64; Ubuntu 26.10 packages; install.sh stops on unpublished apt suites

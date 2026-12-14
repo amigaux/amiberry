@@ -1,5 +1,7 @@
 #pragma once
 
+#include "clipboard_host.h"
+
 // Returns true if mouse activation should be skipped when no SDL window exists.
 // Host always has a window, so this guard is unnecessary — return false.
 // Libretro returns true since it runs without an SDL window.
@@ -18,9 +20,31 @@ static inline bool osdep_platform_should_delay_on_pause()
 	return true;
 }
 
+// Starts SDL audio. A driver named in SDL_AUDIODRIVER may be missing from this SDL build
+// or out of reach (PipeWire from inside a sandbox, for example). Then SDL's own choice is
+// used, and the dummy driver when no audio backend works at all, so the emulator still
+// starts.
+static inline bool osdep_platform_init_sdl_audio()
+{
+	if (SDL_InitSubSystem(SDL_INIT_AUDIO))
+		return true;
+
+	const char* const fallbacks[] = { "", "dummy" };
+	for (const char* driver : fallbacks) {
+		write_log("SDL audio could not initialize: %s\n", SDL_GetError());
+		SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, driver, SDL_HINT_OVERRIDE);
+		if (SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+			write_log("SDL audio: using the '%s' driver instead\n", SDL_GetCurrentAudioDriver());
+			return true;
+		}
+	}
+	write_log("SDL audio could not initialize: %s\n", SDL_GetError());
+	return false;
+}
+
 static inline bool osdep_platform_init_sdl()
 {
-	if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD | SDL_INIT_EVENTS))
+	if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD | SDL_INIT_EVENTS))
 	{
 		write_log("SDL could not initialize! SDL_Error: %s\n", SDL_GetError());
 		int num = SDL_GetNumVideoDrivers();
@@ -29,6 +53,8 @@ static inline bool osdep_platform_init_sdl()
 		}
 		return false;
 	}
+	if (!osdep_platform_init_sdl_audio())
+		return false;
 
 	// SDL 3.2.x KMSDRM's default triple-buffer path leaves interval-0 page flips
 	// asynchronous, avoiding the immediate drain imposed by the double-buffer
@@ -69,7 +95,6 @@ static inline void osdep_platform_init_ui()
 	normalcursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
 	if (!normalcursor)
 		normalcursor = SDL_GetDefaultCursor();
-	clipboard_init();
 }
 
 static inline void osdep_platform_sync_keyboard_leds()
@@ -102,11 +127,12 @@ static inline void osdep_platform_sync_keyboard_leds()
 
 static inline void osdep_platform_update_clipboard()
 {
-	auto* clipboard_uae = uae_clipboard_get_text();
-	if (clipboard_uae) {
-		SDL_SetClipboardText(clipboard_uae);
-		uae_clipboard_free_text(clipboard_uae);
-	}
+	clipboard_host_flush();
+}
+
+static inline void osdep_platform_clipboard_update(const SDL_ClipboardEvent& event)
+{
+	clipboard_host_update_event(event);
 }
 
 static inline void osdep_platform_call_real_main(int argc, char** argv)

@@ -1,4 +1,3 @@
-#include <cstring>
 #include <SDL3/SDL.h>
 
 #include "sysdeps.h"
@@ -10,7 +9,6 @@
 #include "clipboard.h"
 #include "uae.h"
 
-char keyboard_type = 0;
 static struct uae_input_device_kbr_default keytrans_amiga[] = {
 	
 	{ SDL_SCANCODE_ESCAPE, INPUTEVENT_KEY_ESC },
@@ -22,7 +20,7 @@ static struct uae_input_device_kbr_default keytrans_amiga[] = {
 	
 	{ SDL_SCANCODE_F5, INPUTEVENT_KEY_F5, 0, INPUTEVENT_SPC_CD0, ID_FLAG_QUALIFIER_SPECIAL, INPUTEVENT_SPC_ECD0, ID_FLAG_QUALIFIER_SPECIAL | ID_FLAG_QUALIFIER_SHIFT },
 	{ SDL_SCANCODE_F6, INPUTEVENT_KEY_F6, 0, INPUTEVENT_SPC_STATERESTOREDIALOG, ID_FLAG_QUALIFIER_SPECIAL, INPUTEVENT_SPC_STATESAVEDIALOG, ID_FLAG_QUALIFIER_SPECIAL | ID_FLAG_QUALIFIER_SHIFT },
-	{ SDL_SCANCODE_F7, INPUTEVENT_KEY_F7 },
+	{ SDL_SCANCODE_F7, INPUTEVENT_KEY_F7, 0, INPUTEVENT_SPC_PCMCIA_INSERT, ID_FLAG_QUALIFIER_SPECIAL, INPUTEVENT_SPC_PCMCIA_EJECT, ID_FLAG_QUALIFIER_SPECIAL | ID_FLAG_QUALIFIER_SHIFT },
 	{ SDL_SCANCODE_F8, INPUTEVENT_KEY_F8 },
 	{ SDL_SCANCODE_F9, INPUTEVENT_KEY_F9 },
 	{ SDL_SCANCODE_F10, INPUTEVENT_KEY_F10 },
@@ -343,16 +341,14 @@ int getcapslock()
 	int capstable[7];
 
 	// this returns bogus state if caps change when in exclusive mode...
-	host_capslockstate = SDL_GetModState() & SDL_KMOD_CAPS;
-	host_numlockstate = SDL_GetModState() & SDL_KMOD_NUM;
+	const SDL_Keymod mods = SDL_GetModState();
+	host_capslockstate = (mods & SDL_KMOD_CAPS) ? 1 : 0;
+	host_numlockstate = (mods & SDL_KMOD_NUM) ? 1 : 0;
 	host_scrolllockstate = 0; //SDL_GetModState() & ;
 	capstable[0] = SDL_SCANCODE_CAPSLOCK;
 	capstable[1] = host_capslockstate;
-	capstable[2] = SDL_SCANCODE_NUMLOCKCLEAR;
-	capstable[3] = host_numlockstate;
-	capstable[4] = SDL_SCANCODE_SCROLLLOCK;
-	capstable[5] = host_scrolllockstate;
-	capstable[6] = 0;
+	capstable[2] = 0;
+	// Num lock and scroll lock are not synced yet (as upstream).
 	capslockstate = inputdevice_synccapslock(capslockstate, capstable);
 	if (currprefs.keyboard_mode == 0) {
 		gui_data.capslock = host_capslockstate;

@@ -20,9 +20,7 @@
 #include "xwin.h"
 #include "audio.h"
 #include "custom.h"
-#ifdef WITH_THREADED_CPU
 #include "cpu_thread.h"
-#endif
 
 extern uae_u8 agnus_hpos;
 int custom_fastmode;
@@ -30,9 +28,11 @@ extern int linear_hpos;
 void custom_trigger_start_fast(void);
 
 evt_t event_cycles, nextevent, currcycle;
+int pissoff_value = 15000 * CYCLE_UNIT;
+int pissoff_nojit_value = 160 * CYCLE_UNIT;
 evt_t currcycle_cck;
 int is_syncline;
-static int syncline_cnt;
+int syncline_cnt;
 frame_time_t is_syncline_end;
 int cycles_to_next_event;
 int max_cycles_to_next_event;
@@ -52,6 +52,7 @@ static void events_fast(void)
 void events_reset_syncline(void)
 {
 	is_syncline = 0;
+	syncline_cnt = 0;
 	events_fast();
 }
 
@@ -73,6 +74,12 @@ void events_schedule(void)
 }
 
 extern int vsync_activeheight;
+
+static void refill_event_budget()
+{
+	if (!cpu_threaded_run)
+		pissoff = currprefs.cachesize ? pissoff_value : pissoff_nojit_value;
+}
 
 static bool event_check_vsync(void)
 {
@@ -100,10 +107,7 @@ static bool event_check_vsync(void)
 				uae_ppc_execute_quick();
 			}
 #endif
-			if (currprefs.cachesize)
-				pissoff = pissoff_value;
-			else
-				pissoff = pissoff_nojit_value;
+			refill_event_budget();
 			return true;
 		}
 		vsync_clear();
@@ -129,10 +133,7 @@ static bool event_check_vsync(void)
 				uae_ppc_execute_quick();
 			}
 #endif
-			if (currprefs.cachesize)
-				pissoff = pissoff_value;
-			else
-				pissoff = pissoff_nojit_value;
+			refill_event_budget();
 			return true;
 		}
 		vsync_clear();
@@ -152,10 +153,7 @@ static bool event_check_vsync(void)
 				uae_ppc_execute_quick();
 			}
 #endif
-			if (currprefs.cachesize)
-				pissoff = pissoff_value;
-			else
-				pissoff = pissoff_nojit_value;
+			refill_event_budget();
 			return true;
 		}
 		vsync_clear();
@@ -176,10 +174,7 @@ static bool event_check_vsync(void)
 				uae_ppc_execute_check();
 			}
 #endif
-			if (currprefs.cachesize)
-				pissoff = pissoff_value;
-			else
-				pissoff = pissoff_nojit_value;
+			refill_event_budget();
 			return true;
 		}
 		vsync_event_done();
@@ -200,10 +195,7 @@ static bool event_check_vsync(void)
 				uae_ppc_execute_check();
 			}
 #endif
-			if (currprefs.cachesize)
-				pissoff = pissoff_value;
-			else
-				pissoff = pissoff_nojit_value;
+			refill_event_budget();
 			return true;
 		}
 		vsync_event_done();
@@ -220,10 +212,7 @@ static bool event_check_vsync(void)
 					uae_ppc_execute_check();
 				}
 #endif
-				if (currprefs.cachesize)
-					pissoff = pissoff_value;
-				else
-					pissoff = pissoff_nojit_value;
+				refill_event_budget();
 				return true;
 			}
 		}
@@ -249,10 +238,7 @@ static bool event_check_vsync(void)
 					}
 				}
 #endif
-				if (currprefs.cachesize)
-					pissoff = pissoff_value;
-				else
-					pissoff = pissoff_nojit_value;
+				refill_event_budget();
 
 				return true;
 			}
@@ -260,6 +246,15 @@ static bool event_check_vsync(void)
 		events_reset_syncline();
 	}
 	return false;
+}
+
+// The CPU can normally use this time with the chipset stopped. Wait out
+// the host deadline instead of ending it early and speeding up emulation.
+void events_wait_extra_cpu_time(void)
+{
+	while (is_syncline <= -10 && is_syncline > -100 && !quit_program) {
+		event_check_vsync();
+	}
 }
 
 void do_cycles_normal(int cycles_to_add)
@@ -289,15 +284,14 @@ static int cycles_to_add_remain;
 
 void do_cycles_slow(int cycles_to_add)
 {
-#ifdef WITH_THREADED_CPU
-	if (currprefs.cpu_thread && !is_mainthread()) {
-		/* Track stalls when CPU thread can't access chipset */
-		if (cpu_thread_diag.enable_diagnostics) {
-			cpu_thread_diag_log_stall(cycles_to_add);
+	if (cpu_threaded_run) {
+		if (cpu_thread_is_worker()) {
+			cpu_thread_worker_cycles(cycles_to_add);
+			return;
 		}
-		return;
+		if (!is_mainthread())
+			return;
 	}
-#endif
 
 #ifdef WITH_X86
 #if 0
@@ -315,7 +309,7 @@ void do_cycles_slow(int cycles_to_add)
 		// runs CPU emulation with chipset stopped
 		// when there is free time to do so.
 		if (event_check_vsync()) {
-			syncline_cnt = currprefs.cachesize ? 2 : 32;
+			syncline_cnt = currprefs.cachesize ? 2 : 256;
 			return;
 		}
 	}
@@ -323,7 +317,7 @@ void do_cycles_slow(int cycles_to_add)
 	cycles_to_add += cycles_to_add_remain;
 	cycles_to_add_remain = 0;
 
-	if (!currprefs.cpu_thread) {
+	if (!cpu_threaded_run) {
 		if ((pissoff -= cycles_to_add) >= 0) {
 			return;
 		}
@@ -421,7 +415,7 @@ void MISC_handler(void)
 	mintime = EVT_MAX;
 	for (int i = 0; i < event2max; i++) {
 		ev2 *e = &eventtab2[i];
-		if (e->evtime == ct) {
+		if (e->active && e->evtime == ct) {
 			e->active = false;
 			event2cnt++;
 			e->handler(e->data);

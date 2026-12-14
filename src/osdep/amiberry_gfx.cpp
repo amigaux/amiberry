@@ -15,6 +15,9 @@
 #ifndef _WIN32
 #include <unistd.h>
 #endif
+#if defined(__unix__) && !defined(__ANDROID__)
+#include <dlfcn.h>
+#endif
 #include <cstdio>
 #include <cmath>
 #include <iostream>
@@ -25,44 +28,32 @@
 #include "options.h"
 #include "uae.h"
 #include "custom.h"
-#include "events.h"
 #include "xwin.h"
-#include "keyboard.h"
 #include "drawing.h"
 #include "picasso96.h"
-#include "gui.h"
 #include "amiberry_gfx.h"
 #include "perf_monitor.h"
-#include "sounddep/sound.h"
 #include "inputdevice.h"
 #ifdef WITH_MIDI
 #include "midi.h"
 #endif
-#include "serial.h"
-#include "parallel.h"
-#include "sampler.h"
 #include "gfxboard.h"
 #include "statusline.h"
 #include "devices.h"
 
 #include "threaddep/thread.h"
 // imgui_osk.h included for vkbd_allowed() - no old vkbd dependency
-#include "on_screen_joystick.h"
-#include "fsdb_host.h"
-#include "savestate.h"
 #include "uae/types.h"
 
 #ifdef WITH_MIDIEMU
 #include "midiemu.h"
 #endif
 
-#include "dpi_handler.hpp"
 #include "registry.h"
 #include "target.h"
 #include "gfx_window.h"
 #include "gl_overlays.h"
 #include "gfx_colors.h"
-#include "gfx_prefs_check.h"
 #include "display_modes.h"
 #include "renderer_factory.h"
 #include "amiberry_input_helpers.h"
@@ -150,6 +141,20 @@ constexpr int auto_crop_shrink_hold_frames = 6;
 // when the base changes or every Nth frame. Odd so that successive periodic
 // scans on interlaced content alternate field parity.
 constexpr int auto_crop_scan_interval = 25;
+// Content outside the register window (see AmiberryAutoCropOutsideRetention):
+// a side grows once looks spanning persist_frames, at most gap_frames apart,
+// kept finding content past it, so effects shorter than that (Pinball
+// Illusions' 0.3 s full-width flashes) never resize the picture; a side lets
+// go after expiry_frames without content past the register window, which
+// bridges the word gaps of a scroller in the side borders (#2758). gap_frames
+// covers the trigger back-off plus the check interval between looks at
+// animated content.
+constexpr AmiberryAutoCropOutsideTiming auto_crop_outside_timing = { 25, 15, 75 };
+// The outside-region change check runs on every third frame only. Growth waits
+// for outside content to persist and shrinking for it to stay gone, so a
+// check on every frame bought no earlier crop change, only cost. Odd, so
+// successive checks alternate interlace field parity.
+constexpr unsigned auto_crop_outside_check_interval = 3;
 
 struct AutoCropVisibleState {
 	const SDL_Surface* surface = nullptr;
@@ -163,6 +168,7 @@ struct AutoCropVisibleState {
 	bool source_left_is_sprite = false;
 	bool source_right_is_sprite = false;
 	AmiberryAutoCropHorizontalEvidence sprite_zero{};
+	AmiberryAutoCropOutsideRetention retention{};
 	bool valid = false;
 };
 
@@ -296,7 +302,7 @@ static void preserve_auto_crop_visible_content(const SDL_Surface* surface,
 	const int vres, const AmiberryAutoCropBorderColors& border,
 	const bool source_left_is_sprite, const bool source_right_is_sprite,
 	const AmiberryAutoCropHorizontalEvidence& sprite_zero,
-	AutoCropVisibleState& state, const bool reset)
+	AutoCropVisibleState& state, const bool reset, const unsigned frame)
 {
 	if (!surface || surface->w <= 0 || surface->h <= 0
 		|| source_rect.w <= 0 || source_rect.h <= 0
@@ -347,6 +353,7 @@ static void preserve_auto_crop_visible_content(const SDL_Surface* surface,
 			visible_rect = { current_rect.x, current_rect.y,
 				current_rect.w, current_rect.h };
 			state.visible_rect = visible_rect;
+			amiberry_auto_crop_retention_reset(state.retention, current_rect, frame);
 			state.source_left_is_sprite = source_left_is_sprite;
 			state.source_right_is_sprite = source_right_is_sprite;
 			state.sprite_zero = sprite_zero;
@@ -384,13 +391,23 @@ static void preserve_auto_crop_visible_content(const SDL_Surface* surface,
 		state.source_right_is_sprite = source_right_is_sprite;
 		state.sprite_zero = sprite_zero;
 		state.valid = true;
+		amiberry_auto_crop_retention_reset(state.retention,
+			{ visible_rect.x, visible_rect.y, visible_rect.w, visible_rect.h }, frame);
 		return;
 	}
 
 	// Pixel content beyond DIW/bitplane limits may be intermittent (sprites,
-	// raster effects, or blank frames between screens). Once observed, retain
-	// those bounds until the hardware geometry or border color changes.
-	visible_rect = auto_crop_rect_union(visible_rect, state.visible_rect);
+	// raster effects, scrollers in the border, blank frames between screens).
+	// Keep a side once content past it persisted, until that side has shown
+	// nothing past the register window for a while or the hardware geometry
+	// or border color changes.
+	AmiberryAutoCropRect kept = {
+		visible_rect.x, visible_rect.y, visible_rect.w, visible_rect.h
+	};
+	amiberry_auto_crop_retain_outside_content(state.retention,
+		{ source_rect.x, source_rect.y, source_rect.w, source_rect.h }, kept, frame,
+		auto_crop_outside_timing);
+	visible_rect = { kept.x, kept.y, kept.w, kept.h };
 	clamp_auto_crop_rect(surface, visible_rect);
 	state.visible_rect = visible_rect;
 	state.source_left_is_sprite = source_left_is_sprite;
@@ -610,6 +627,70 @@ bool gl_renderer_demoted = false;
 bool kmsdrm_detected = false;
 bool no_wm_detected = false;
 
+#if defined(__unix__) && !defined(__ANDROID__)
+namespace {
+// Leading fields of Xlib's XErrorEvent; declared here so the probe below
+// needs no X11 headers at build time.
+struct XErrorEventHead {
+	int type;
+	void* display;
+	unsigned long resourceid;
+	unsigned long serial;
+	unsigned char error_code;
+	unsigned char request_code;
+	unsigned char minor_code;
+};
+
+int x11_wm_probe_error = 0;
+
+int x11_wm_probe_error_handler(void*, XErrorEventHead* event)
+{
+	x11_wm_probe_error = event->error_code;
+	return 0;
+}
+
+// Returns 1 when a window manager runs on $DISPLAY, 0 when none does, and
+// -1 when the probe can't tell (libX11 or the display unavailable).
+// A window manager is the client holding SubstructureRedirect on the root
+// window, and the X server grants that selection to one client only, so
+// asking for it fails with BadAccess whenever any WM is active (EWMH or
+// not, including XWayland's). The probe uses its own connection; closing
+// it drops the selection again when no WM was running. libX11 is resolved
+// at runtime because SDL's x11 driver has already loaded it.
+int probe_x11_window_manager()
+{
+	void* lib = dlopen("libX11.so.6", RTLD_LAZY | RTLD_NOLOAD);
+	if (!lib) lib = dlopen("libX11.so.6", RTLD_LAZY);
+	if (!lib) return -1;
+
+	using ErrorHandler = int (*)(void*, XErrorEventHead*);
+	const auto open_display = reinterpret_cast<void* (*)(const char*)>(dlsym(lib, "XOpenDisplay"));
+	const auto close_display = reinterpret_cast<int (*)(void*)>(dlsym(lib, "XCloseDisplay"));
+	const auto default_root_window = reinterpret_cast<unsigned long (*)(void*)>(dlsym(lib, "XDefaultRootWindow"));
+	const auto select_input = reinterpret_cast<int (*)(void*, unsigned long, long)>(dlsym(lib, "XSelectInput"));
+	const auto sync = reinterpret_cast<int (*)(void*, int)>(dlsym(lib, "XSync"));
+	const auto set_error_handler = reinterpret_cast<ErrorHandler (*)(ErrorHandler)>(dlsym(lib, "XSetErrorHandler"));
+	if (!open_display || !close_display || !default_root_window || !select_input || !sync || !set_error_handler)
+		return -1;
+
+	void* display = open_display(nullptr);
+	if (!display) return -1;
+
+	constexpr long substructure_redirect_mask = 1L << 20;
+	constexpr int bad_access = 10;
+	x11_wm_probe_error = 0;
+	const ErrorHandler previous_handler = set_error_handler(x11_wm_probe_error_handler);
+	select_input(display, default_root_window(display), substructure_redirect_mask);
+	sync(display, 0);
+	set_error_handler(previous_handler);
+	close_display(display);
+
+	if (x11_wm_probe_error == 0) return 0;
+	return x11_wm_probe_error == bad_access ? 1 : -1;
+}
+}
+#endif
+
 // Detect when we're running without a window manager. This covers two cases:
 //   1. KMSDRM — inherently WM-less (console framebuffer / direct-to-display)
 //   2. x11 without a WM — e.g. kiosk-style setups like Batocera
@@ -666,16 +747,27 @@ void detect_no_wm()
 		}
 	}
 
-	// Auto-detection: x11 driver without any desktop-session env vars set.
-	// Naturally skips on macOS/Windows/Wayland — only bare x11 reaches the
-	// heuristic. Note: this is a heuristic, not a definitive WM probe; users
-	// on minimalist x11 setups (xinit + twm/fvwm/xmonad without any session
-	// vars exported) can be misclassified — they should set AMIBERRY_NO_WM=0
-	// to opt out. A more rigorous _NET_SUPPORTING_WM_CHECK probe via X11
-	// interop could replace this if the heuristic proves troublesome.
+	// Auto-detection only applies to the x11 driver; macOS, Windows and
+	// Wayland always have a window manager.
 	if (strcmpi(driver, "x11") != 0)
 		return;
 
+#if defined(__unix__) && !defined(__ANDROID__)
+	// Ask the X server whether a window manager is running. Session env
+	// vars are not reliable for this: startx/xinit sessions with a plain WM
+	// (Openbox, twm, ...) often export none of them (#2621).
+	const int wm_probe = probe_x11_window_manager();
+	if (wm_probe >= 0) {
+		no_wm_detected = wm_probe == 0;
+		if (no_wm_detected)
+			write_log("x11 without window manager detected (driver=%s) — using shared-window mode for GUI (set AMIBERRY_NO_WM=0 to disable)\n", driver);
+		return;
+	}
+	write_log("x11 window manager probe unavailable — falling back to desktop session env vars\n");
+#endif
+
+	// Fallback heuristic when the X server can't be queried: assume no WM
+	// unless a desktop-session env var is set.
 	auto env_set = [](const char* name) {
 		const char* v = getenv(name);
 		return v && *v;
@@ -881,6 +973,8 @@ bool vkbd_allowed(const int monid)
 	return currprefs.vkbd_enabled;
 }
 
+static bool zero_copy_saw_overlay[MAX_AMIGAMONITORS];
+
 static bool amiberry_renderframe(const int monid, int mode, int immediate)
 {
 	// Skip all rendering if in headless mode
@@ -897,10 +991,19 @@ static bool amiberry_renderframe(const int monid, int mode, int immediate)
 	{
 		update_leds(monid);
 	}
+	// A feature overlay starts and stops without a mode change. Rebind the
+	// surface so zero-copy gives way to the copy path while it is shown.
+	if (AMonitors[monid].screen_is_picasso && p96_is_zero_copy_enabled(monid)) {
+		const bool overlay = p96_overlay_active();
+		if (overlay != zero_copy_saw_overlay[monid]) {
+			zero_copy_saw_overlay[monid] = overlay;
+			const_cast<amigadisplay*>(ad)->picasso_zero_copy_update_needed = true;
+		}
+	}
 	// Consume the zero-copy refresh request. The flag is set by picasso96
-	// state changes (SetDisplay, SetPanning) and forces the host surface
-	// binding to follow the current Amiga VRAM address. This is orthogonal
-	// to WITH_THREADED_CPU so must not be wrapped by that define.
+	// state changes (SetGC, SetDisplay, SetPanning, SetSplitPosition) and by
+	// the overlay check above, and forces the host surface binding to follow
+	// the current Amiga VRAM address. This is orthogonal to the threaded CPU.
 	if (ad->picasso_zero_copy_update_needed) {
 		const_cast<amigadisplay*>(ad)->picasso_zero_copy_update_needed = false;
 		if (p96_is_zero_copy_enabled(monid)) {
@@ -958,6 +1061,37 @@ void getgfxoffset(const int monid, float* dxp, float* dyp, float* mxp, float* my
 	*dyp = dy;
 	*mxp = 1.0f / mx;
 	*myp = 1.0f / my;
+}
+
+bool getgfxwindowscale(const int monid, float* sxp, float* syp)
+{
+	*sxp = 1.0f;
+	*syp = 1.0f;
+	float dx, dy, mx, my;
+	getgfxoffset(monid, &dx, &dy, &mx, &my);
+	if (!(mx > 0.0f) || !(my > 0.0f))
+		return false;
+	// getgfxoffset() yields source pixels per presentation unit; pointer input
+	// reaches presentation units the same way as below.
+	float sx = 1.0f / mx;
+	float sy = 1.0f / my;
+	const AmigaMonitor* mon = &AMonitors[monid];
+	if (mon->amiga_renderer) {
+		float x0, y0, x1, y1;
+		if (!SDL_RenderCoordinatesToWindow(mon->amiga_renderer, 0.0f, 0.0f, &x0, &y0)
+			|| !SDL_RenderCoordinatesToWindow(mon->amiga_renderer, 1.0f, 1.0f, &x1, &y1))
+			return false;
+		sx *= x1 - x0;
+		sy *= y1 - y0;
+	} else {
+		sx /= mon->hidpi_scale_x;
+		sy /= mon->hidpi_scale_y;
+	}
+	if (!(sx > 0.0f) || !(sy > 0.0f))
+		return false;
+	*sxp = sx;
+	*syp = sy;
+	return true;
 }
 
 bool getgfxsourceorigin(const int monid, int* xp, int* yp)
@@ -1144,7 +1278,8 @@ int lockscr(struct vidbuffer* vb, bool fullupdate, bool skip)
 
 	SDL_Surface* surface = get_amiga_surface(vb->monitor_id);
 
-	if ((gfx_platform_requires_window() && !mon->amiga_window) || !surface)
+	// Headless mode has no window but still draws into the frame surface.
+	if ((gfx_platform_requires_window() && !mon->amiga_window && !currprefs.headless) || !surface)
 		return ret;
 
 	// Ensure blanking limits are open and synchronized at the start of frame locking
@@ -1168,6 +1303,7 @@ int lockscr(struct vidbuffer* vb, bool fullupdate, bool skip)
 		vb->width_allocated = surface->w;
 		vb->height_allocated = surface->h;
 		if (vb->bufmem) {
+			vb->bufmemend = vb->bufmem + static_cast<size_t>(vb->rowbytes) * vb->height_allocated;
 			ret = 1;
 		}
 	} else {
@@ -1212,6 +1348,7 @@ void unlockscr(struct vidbuffer* vb, int y_start, int y_end)
 	vb->locked = false;
 	if (vb->vram_buffer) {
 		vb->bufmem = nullptr;
+		vb->bufmemend = nullptr;
 		// Not using SDL_UnlockTexture due to performance reasons, see lockscr for details
 		//SDL_UnlockTexture(amiga_texture);
 
@@ -1638,7 +1775,7 @@ void updatepicasso96(struct AmigaMonitor* mon)
 	vidinfo->height = mon->currentmode.current_height;
 	vidinfo->width = mon->currentmode.current_width;
 	vidinfo->offset = 0;
-	vidinfo->splitypos = -1;
+	vidinfo->splitypos = mon->screen_is_picasso ? picasso_get_splitypos(mon->monitor_id) : -1;
 }
 
 void gfx_set_picasso_modeinfo(const int monid, const RGBFTYPE rgbfmt)
@@ -1700,20 +1837,13 @@ int graphics_init(bool mousecapture)
 		g_renderer = create_renderer();
 	}
 
-	// Skip all graphics initialization if running in headless mode
+	// Headless: no window or renderer setup, but open_windows still creates
+	// the frame surface and buffers so the chipset renderer can lock them.
 	if (currprefs.headless) {
 		write_log("Headless mode: Skipping graphics initialization.\n");
 		g_renderer->vsync_state().wait_vblank_timestamp = read_processor_time();
 		update_pixel_format(0);
-		if (amiga_surface == nullptr) {
-			amiga_surface = SDL_CreateSurface(1920, 1080, pixel_format);
-			if (!amiga_surface) {
-				write_log("Failed to create amiga_surface: %s\n", SDL_GetError());
-				return false;
-			}
-			update_system_pixel_format();
-		}
-		return amiga_surface != nullptr;
+		return open_windows(&AMonitors[0], mousecapture, false);
 	}
 
 	g_renderer->vsync_state().wait_vblank_timestamp = read_processor_time();
@@ -1946,7 +2076,15 @@ bool target_graphics_buffer_update(const int monid, const bool force)
 		int host_bpp = SDL_BYTESPERPIXEL(pixel_format);
 
 		if (rtg_render_ptr != nullptr && p96_bpp == host_bpp &&
-			p96_rgbformat_matches_host_pixel_format(state->RGBFormat, pixel_format)) {
+			p96_rgbformat_matches_host_pixel_format(state->RGBFormat, pixel_format) &&
+			p96_screen_fits_board_memory(mon->monitor_id) &&
+			picasso_vidinfo[mon->monitor_id].splitypos < 0 &&
+			!p96_overlay_active()) {
+			// A wrapped (SetPanning past the end of VRAM) or split screen
+			// must go through the copying path: a zero-copy surface is the
+			// board memory itself and cannot wrap or compose rows. Neither
+			// can it show the feature overlay, which is composited into the
+			// copied frame.
 			is_zero_copy_eligible = true;
 		}
 	}
@@ -1973,6 +2111,9 @@ bool target_graphics_buffer_update(const int monid, const bool force)
 	}
 	if (surface_ref && !is_zero_copy_eligible && oldtex_zero_copy[monid]) {
 		recreate_surface = true;
+		// The fresh copying surface starts empty; force the repaint that
+		// fills it (wrapping rows past the end of the board memory).
+		picasso_vidinfo[mon->monitor_id].full_refresh = 1;
 	}
 
 	if (recreate_surface) {
@@ -2067,6 +2208,11 @@ void updatedisplayarea(const int monid)
 			updatedisplayarea2(i);
 		}
 	}
+}
+
+void redraw_display(const int monid)
+{
+	updatedisplayarea2(monid);
 }
 
 void updatewinfsmode(const int monid, struct uae_prefs* p)
@@ -2292,6 +2438,27 @@ void auto_crop_image()
 			1 << std::clamp(vres, 0, VRES_MAX));
 		auto_crop_source_origin_valid = cw > 0 && ch > 0;
 
+		// A display window wider than the bitplane fetch shows COLOR00 in the
+		// extra columns; with a matching border that is a border strip on one
+		// side, and the picture sits off-centre. Use the columns that showed
+		// picture data (bitplanes, sprites 1-7) as the base instead.
+		static AmiberryAutoCropPictureSpan picture_span;
+		if (!last_autocrop || force_auto_crop) {
+			picture_span = {};
+		}
+		if (raw_crop_valid && !raw_crop_provisional) {
+			int picture_left = 0;
+			int picture_right = 0;
+			const bool picture_valid = get_autoscale_picture_horizontal_limits(
+				&picture_left, &picture_right);
+			int left = cx;
+			int right = cx + cw;
+			amiberry_auto_crop_limit_to_picture_span(picture_span, left, right,
+				picture_valid, picture_left, picture_right);
+			cx = left;
+			cw = right - left;
+		}
+
 		// Detect NTSC from actual display timing — more reliable than
 		// currprefs.ntscmode which may not reflect the chipset state
 		// (e.g. WHDLoad games that switch PAL/NTSC at runtime).
@@ -2366,7 +2533,7 @@ void auto_crop_image()
 				clamp_auto_crop_rect(surface, crop_rect);
 				if (trigger_backoff > 0) {
 					trigger_backoff--;
-				} else {
+				} else if ((scan_frame % auto_crop_outside_check_interval) == 0) {
 					AmiberryAutoCropPixelBuffer outside_buffer;
 					const bool buffer_valid = get_auto_crop_pixel_buffer(
 						surface, outside_buffer);
@@ -2375,9 +2542,25 @@ void auto_crop_image()
 							{ last_scan_rect.x, last_scan_rect.y,
 								last_scan_rect.w, last_scan_rect.h },
 							scan_state.outside_signature);
+					AmiberryAutoCropRect confirmed{};
 					if (outside_changed) {
 						scan_due = true;
 						trigger_scan = true;
+					} else if (buffer_valid
+						&& amiberry_auto_crop_retention_confirm_unchanged(
+							visible_state.retention, scan_frame,
+							auto_crop_outside_timing, confirmed)) {
+						// The content a scan saw outside the crop is still
+						// there: grow without another scan, and compare the
+						// next frames against the grown rect.
+						crop_rect = { confirmed.x, confirmed.y, confirmed.w, confirmed.h };
+						clamp_auto_crop_rect(surface, crop_rect);
+						visible_state.visible_rect = crop_rect;
+						last_scan_rect = crop_rect;
+						amiberry_auto_crop_outside_regions_changed(outside_buffer,
+							{ last_scan_rect.x, last_scan_rect.y,
+								last_scan_rect.w, last_scan_rect.h },
+							scan_state.outside_signature);
 					} else {
 						// Stale-rect detector: when the held crop is too
 						// large, the perimeter band just inside it turns
@@ -2430,6 +2613,13 @@ void auto_crop_image()
 					(sprite_zero_edges & AUTOSCALE_SPRITE_EDGE_LEFT) != 0,
 					(sprite_zero_edges & AUTOSCALE_SPRITE_EDGE_RIGHT) != 0
 				};
+				// Every scan starts from the register base, including a trigger
+				// scan on a frame that already took over the last scan's rect.
+				// The visible-content state keys its retained outside content on
+				// this source; scanning from the last result would change the key
+				// on every trigger scan and drop content seen on earlier frames
+				// (a scroller in the side borders flapped the crop, #2758).
+				crop_rect = { cx, cy, cw, ch };
 				clamp_auto_crop_rect(surface, crop_rect);
 				const SDL_Rect source_crop_rect = crop_rect;
 				// DIW/bitplane limits can exclude visible sprites or raster content.
@@ -2439,12 +2629,21 @@ void auto_crop_image()
 				const bool interlaced = interlace_seen > 0 && vres > VRES_NONDOUBLE;
 				expand_auto_crop_rect_to_visible_content(surface, crop_rect, interlaced,
 					scan_state);
+				{
+					int left = crop_rect.x;
+					int right = crop_rect.x + crop_rect.w;
+					amiberry_auto_crop_ignore_growth_inside_window(left, right,
+						source_crop_rect.x, source_crop_rect.x + source_crop_rect.w,
+						raw_cx, raw_cx + raw_cw);
+					crop_rect.x = left;
+					crop_rect.w = right - left;
+				}
 				preserve_auto_crop_visible_content(surface, source_crop_rect, crop_rect,
 					hres, vres, scan_state.border,
 					(sprite_horizontal_edges & AUTOSCALE_SPRITE_EDGE_LEFT) != 0,
 					(sprite_horizontal_edges & AUTOSCALE_SPRITE_EDGE_RIGHT) != 0, sprite_zero,
 					visible_state,
-					force_auto_crop || last_autocrop != currprefs.gfx_auto_crop);
+					force_auto_crop || last_autocrop != currprefs.gfx_auto_crop, scan_frame);
 				// A trigger-initiated scan that left the rect unchanged means the
 				// outside content is animated but does not affect the crop: back
 				// off the trigger for a few frames so animated borders cannot
@@ -2924,23 +3123,17 @@ bool screenshot_save(int monid, const TCHAR* path)
 
 void screenshot(int monid, int mode, int doprepare)
 {
-	std::string filename;
-
 	if (!create_screenshot())
 	{
 		write_log(_T("Failed to create screenshot\n"));
 		return;
 	}
 
-	if (strlen(currprefs.floppyslots[0].df) > 0)
-		filename = extract_filename(currprefs.floppyslots[0].df);
-	else if (currprefs.cdslots[0].inuse && strlen(currprefs.cdslots[0].name) > 0)
-		filename = extract_filename(currprefs.cdslots[0].name);
-	else
-		filename = "default.uae";
+	std::string name = current_content_name();
+	if (name.empty())
+		name = "default";
 
-	std::string base_path = get_screenshot_path();
-	base_path += remove_file_extension(filename);
+	const std::string base_path = get_screenshot_path() + name;
 
 	screenshot_filename = base_path + ".png";
 

@@ -53,6 +53,7 @@ extern int vsync_isdone(frame_time_t*);
 extern void doflashscreen(void);
 extern int flashscreen;
 extern void updatedisplayarea(int monid);
+extern void redraw_display(int monid);
 extern int isvsync_chipset(void);
 extern int isvsync_rtg(void);
 extern int isvsync(void);
@@ -70,6 +71,10 @@ extern void amiberry_hw_vsync_pacing_invalidate(void);
 // Publishes whether the active renderer has successfully configured blocking
 // presentation. Called on the presentation thread and read by frame pacing.
 extern void amiberry_hw_vsync_pacing_set_blocking(bool blocking);
+
+// Whether the host monitor's refresh matches the chipset's within ~1 Hz,
+// whatever the presentation mode (false until the monitor has been probed).
+extern bool amiberry_hw_vsync_refresh_matches(void);
 #endif
 
 extern void flush_line(struct vidbuffer*, int);
@@ -88,6 +93,11 @@ extern int target_get_display_scanline(int displayindex);
 extern void target_spin(int);
 
 void getgfxoffset(int monid, float *dxp, float *dyp, float *mxp, float *myp);
+#ifdef AMIBERRY
+// Window coordinate units per presented source pixel. Pointer events and SDL
+// cursor images share this space on every video driver.
+bool getgfxwindowscale(int monid, float *sxp, float *syp);
+#endif
 bool getgfxsourceorigin(int monid, int *xp, int *yp);
 float target_getcurrentvblankrate(int monid);
 

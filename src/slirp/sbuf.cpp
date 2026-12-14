@@ -78,6 +78,13 @@ void sbappend(struct socket *so, struct mbuf *m)
 		m_free(m);
 		return;
 	}
+
+	/* Active FTP control bytes must reach the stream rewriter before send(). */
+	if (so->ftp) {
+		sbappendsb(&so->so_rcv, m);
+		m_free(m);
+		return;
+	}
 	
 	/*
 	 * If there is urgent data, call sosendoob
@@ -96,7 +103,7 @@ void sbappend(struct socket *so, struct mbuf *m)
 	 * ottherwise it'll arrive out of order, and hence corrupt
 	 */
 	if (!so->so_rcv.sb_cc)
-	   ret = send(so->s, m->m_data, (int)m->m_len, SLIRP_MSG_NOSIGNAL);
+	   ret = slirp_send(so->s, m->m_data, (int)m->m_len, 0);
 	
 	if (ret <= 0) {
 		/* 

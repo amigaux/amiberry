@@ -16,6 +16,9 @@ extern void usage (void);
 extern void print_version();
 #ifdef AMIBERRY
 extern int dump_config_and_exit (int, TCHAR **);
+// --settings-schema[=<file>]: the shared settings layer as JSON on stdout;
+// with a file, only the options it lists (one ID per line).
+extern int settings_schema_and_exit (const char *option_list);
 // True while --dump-config resolves; gates console logging and other
 // side effects that must not run in dump mode.
 extern bool amiberry_dump_config_mode;
@@ -36,6 +39,12 @@ extern void uae_reset (int, int);
 extern void uae_quit (void);
 extern void target_shutdown(void);
 extern void uae_restart(struct uae_prefs*, int, const TCHAR*);
+// Restarts the emulation with the pending configuration (changed_prefs),
+// without the GUI: a plain restart starts from the active one.
+extern void uae_restart_with_pending_prefs(void);
+// Whether a restart is scheduled, and cancelling it (a quit after it).
+extern bool uae_restart_pending(void);
+extern void uae_cancel_restart(void);
 extern bool target_execute(const char* command);
 extern void target_reset (void);
 extern void target_addtorecent (const TCHAR*, int);
@@ -54,6 +63,7 @@ extern int target_sleep_nanos(int);
 void target_setdefaultstatefilename(const TCHAR*);
 extern bool get_plugin_path (TCHAR *out, int size, const TCHAR *path);
 extern void strip_slashes (TCHAR *p);
+extern void stripslashes (TCHAR *p);
 extern void fix_trailing (TCHAR *p);
 extern std::string fix_trailing(std::string& input);
 extern void fullpath(TCHAR *path, int size);

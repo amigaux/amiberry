@@ -33,6 +33,7 @@
 #endif
 
 int log_scsiemu = 0;
+int log_scsi;
 
 #define PRE_INSERT_DELAY (3 * (currprefs.ntscmode ? 60 : 50))
 
@@ -343,15 +344,14 @@ static int sys_command_open_internal (int unitnum, const TCHAR *ident, cd_standa
 	return ret;
 }
 
-static int getunitinfo (int unitnum, int drive, cd_standard_unit csu, int *isaudio)
+static int getunitinfo (int unitnum, cd_standard_unit csu, bool *isaudio)
 {
 	struct device_info di;
 	if (sys_command_info (unitnum, &di, 0)) {
 		write_log (_T("Scanning drive %s: "), di.label);
 		if (di.media_inserted) {
 			if (isaudiotrack (&di.toc, 0)) {
-				if (*isaudio == 0)
-					*isaudio = drive;
+				*isaudio = true;
 				write_log (_T("CDA"));
 			}
 			uae_u8 buffer[2048];
@@ -386,7 +386,7 @@ static int getunitinfo (int unitnum, int drive, cd_standard_unit csu, int *isaud
 static int get_standard_cd_unit2 (struct uae_prefs *p, cd_standard_unit csu)
 {
 	int unitnum = 0;
-	int isaudio = 0;
+	TCHAR audio_name[MAX_DPATH] = { 0 };
 	if (p->cdslots[unitnum].name[0] || p->cdslots[unitnum].inuse) {
 		if (p->cdslots[unitnum].name[0]) {
 			device_func_init (SCSI_UNIT_IOCTL);
@@ -408,8 +408,11 @@ static int get_standard_cd_unit2 (struct uae_prefs *p, cd_standard_unit csu)
 		int drivetype = GetDriveType (vol);
 		if (drivetype == DRIVE_CDROM) {
 			if (sys_command_open_internal (unitnum, vol, csu)) {
-				if (getunitinfo (unitnum, drive, csu, &isaudio))
+				bool isaudio = false;
+				if (getunitinfo (unitnum, csu, &isaudio))
 					return unitnum;
+				if (isaudio && !audio_name[0])
+					_tcscpy (audio_name, vol);
 				sys_command_close (unitnum);
 			}
 		}
@@ -419,26 +422,21 @@ static int get_standard_cd_unit2 (struct uae_prefs *p, cd_standard_unit csu)
 		auto drives = get_cd_drives();
 		for (const auto& drive : drives) {
 			if (sys_command_open_internal (unitnum, drive.c_str(), csu)) {
-				if (getunitinfo (unitnum, 0, csu, &isaudio))
+				bool isaudio = false;
+				if (getunitinfo (unitnum, csu, &isaudio))
 					return unitnum;
+				if (isaudio && !audio_name[0])
+					_tcscpy (audio_name, drive.c_str());
 				sys_command_close (unitnum);
 			}
 		}
 	}
 #endif
-	if (isaudio) {
-#ifdef _WIN32
-		TCHAR vol[100];
-		_sntprintf (vol, sizeof vol, _T("%c:\\"), isaudio);
-		if (sys_command_open_internal (unitnum, vol, csu)) 
+	if (audio_name[0]) {
+		/* No data disc in any drive: fall back to the first drive that
+		 * held an audio disc, like the Windows drive-letter path does. */
+		if (sys_command_open_internal (unitnum, audio_name, csu))
 			return unitnum;
-#else
-		auto drives = get_cd_drives();
-		if (!drives.empty()) {
-			if (sys_command_open_internal (unitnum, drives[0].c_str(), csu)) 
-				return unitnum;
-		}
-#endif
 	}
 fallback:
 	device_func_init (SCSI_UNIT_IMAGE);
@@ -664,6 +662,13 @@ static void check_changes (int unitnum)
 		changed = true;
 	if (!changed && changed_prefs.cdslots[unitnum].name[0] == 0 && changed_prefs.cdslots[unitnum].inuse != currprefs.cdslots[unitnum].inuse)
 		changed = true;
+#ifdef AMIBERRY
+	// Amiberry: switching between an image and a host drive (the unit
+	// type) reopens the unit too; the type used to stay as it was until
+	// the emulation restarted, so a host drive was opened as an image.
+	if (!changed && changed_prefs.cdslots[unitnum].type != currprefs.cdslots[unitnum].type)
+		changed = true;
+#endif
 
 	if (changed) {
 		bool wasimage = currprefs.cdslots[unitnum].name[0] != 0;
@@ -673,6 +678,12 @@ static void check_changes (int unitnum)
 		_tcscpy (st->newimagefile, changed_prefs.cdslots[unitnum].name);
 		changed_prefs.cdslots[unitnum].name[0] = currprefs.cdslots[unitnum].name[0] = 0;
 		currprefs.cdslots[unitnum].inuse = changed_prefs.cdslots[unitnum].inuse;
+#ifdef AMIBERRY
+		// The reopened unit uses the new type; the startup delay only
+		// matters when the emulation starts, but is kept in step too.
+		currprefs.cdslots[unitnum].type = changed_prefs.cdslots[unitnum].type;
+		currprefs.cdslots[unitnum].delayed = changed_prefs.cdslots[unitnum].delayed;
+#endif
 		int pollmode = 0;
 		st->imagechangetime = 3 * 50;
 		struct device_info di;
@@ -759,11 +770,17 @@ void blkdev_vsync (void)
 
 static int do_scsi (int unitnum, uae_u8 *cmd, int cmdlen)
 {
+	if (state[unitnum].device_func->exec_out == NULL) {
+		return 0;
+	}
 	uae_u8 *p = state[unitnum].device_func->exec_out (unitnum, cmd, cmdlen);
 	return p != NULL;
 }
 static int do_scsi (int unitnum, uae_u8 *cmd, int cmdlen, uae_u8 *out, int outsize)
 {
+	if (state[unitnum].device_func->exec_in == NULL) {
+		return 0;
+	}
 	uae_u8 *p = state[unitnum].device_func->exec_in (unitnum, cmd, cmdlen, &outsize);
 	if (p)
 		memcpy (out, p, outsize);
@@ -781,6 +798,9 @@ static int failunit (int unitnum)
 
 static int audiostatus (int unitnum)
 {
+	if (state[unitnum].device_func->exec_in == NULL) {
+		return 0;
+	}
 	if (!getsem (unitnum))
 		return 0;
 	uae_u8 cmd[10] = {0x42,2,0x40,1,0,0,0,(uae_u8)(DEVICE_SCSI_BUFSIZE>>8),(uae_u8)(DEVICE_SCSI_BUFSIZE&0xff),0};

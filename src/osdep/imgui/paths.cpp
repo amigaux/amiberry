@@ -82,7 +82,7 @@ static void start_whdboot_download()
 	s_whdboot_dl_now.store(0);
 	s_whdboot_dl_total.store(0);
 	s_whdboot_step.store(0);
-	s_whdboot_step_count.store(10);
+	s_whdboot_step_count.store(6);
 	{
 		std::lock_guard<std::mutex> lock(s_whdboot_mutex);
 		s_whdboot_status = "Starting...";
@@ -122,6 +122,11 @@ static void start_whdboot_download()
 			else if (result.outcome == whdboot_download_outcome::partial_failure)
 			{
 				s_whdboot_result_msg = "Some files failed to download.\nPlease check the log for details.";
+				s_whdboot_result_is_error = true;
+			}
+			else if (result.outcome == whdboot_download_outcome::busy)
+			{
+				s_whdboot_result_msg = "Another WHDBooter download is already running,\nor the machine is running. Stop it and try again.";
 				s_whdboot_result_is_error = true;
 			}
 			else
@@ -389,7 +394,7 @@ void render_plugin_paths_settings(const char* id)
 		ImGui::EndPopup();
 	}
 	if (!install_status.empty())
-		ImGui::TextColored(install_failed ? ImVec4(1.0f, 0.3f, 0.3f, 1.0f) : ImVec4(0.3f, 1.0f, 0.3f, 1.0f), "%s", install_status.c_str());
+		ImGui::TextColored(install_failed ? GetErrorTextColor() : GetSuccessTextColor(), "%s", install_status.c_str());
 	ImGui::PopID();
 }
 
@@ -482,7 +487,7 @@ void render_panel_paths()
 		const bool exists = path_exists_cached(id, path, is_file);
 
 		if (!exists) {
-			ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 0, 0, 255));
+			ImGui::PushStyleColor(ImGuiCol_Text, GetErrorTextColor());
 		}
 
 		// Use a local buffer for InputText to avoid constness/temporary issues
@@ -534,7 +539,7 @@ void render_panel_paths()
 
 		const bool exists = path_exists_cached(id, path, false);
 		if (!exists)
-			ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 0, 0, 255));
+			ImGui::PushStyleColor(ImGuiCol_Text, GetErrorTextColor());
 
 		char buffer[MAX_DPATH];
 		strncpy(buffer, path.c_str(), MAX_DPATH);
@@ -671,7 +676,7 @@ void render_panel_paths()
 	ImGui::SetNextItemWidth(input_width);
 	const bool base_content_exists = path_exists_cached("BASE_CONTENT", s_base_content_path_input, false);
 	if (!base_content_exists)
-		ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 0, 0, 255));
+		ImGui::PushStyleColor(ImGuiCol_Text, GetErrorTextColor());
 
 	char base_content_buffer[MAX_DPATH];
 	strncpy(base_content_buffer, s_base_content_path_input.c_str(), MAX_DPATH);
@@ -827,6 +832,15 @@ void render_panel_paths()
 			ImGui::EndDisabled();
 	}
 
+	ImGui::Spacing();
+	ImGui::TextWrapped("WHDLoad by Bert Jahn is fetched from whdload.de; the kickstart "
+		"RTB files, JST and the optional Amiga libraries (the XPK packer stack by Dirk "
+		"Stöcker, MMULib's 68040.library by Thomas Richter, explode.library by "
+		"Struijk/Brouwer and OctaMED's medplayer.library by Teijo Kinnunen) from Aminet; "
+		"host-quit, boot-data.zip and the WHDLoad game database from the Amiberry "
+		"project. WHDLoad, JST, the RTB files and those libraries are not bundled with "
+		"Amiberry.");
+
 	const bool show_download_status =
 		s_whdboot_downloading.load() || s_whdboot_complete.load() || s_whdboot_failed.load()
 		|| s_controllers_downloading.load() || s_controllers_complete.load() || s_controllers_failed.load();
@@ -877,7 +891,7 @@ void render_panel_paths()
 			{
 				std::lock_guard<std::mutex> lock(s_whdboot_mutex);
 				if (s_whdboot_result_is_error)
-					ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 100, 100, 255));
+					ImGui::PushStyleColor(ImGuiCol_Text, GetErrorTextColor());
 				ImGui::TextWrapped("%s", s_whdboot_result_msg.c_str());
 				if (s_whdboot_result_is_error)
 					ImGui::PopStyleColor();
@@ -916,7 +930,7 @@ void render_panel_paths()
 			{
 				std::lock_guard<std::mutex> lock(s_controllers_mutex);
 				if (s_controllers_result_is_error)
-					ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 100, 100, 255));
+					ImGui::PushStyleColor(ImGuiCol_Text, GetErrorTextColor());
 				ImGui::TextWrapped("%s", s_controllers_result_msg.c_str());
 				if (s_controllers_result_is_error)
 					ImGui::PopStyleColor();

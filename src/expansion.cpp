@@ -23,7 +23,6 @@
 #endif
 #include "cdtv.h"
 #include "cdtvcr.h"
-#include "threaddep/thread.h"
 #ifdef A2091
 #include "a2091.h"
 #endif
@@ -2276,6 +2275,25 @@ uaecptr expansion_startaddress(struct uae_prefs *p, uaecptr addr, uae_u32 size)
 	}
 	return addr;
 }
+
+#ifdef AMIBERRY
+// What allocate_expamem() copies from changed_prefs before allocating the
+// boards, for a reset to call before it lays memory out (init_shm). Laid out
+// for the running boards, a board the reset brought in had no address yet,
+// or its old one: an RTG board that moved between Zorro III and Zorro II
+// kept its memory at the old address (a crash at the first access), and a
+// Zorro III RAM board turned on got the memory of chip RAM.
+void expamem_bring_in_boards(void)
+{
+	for (int i = 0; i < MAX_RTG_BOARDS; i++)
+		currprefs.rtgboards[i] = changed_prefs.rtgboards[i];
+	currprefs.z3chipmem.size = changed_prefs.z3chipmem.size;
+	for (int i = 0; i < MAX_RAM_BOARDS; i++) {
+		currprefs.fastmem[i].size = changed_prefs.fastmem[i].size;
+		currprefs.z3fastmem[i].size = changed_prefs.z3fastmem[i].size;
+	}
+}
+#endif
 
 static void allocate_expamem (void)
 {
@@ -4592,6 +4610,10 @@ static const struct expansionboardsettings mediator_settings[] = {
 		_T("swapconfig")
 	},
 	{
+		_T("Bus error on master abort"),
+		_T("masterabort")
+	},
+	{
 		NULL
 	}
 };
@@ -4599,6 +4621,10 @@ static const struct expansionboardsettings bridge_settings[] = {
 	{
 		_T("Full PCI DMA"),
 		_T("fulldma")
+	},
+	{
+		_T("Bus error on master abort"),
+		_T("masterabort")
 	},
 	{
 		NULL
@@ -5815,6 +5841,12 @@ const struct expansionromtype expansionroms[] = {
 		false, EXPANSIONTYPE_SCSI,
 		0, 0, 0, false, NULL,
 		true, 0, a4091_settings
+	},
+	{
+		_T("a4092"), _T("A4092"), _T("SCSI.me"),
+		NULL, ncr710_a4092_autoconfig_init, NULL, a4092_add_scsi_unit, ROMTYPE_A4092, 0, 0, BOARD_AUTOCONFIG_Z3, false,
+		NULL, 0,
+		false, EXPANSIONTYPE_SCSI
 	},
 #endif
 	{
@@ -7052,8 +7084,8 @@ static const struct cpuboardsubtype macrosystem_sub[] = {
 	{
 		_T("Falcon 040"),
 		_T("Falcon040"),
-		ROMTYPE_CB_FALCON40, 0,
-		0, 0,
+		ROMTYPE_CB_FALCON40, 0, 4,
+		NULL, 0,
 		0,
 		128 * 1024 * 1024,
 	},
@@ -7219,8 +7251,8 @@ static const struct cpuboardsubtype hardital_sub[] = {
 	{
 		_T("TQM"),
 		_T("tqm"),
-		ROMTYPE_CB_TQM, 0,
-		0, 0,
+		ROMTYPE_CB_TQM, 0, 3,
+		NULL, 0,
 		BOARD_MEMORY_HIGHMEM,
 		128 * 1024 * 1024,
 	},

@@ -18,10 +18,27 @@
 #define FPSR_INEX1      0x00000100
 
 extern void fp_init_native(void);
-#ifdef MSVC_LONG_DOUBLE
-extern bool fp_init_native_80(void);
-#endif
 extern void fp_init_softfloat(int);
+// softfloat with the fast double-double exponential functions (the exact FPU core)
+extern void fp_init_softfloat_exact(int);
+// the softfloat cores' fast path for the common arithmetic instructions (fpp_softfloat.cpp)
+extern bool fp_exact_fast_arith(fpdata *dst, const fpdata *src, uae_u16 extra);
+
+// Opmodes (extra & 0x7f) handled by fp_exact_fast_arith(): X(opmode, kind, precision),
+// precision 0 = FPCR, 32 = single, 64 = double. Expands into both the caller's
+// gate in fpp.cpp and the switch in fp_exact_fast_arith(), so they can't drift apart.
+#define FP_FAST_ARITH_OPS(X) \
+	X(0x00, MOVE, 0) X(0x40, MOVE, 32) X(0x44, MOVE, 64) \
+	X(0x22, ADD, 0) X(0x62, ADD, 32) X(0x66, ADD, 64) \
+	X(0x28, SUB, 0) X(0x68, SUB, 32) X(0x6c, SUB, 64) \
+	X(0x23, MUL, 0) X(0x63, MUL, 32) X(0x67, MUL, 64) \
+	X(0x20, DIV, 0) X(0x60, DIV, 32) X(0x64, DIV, 64) \
+	X(0x04, SQRT, 0) X(0x41, SQRT, 32) X(0x45, SQRT, 64) \
+	X(0x18, ABS, 0) X(0x58, ABS, 32) X(0x5c, ABS, 64) \
+	X(0x1a, NEG, 0) X(0x5a, NEG, 32) X(0x5e, NEG, 64) \
+	X(0x38, CMP, 0) X(0x3a, TST, 0) \
+	X(0x01, INT, 0) X(0x03, INTRZ, 0)
+
 extern void fpsr_set_exception(uae_u32 exception);
 extern void fpu_modechange(void);
 extern void fpu_clearstatus(void);
@@ -33,11 +50,8 @@ extern uae_u32 fpp_get_fpsr(void);
 extern uae_u32 fpp_get_fpcr(void);
 extern uae_u32 fpp_get_fpiar(void);
 
-#if defined(CPU_i386) || defined(CPU_x86_64)
+#if defined(CPU_x86_64)
 extern void init_fpucw_x87(void);
-#ifdef MSVC_LONG_DOUBLE
-extern void init_fpucw_x87_80(void);
-#endif
 #endif
 extern void fpu_reset(void);
 
@@ -56,6 +70,9 @@ typedef void (*FPP_A)(fpdata*);
 typedef void (*FPP_ABC)(fpdata*, fpdata*, fpdata*);
 
 typedef bool (*FPP_IS)(fpdata*);
+// FPSR condition code byte of a value, shifted down by 24: 8 N, 4 Z, 2 I, 1 NAN
+// (NAN excludes Z and I, Z excludes I): one call instead of four fpp_is_*()
+typedef uae_u32 (*FPP_GET_CC)(fpdata*);
 typedef void (*FPP_SET_MODE)(uae_u32);
 typedef void (*FPP_GET_STATUS)(uae_u32*);
 typedef void (*FPP_CLEAR_STATUS)(void);
@@ -94,6 +111,8 @@ extern FPP_IS fpp_is_zero;
 extern FPP_IS fpp_is_neg;
 extern FPP_IS fpp_is_denormal;
 extern FPP_IS fpp_is_unnormal;
+extern FPP_IS fpp_is_denormal_or_unnormal;
+extern FPP_GET_CC fpp_get_cc;
 extern FPP_A fpp_fix_infinity;
 
 extern FPP_GET_STATUS fpp_get_status;

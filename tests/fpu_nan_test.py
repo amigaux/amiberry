@@ -18,9 +18,9 @@ Every run is checked against the MC68881/MC68882/68040/68060 rules:
   - FMOVEM.X moves the 96 bits untouched and sets nothing.
 Cases 0-5 are the sequences of a C test program run on a real 68060 (FMOVE.X
 in and out, FSUB/FDIV/FMUL), whose values they expect.
-Runs as tests/fpu_fcmp_test.py. The softfloat runs do not compare the
-explicit integer bit of a NaN (that core clears it on a single or double
-NaN); the native runs must give every bit.
+Runs as tests/fpu_fcmp_test.py. The explicit integer bit of a NaN is not
+compared (the exact core clears it on a single or double NaN); a run with
+fpu_core=host (none by default) must give every bit.
 With AMIBERRY_BASELINE_BIN set, the cases whose results differ from that
 binary's are listed (informational).
 
@@ -272,7 +272,7 @@ def main():
     try:
         rom = rom_image(work)
         for name, cpu, fpu, extra in RUNS:
-            native = "fpu_softfloat=true" not in extra
+            native = "fpu_core=host" in extra
             res = run_one(binary, env, work, rom, name, cpu, fpu, extra, "test")
             check_results(name, res, native)
             if baseline:

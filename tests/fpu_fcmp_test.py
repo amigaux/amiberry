@@ -8,11 +8,10 @@ to register, then with the double operand in memory), tests each of them and
 Each run is checked against the MC68881/MC68882 FCMP condition-code table
 (dst - src: equal infinities and zeros set Z, two zeros take the
 destination's sign, an infinite operand sets N or nothing and never I, NaN is
-unordered) and against the predicates of an IEEE compare. Runs:
-  - 68030 + 68882, the native FPU code with fpu_strict off and on, and the
-    softfloat code (fpu_softfloat);
-  - 68030 + 68881, native;
-  - 68040 and 68060 with their FPUs, native and softfloat.
+unordered) and against the predicates of an IEEE compare. Runs (RUNS):
+68030 + 68882 with fpu_strict off and on and with fpu_core=exact, 68030 +
+68881, 68040 and 68060, on the FPU core a config without fpu_core gets (the
+exact core while the JIT FPU is off) and with fpu_core=exact.
 With AMIBERRY_BASELINE_BIN set, the cases whose results differ from that
 binary's are listed (informational).
 
@@ -274,15 +273,18 @@ def write_config(work, name, rom, cpu, fpu, extra=()):
 
 
 RUNS = [
-    # name, cpu, fpu, extra config lines
-    ("68030/68882 native", "68030", "68882", ["fpu_strict=false"]),
-    ("68030/68882 native strict", "68030", "68882", ["fpu_strict=true"]),
-    ("68030/68882 softfloat", "68030", "68882", ["fpu_strict=false", "fpu_softfloat=true"]),
-    ("68030/68881 native", "68030", "68881", ["fpu_strict=false"]),
-    ("68040 native", "68040", "68040", ["fpu_strict=false"]),
-    ("68040 softfloat", "68040", "68040", ["fpu_softfloat=true"]),
-    ("68060 native", "68060", "68060", ["fpu_strict=false"]),
-    ("68060 softfloat", "68060", "68060", ["fpu_softfloat=true"]),
+    # name, cpu, fpu, extra config lines. A config without fpu_core runs the
+    # exact (80-bit softfloat) core unless the JIT compiles FPU code. The
+    # host core (fpu_core=host, the JIT FPU's) is upstream's and is not
+    # checked here; a run with "fpu_core=host" is checked as native code.
+    ("68030/68882 default", "68030", "68882", ["fpu_strict=false"]),
+    ("68030/68882 default strict", "68030", "68882", ["fpu_strict=true"]),
+    ("68030/68882 exact", "68030", "68882", ["fpu_core=exact", "fpu_strict=false"]),
+    ("68030/68881 default", "68030", "68881", ["fpu_strict=false"]),
+    ("68040 default", "68040", "68040", ["fpu_strict=false"]),
+    ("68040 exact", "68040", "68040", ["fpu_core=exact"]),
+    ("68060 default", "68060", "68060", ["fpu_strict=false"]),
+    ("68060 exact", "68060", "68060", ["fpu_core=exact"]),
 ]
 
 

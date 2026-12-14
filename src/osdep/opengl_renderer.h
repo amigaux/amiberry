@@ -59,6 +59,15 @@ struct ShaderState {
 	int resolve_height = 0;
 };
 
+// What the external shader path last uploaded into, so a frame of the same
+// size only updates the texture; reset with the shaders and the context.
+struct ExternalUploadCache {
+	GLuint program = 0;
+	int width = 0;
+	int height = 0;
+	GLuint texture = 0;
+};
+
 // OpenGL overlay resources: OSD, bezel, software cursor (owned by OpenGLRenderer)
 struct GLOverlayState {
 	GLuint osd_texture = 0;
@@ -66,6 +75,7 @@ struct GLOverlayState {
 	GLint osd_tex_loc = -1;
 	GLuint osd_vbo = 0;
 	GLuint osd_vao = 0;
+	bool osd_dirty = true;  // status line surface redrawn since the last upload
 	GLuint vbo_uploaded = 0;
 
 	GLuint bezel_texture = 0;
@@ -125,6 +135,7 @@ public:
 	BezelHoleInfo get_bezel_hole_info() const override;
 
 	// Overlay rendering
+	void sync_osd_texture(int monid, int led_width, int led_height) override;
 	void render_osd(int monid, int x, int y, int w, int h) override;
 	void render_bezel(int x, int y, int w, int h) override;
 	void render_software_cursor(int monid, int x, int y, int w, int h) override;
@@ -174,6 +185,7 @@ public:
 private:
 	SDL_GLContext m_gl_context = nullptr;
 	ShaderState m_shader;
+	ExternalUploadCache m_external_upload;
 	GLOverlayState m_overlay;
 	bool m_integer_scaling = false; // Integer scaling for native Amiga modes (scaling_method == 2)
 	bool m_stretch_to_fill = false; // Fill the render area, ignoring aspect (scaling_method == 3)
@@ -196,7 +208,7 @@ private:
 	void restore_shader_parameters(const char* shader_name, bool rtg);
 	bool ensure_shader_resolve_target(int width, int height);
 	void destroy_shader_resolve_target();
-	void render_shader_resolve(int x, int y, int width, int height);
+	void render_shader_resolve(int x, int y, int width, int height, GLuint target_framebuffer);
 	void update_texture_filter(GLenum texture_filter);
 
 	// Private helper for external shader rendering

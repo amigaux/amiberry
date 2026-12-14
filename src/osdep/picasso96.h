@@ -655,6 +655,7 @@ extern void init_hz_p96(int monid);
 extern void picasso_update_native_cursor(int monid);
 extern void picasso_handle_vsync();
 extern void picasso_trigger_vblank();
+extern int picasso_get_splitypos(int monid);
 extern bool picasso_is_active(int monid);
 extern int picasso_setwincursor(int monid);
 extern int picasso_palette(struct MyCLUTEntry *MCLUT, uae_u32 *clut);
@@ -679,6 +680,7 @@ struct picasso_vidbuf_description {
 	int ohost_mode, orgbformat;
 	int full_refresh;
 	int set_panning_called;
+	int setsplitposition_called;
 	int rtg_clear_flag;
 	bool picasso_active;
 	bool picasso_changed;
@@ -712,8 +714,9 @@ bool p96_cursor_needs_update();
 void p96_cleanup_cursor_overlay();
 #ifdef AMIBERRY
 bool picasso_uses_host_cursor(int monid);
-void picasso_update_external_host_cursor(int monid, const uae_u8* image, int image_pitch,
-	int width, int height, const uae_u32* colors, int hotspot_x, int hotspot_y);
+// image holds 0xAARRGGBB pixels; alpha 0 is transparent, any other value opaque.
+void picasso_update_external_host_cursor(int monid, const uae_u32* image, int image_pitch,
+	int width, int height, int hotspot_x, int hotspot_y);
 void picasso_clear_external_host_cursor(int monid);
 #endif
 

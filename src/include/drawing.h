@@ -88,6 +88,9 @@ STATIC_INLINE int color_reg_get(struct color_entry *ce, int c)
 /* Functions in drawing.c.  */
 extern int coord_native_to_amiga_y(int);
 extern int coord_native_to_amiga_x(int);
+#ifdef AMIBERRY
+extern int coord_native_line_shift(void);
+#endif
 
 /* Determine how to draw a scan line.  */
 enum nln_how {
@@ -142,6 +145,8 @@ enum
 extern int get_autoscale_sprite_horizontal_edges(void);
 extern int get_autoscale_sprite_zero_horizontal_edges(int* left, int* right);
 extern void reset_autoscale_sprite_horizontal_edges(void);
+extern bool get_autoscale_picture_horizontal_limits(int* left, int* right);
+extern void reset_autoscale_picture_horizontal_limits(void);
 #endif
 
 /* Finally, stuff that shouldn't really be shared.  */
@@ -198,19 +203,20 @@ void draw_denise_border_line_fast_queue(int gfx_ypos, bool blank, enum nln_how h
 bool start_draw_denise(void);
 void end_draw_denise(void);
 void denise_reset(bool);
-bool denise_update_reg_queued(uae_u16 reg, uae_u16 v, uae_u32 linecnt);
+bool denise_update_reg_queued(uae_u16 reg, uae_u64 v, uae_u32 linecnt);
 void denise_store_registers(void);
 void denise_restore_registers(void);
 bool denise_is_vb(void);
 void draw_denise_vsync_queue(int);
 void draw_denise_line_queue_flush(void);
+void set_multithreaded_denise(bool enabled);
 void quick_denise_rga_queue(uae_u32 linecnt, int startpos, int endpos);
 void denise_handle_quick_strobe_queue(uae_u16 strobe, int strobe_pos, int endpos);
 bool drawing_can_lineoptimizations(void);
 void set_drawbuffer(void);
 int gethresolution(void);
 int getvresolution(void);
-void denise_update_reg_queue(uae_u16 reg, uae_u16 v, uae_u32 linecnt);
+void denise_update_reg_queue(uae_u16 reg, uae_u64 v, uae_u32 linecnt);
 void denise_store_restore_registers_queue(bool store, uae_u32 linecnt);
 void denise_clearbuffers(void);
 uae_u8 *get_row_genlock(int monid, int line);

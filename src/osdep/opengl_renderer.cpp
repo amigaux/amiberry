@@ -161,6 +161,16 @@ bool OpenGLRenderer::init_context(SDL_Window* window)
 	write_log(_T("OpenGL Renderer: %hs\n"), renderer ? renderer : "unknown");
 	write_log(_T("OpenGL Version:  %hs\n"), version ? version : "unknown");
 	write_log(_T("GLSL Version:    %hs\n"), sl_ver ? sl_ver : "unknown");
+#ifdef AMIBERRY_IOS
+	// ARGB8888 frames (Picasso96 B8G8R8A8 modes and hardware boards) upload
+	// as GL_BGRA, which OpenGL ES accepts on iOS through
+	// APPLE_texture_format_BGRA8888 (every iOS device and the simulator).
+	{
+		const char* extensions = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+		const bool bgra = extensions && strstr(extensions, "GL_APPLE_texture_format_BGRA8888");
+		write_log(_T("OpenGL ES BGRA uploads: %hs\n"), bgra ? "supported" : "NOT supported");
+	}
+#endif
 
 	// Initialize GL upload format from current SDL pixel format.
 	resolve_gl_pixel_format(pixel_format, m_gl_format.fmt, m_gl_format.type, m_gl_format.bpp);
@@ -182,6 +192,8 @@ void OpenGLRenderer::destroy_context()
 	amiberry_hw_vsync_pacing_set_blocking(false);
 	if (m_gl_context != nullptr)
 	{
+		on_screen_joystick_gl_context_destroyed(m_gl_context);
+		m_external_upload = {};
 		SDL_GL_DestroyContext(m_gl_context);
 		m_gl_context = nullptr;
 		m_vsync.current_interval = INVALID_SWAP_INTERVAL;
@@ -433,11 +445,14 @@ void OpenGLRenderer::update_vsync(int monid)
 	// KMSDRM has no Adaptive/VRR presentation mode. SDL 3.2.x maps interval 0
 	// to an asynchronous DRM page flip and retains its default triple-buffered
 	// path, with software timing pacing the emulator. SDL 3.4+ retains the
-	// double-buffered blocking atomic path, so use interval 1 there and let
-	// matched-refresh hardware pacing account for it.
-	// Mismatched-refresh atomic presentation needs a separate scheduler.
+	// double-buffered blocking atomic path: use interval 1 there only when the
+	// display refresh matches the chipset, and let hardware pacing account
+	// for it. On a mismatched display (a 60 Hz console and a 50 Hz PAL game)
+	// the emulator paces itself in software, and a flip blocking at the
+	// display's rate added up to a display frame of waiting to every emulated
+	// frame: a busy PAL screen fell to 40 FPS on a 60 Hz Raspberry Pi console.
 	if (kmsdrm_detected) {
-		interval = SDL_GetVersion() < SDL_VERSIONNUM(3, 4, 0) ? 0 : 1;
+		interval = SDL_GetVersion() < SDL_VERSIONNUM(3, 4, 0) || !amiberry_hw_vsync_refresh_matches() ? 0 : 1;
 	}
 
 	if (m_vsync.current_interval != interval) {
@@ -919,11 +934,12 @@ void OpenGLRenderer::destroy_shader_resolve_target()
 }
 
 void OpenGLRenderer::render_shader_resolve(
-	const int x, const int y, const int width, const int height)
+	const int x, const int y, const int width, const int height,
+	const GLuint target_framebuffer)
 {
 	if (m_shader.resolve_texture == 0 || width <= 0 || height <= 0)
 		return;
-	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	glBindFramebuffer(GL_FRAMEBUFFER, target_framebuffer);
 	if (!init_osd_shader())
 		return;
 
@@ -963,6 +979,10 @@ void OpenGLRenderer::render_shader_resolve(
 
 void OpenGLRenderer::present_frame(int monid, int mode)
 {
+	// Headless mode has no window or GL context to present to.
+	if (currprefs.headless)
+		return;
+
 	AmigaMonitor* mon = &AMonitors[monid];
 	SDL_Surface* surface = get_amiga_surface(monid);
 
@@ -974,6 +994,25 @@ void OpenGLRenderer::present_frame(int monid, int mode)
 			write_log("SDL_GL_MakeCurrent failed: %s\n", SDL_GetError());
 		}
 	}
+	// The window's own framebuffer. It is 0 everywhere except iOS, where GL
+	// contexts have no default framebuffer and SDL's UIKit view renders into
+	// a per-window FBO that SDL exposes as a window property. Every final
+	// pass below must target it instead of a hardcoded 0, or the whole
+	// present draws nowhere (the ImGui GUI is unaffected because its
+	// SDL_Renderer captures the same binding internally).
+	GLuint window_framebuffer = 0;
+#ifdef AMIBERRY_IOS
+	if (mon->amiga_window) {
+		const SDL_PropertiesID props = SDL_GetWindowProperties(mon->amiga_window);
+		window_framebuffer = static_cast<GLuint>(SDL_GetNumberProperty(props,
+			SDL_PROP_WINDOW_UIKIT_OPENGL_FRAMEBUFFER_NUMBER, 0));
+	}
+	if (window_framebuffer == 0) {
+		GLint bound = 0;
+		glGetIntegerv(GL_FRAMEBUFFER_BINDING, &bound);
+		window_framebuffer = static_cast<GLuint>(bound);
+	}
+#endif
 
 #if defined(__linux__)
 	// Probe only now that this renderer's context is current: earlier, the
@@ -1107,25 +1146,25 @@ void OpenGLRenderer::present_frame(int monid, int mode)
 		has_bounded_bezel_area = true;
 	}
 
-	// Compute source dimensions early (needed for integer scaling)
-	bool is_cropped = (crop_rect.x != 0 || crop_rect.y != 0 ||
-		crop_rect.w != (surface ? surface->w : 0) ||
-		crop_rect.h != (surface ? surface->h : 0)) &&
-		(crop_rect.w > 0 && crop_rect.h > 0);
+	// Compute source dimensions early (needed for integer scaling). The crop
+	// window sets the presentation size; manual crop offsets can move it past
+	// the surface edges, and only its part inside the surface is drawn.
+	const AmiberryGfxRect crop_window = surface
+		? amiberry_gfx_presented_source_rect(
+			{crop_rect.x, crop_rect.y, crop_rect.w, crop_rect.h}, surface->w, surface->h)
+		: AmiberryGfxRect{0, 0, 0, 0};
+	const AmiberryGfxRect crop_visible = surface
+		? amiberry_gfx_visible_source_rect(crop_window, surface->w, surface->h)
+		: crop_window;
+	const bool is_cropped = surface && (crop_window.x != 0 || crop_window.y != 0
+		|| crop_window.w != surface->w || crop_window.h != surface->h);
+	const int crop_x = crop_visible.x;
+	const int crop_y = crop_visible.y;
+	const int crop_w = crop_visible.w;
+	const int crop_h = crop_visible.h;
 
-	int crop_x = 0, crop_y = 0, crop_w = 0, crop_h = 0;
-	if (is_cropped && surface) {
-		crop_x = std::max(0, crop_rect.x);
-		crop_y = std::max(0, crop_rect.y);
-		crop_w = std::min(crop_rect.w, surface->w - crop_x);
-		crop_h = std::min(crop_rect.h, surface->h - crop_y);
-		if (crop_w <= 0 || crop_h <= 0) {
-			is_cropped = false;
-		}
-	}
-
-	const int src_w = (is_cropped) ? crop_w : (surface ? surface->w : 0);
-	const int src_h = (is_cropped) ? crop_h : (surface ? surface->h : 0);
+	const int src_w = crop_window.w;
+	const int src_h = crop_window.h;
 	const bool native_auto_crop = !mon->screen_is_picasso && currprefs.gfx_auto_crop;
 	int display_w = src_w;
 	int display_h = src_w > 0
@@ -1190,15 +1229,38 @@ void OpenGLRenderer::present_frame(int monid, int mode)
 	const float bounded_fallback_aspect = use_integer_scaling
 		&& !mon->screen_is_picasso && currprefs.gfx_correct_aspect
 		? integer_target_aspect : desired_aspect;
-	const AmiberryGfxRect final_rect = amiberry_gfx_final_presentation_rect(
+	const AmiberryGfxRect drawable_area{0, 0, drawableWidth, drawableHeight};
+	AmiberryGfxRect final_rect = amiberry_gfx_final_presentation_rect(
 		available_area, destW, destH, bounded_fallback_aspect,
 		has_bounded_bezel_area && use_integer_scaling && !use_center);
+	// Android portrait: the on-screen keyboard docks over the bottom of the
+	// window, so move the picture up into the free space above it. Not with a
+	// custom bezel, whose screen hole is fixed. render_quad and the published
+	// GUI geometry below take this rect, so pointer mapping follows the move.
+	if (vkbd_allowed(monid)
+		&& !(filter_prefs.use_custom_bezel && m_overlay.bezel_texture != 0)) {
+		const float osk_inset = imgui_osk_bottom_inset_fraction(drawableWidth, drawableHeight);
+		if (osk_inset > 0.0f) {
+			final_rect = amiberry_gfx_lift_above_bottom_inset(final_rect, drawable_area,
+				static_cast<int>(static_cast<float>(drawableHeight) * osk_inset + 0.5f));
+		}
+	}
+
+	// render_quad is the area the whole crop window fills, which pointer
+	// mapping pairs with that window. The picture is drawn only where the
+	// window overlaps the surface; the rest of it stays black.
+	render_quad.x = final_rect.x;
+	render_quad.y = final_rect.y;
+	render_quad.w = final_rect.w;
+	render_quad.h = final_rect.h;
+	final_rect = amiberry_gfx_visible_dest_rect(final_rect, crop_window, crop_visible);
 
 	// Flip Y for GL viewport: OpenGL has y=0 at bottom, bezel hole Y is y=0 at top
 	const int glDestY = drawableHeight - final_rect.y - final_rect.h;
 
 	// Clear whenever the presentation leaves any part of the drawable uncovered.
-	const AmiberryGfxRect drawable_area{0, 0, drawableWidth, drawableHeight};
+	glBindFramebuffer(GL_FRAMEBUFFER, window_framebuffer);
+
 	if (!amiberry_gfx_rect_covers_area(final_rect, drawable_area)) {
 		glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
 		glClear(GL_COLOR_BUFFER_BIT);
@@ -1206,15 +1268,7 @@ void OpenGLRenderer::present_frame(int monid, int mode)
 
 	glViewport(final_rect.x, glDestY, final_rect.w, final_rect.h);
 
-	// Update render_quad to reflect the actual drawn area
-	render_quad.x = final_rect.x;
-	render_quad.y = final_rect.y;
-	render_quad.w = final_rect.w;
-	render_quad.h = final_rect.h;
-	const AmiberryGfxRect source_rect{
-		is_cropped ? crop_x : 0, is_cropped ? crop_y : 0, src_w, src_h
-	};
-	amiberry_gui_geometry_publish(monid, source_rect, final_rect,
+	amiberry_gui_geometry_publish(monid, crop_visible, final_rect,
 		AmiberryGuiViewportSpace::DrawablePixels,
 		drawableWidth, drawableHeight, "opengl");
 
@@ -1224,7 +1278,7 @@ void OpenGLRenderer::present_frame(int monid, int mode)
 	int shader_viewport_w = final_rect.w;
 	int shader_viewport_h = final_rect.h;
 	amiberry_gfx_shader_render_dimensions(
-		final_rect.w, final_rect.h, src_w, src_h, shader_viewport_w, shader_viewport_h);
+		final_rect.w, final_rect.h, crop_w, crop_h, shader_viewport_w, shader_viewport_h);
 	const bool custom_shader_active = (m_shader.preset && m_shader.preset->is_valid())
 		|| (m_shader.external && m_shader.external->is_valid());
 	bool use_shader_resolve = custom_shader_active
@@ -1242,7 +1296,7 @@ void OpenGLRenderer::present_frame(int monid, int mode)
 	const int shader_viewport_y = use_shader_resolve
 		? 0 : glDestY;
 	const GLuint shader_framebuffer = use_shader_resolve
-		? m_shader.resolve_framebuffer : 0;
+		? m_shader.resolve_framebuffer : window_framebuffer;
 	if (use_shader_resolve) {
 		glBindFramebuffer(GL_FRAMEBUFFER, shader_framebuffer);
 		glViewport(0, 0, shader_viewport_w, shader_viewport_h);
@@ -1319,8 +1373,12 @@ void OpenGLRenderer::present_frame(int monid, int mode)
 	} else if (!minigl_frame && m_shader.crtemu) {
 		// Native frames in a dma-buf backed surface reach the GPU without an upload.
 		const GLuint frame_texture = surface && !mon->screen_is_picasso
-			? begin_dmabuf_frame(surface, is_cropped ? crop_x : 0, is_cropped ? crop_y : 0, src_w, src_h)
+			? begin_dmabuf_frame(surface, crop_x, crop_y, crop_w, crop_h)
 			: 0;
+
+		// The final CRT pass must land in the window's framebuffer (0 on
+		// desktop GL, SDL's UIKit view FBO on iOS).
+		m_shader.crtemu->default_framebuffer = window_framebuffer;
 
 		// crtemu_present expects attribute 0 to be enabled.
 		glEnableVertexAttribArray(0);
@@ -1334,7 +1392,7 @@ void OpenGLRenderer::present_frame(int monid, int mode)
 		m_shader.crtemu->desired_aspect = desired_aspect;
 
 		if (frame_texture) {
-			crtemu_present_texture(m_shader.crtemu, time * 1000, frame_texture, src_w, src_h, 0xffffffff, 0x000000);
+			crtemu_present_texture(m_shader.crtemu, time * 1000, frame_texture, crop_w, crop_h, 0xffffffff, 0x000000);
 			end_dmabuf_frame(surface);
 		} else if (is_cropped && surface) {
 			uae_u8* crop_ptr = static_cast<uae_u8*>(surface->pixels) + (crop_y * surface->pitch) + (crop_x * m_gl_format.bpp);
@@ -1348,7 +1406,8 @@ void OpenGLRenderer::present_frame(int monid, int mode)
 	}
 
 	if (use_shader_resolve) {
-		render_shader_resolve(final_rect.x, glDestY, final_rect.w, final_rect.h);
+		render_shader_resolve(final_rect.x, glDestY, final_rect.w, final_rect.h,
+			window_framebuffer);
 	}
 
 	render_software_cursor(monid, final_rect.x, glDestY, final_rect.w, final_rect.h);
@@ -1414,12 +1473,15 @@ void OpenGLRenderer::render_external_shader(ExternalShader* shader, const int mo
 	// Per-shader frame counter — only ticks while this shader actually renders.
 	static int frame_count = 0;
 
-	// Per-shader texture upload cache. last_w/last_h/last_texture track whether
-	// we need a full glTexImage2D allocation or just a glTexSubImage2D upload.
-	// Reset when the shader program changes (i.e. user picked a different shader).
-	static GLuint last_shader_program = 0;
-	static int last_w = 0, last_h = 0;
-	static GLuint last_texture = 0;
+	// Per-shader texture upload cache: whether the texture needs a full
+	// glTexImage2D allocation or just a glTexSubImage2D upload. Reset when the
+	// shader program changes (another shader), and with the shaders and the
+	// context: a new context can hand out the same program and texture names,
+	// which would skip the allocation its texture needs.
+	GLuint& last_shader_program = m_external_upload.program;
+	int& last_w = m_external_upload.width;
+	int& last_h = m_external_upload.height;
+	GLuint& last_texture = m_external_upload.texture;
 	const GLuint current_program = shader->get_program();
 	if (current_program != last_shader_program) {
 		last_shader_program = current_program;
@@ -1553,6 +1615,7 @@ void OpenGLRenderer::destroy_shaders()
 
 	// Clear tracked name so next alloc_texture call will recreate
 	m_shader.loaded_name.clear();
+	m_external_upload = {};
 
 	// Early exit if no GL context exists (e.g., quitting before emulation started)
 	if (!has_context())
@@ -1925,13 +1988,19 @@ bool OpenGLRenderer::init_osd_shader()
 
 // --- Overlay rendering ---
 
+void OpenGLRenderer::sync_osd_texture(int /*monid*/, int /*led_width*/, int /*led_height*/)
+{
+	// update_leds() calls this only after it redrew the status line surface.
+	// render_osd() uploads it on the next frame, with the context current.
+	m_overlay.osd_dirty = true;
+}
+
 void OpenGLRenderer::render_osd(const int monid, int x, int y, int w, int h)
 {
 	const AmigaMonitor* mon = &AMonitors[monid];
 	const amigadisplay* ad = &adisplays[monid];
 	static int last_osd_w = 0;
 	static int last_osd_h = 0;
-	static uint32_t last_osd_hash = 0;
 
 	if (((currprefs.leds_on_screen & STATUSLINE_CHIPSET) && !ad->picasso_on) ||
 		((currprefs.leds_on_screen & STATUSLINE_RTG) && ad->picasso_on))
@@ -1940,7 +2009,6 @@ void OpenGLRenderer::render_osd(const int monid, int x, int y, int w, int h)
 			if (m_overlay.osd_texture != 0 && !glIsTexture(m_overlay.osd_texture)) {
 				m_overlay.osd_texture = 0;
 			}
-			bool needs_full_upload = false;
 			if (m_overlay.osd_texture == 0) {
 				glGenTextures(1, &m_overlay.osd_texture);
 				glActiveTexture(GL_TEXTURE0);
@@ -1949,19 +2017,9 @@ void OpenGLRenderer::render_osd(const int monid, int x, int y, int w, int h)
 				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 				last_osd_w = 0;
 				last_osd_h = 0;
-				last_osd_hash = 0;
-				needs_full_upload = true;
 			}
 
 			if (!init_osd_shader()) return;
-
-			uint32_t osd_hash = 0;
-			const auto* pixels = static_cast<const uint32_t*>(mon->statusline_surface->pixels);
-			const int pixel_count = (mon->statusline_surface->pitch / 4) * mon->statusline_surface->h;
-			for (int i = 0; i < pixel_count; i += 4) {
-				osd_hash ^= pixels[i];
-				osd_hash = (osd_hash << 7) | (osd_hash >> 25);
-			}
 
 			glActiveTexture(GL_TEXTURE0);
 			glBindTexture(GL_TEXTURE_2D, m_overlay.osd_texture);
@@ -1971,13 +2029,13 @@ void OpenGLRenderer::render_osd(const int monid, int x, int y, int w, int h)
 				glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 				last_osd_w = mon->statusline_surface->w;
 				last_osd_h = mon->statusline_surface->h;
-				last_osd_hash = osd_hash;
+				m_overlay.osd_dirty = false;
 			}
-			else if (osd_hash != last_osd_hash || needs_full_upload) {
+			else if (m_overlay.osd_dirty) {
 				glPixelStorei(GL_UNPACK_ROW_LENGTH, mon->statusline_surface->pitch / 4);
 				glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, mon->statusline_surface->w, mon->statusline_surface->h, GL_RGBA, GL_UNSIGNED_BYTE, mon->statusline_surface->pixels);
 				glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-				last_osd_hash = osd_hash;
+				m_overlay.osd_dirty = false;
 			}
 
 			glEnable(GL_BLEND);

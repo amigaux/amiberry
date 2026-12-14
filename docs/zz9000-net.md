@@ -25,6 +25,11 @@ SLIRP supports one emulated network card at a time. If another card already
 uses it, the ZZ9000 host backend stays disconnected. Choose TAP or pcap for
 one card, or disable the other card, to use ZZ9000Net through SLIRP.
 
+Active FTP is off by default. To enable it for outbound plain FTP connections
+to TCP port 21 through Amiberry's built-in SLIRP, set
+`amiberry.slirp_ftp_active=true` in the `.uae` file and restart emulation.
+This setting does not change passive FTP.
+
 The interface uses board offsets `0x2000` for the current RX frame and
 `0x8000` for TX staging. Writing a frame length to register `0x80` transmits
 the staged frame and reading it returns the send status. The RX window starts
@@ -43,5 +48,7 @@ The A4000 test boot used writable copies of both real-machine hardfiles,
 `zz9000_net=slirp`, and `bsdsocket_emu=false`. The installed guest network
 stack carried traffic while ZZ9000AX audio played. The originals were not
 mounted by that test. The focused frame protocol test and Windows debug build
-passed. Longer bidirectional transfers, reset during traffic, TAP/pcap, Zorro
-II, and INT2 remain to be qualified.
+passed. A later run with drivers master moved 24 MiB to and from the host
+through Roadshow on INT6 and on INT2 while ZZ9000AX played, with byte-exact
+data and no driver errors, and recovered after a warm reset during a transfer.
+TAP and pcap backends remain to be qualified.

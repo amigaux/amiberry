@@ -165,3 +165,7 @@ android/local.properties
 notes/
 build.log
 testdata/
+
+# Python bytecode caches
+__pycache__/
+*.py[cod]

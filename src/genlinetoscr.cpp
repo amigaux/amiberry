@@ -357,17 +357,25 @@ static void gen_shiftspr(int shift)
 	}
 }
 
-static void gen_ecsshresspr(void)
+// allpixels: write all four sprite pixel outputs, each resolved against its
+// own playfield half-pixel. Needed when the caller filters or stores
+// dpix_val1/dpix_val3; with NULL they keep their playfield values and
+// filter_pixel() would blend an opaque sprite with the background.
+static void gen_ecsshresspr(bool allpixels)
 {
-	outf("if (sv0 || sv1) {");
-	outf("get_shres_spr_pix(sv0, sv1, &dpix_val0, &dpix_val2);");
-	outf("if (sv0) {");
-	outf("dpix_val1 = dpix_val0;");
-	outf("}");
-	outf("if (sv1) {");
-	outf("dpix_val3 = dpix_val2;");
-	outf("}");
-	outf("}");
+	if (allpixels) {
+		if (genlock) {
+			outf("do_shres_pix_genlock(pix0, pix1, pix2, pix3, shifted, sv0, sv1, &dpix_val0, &dpix_val1, &dpix_val2, &dpix_val3, &gpix0, &gpix1, &gpix2, &gpix3);");
+		} else {
+			outf("do_shres_pix(pix0, pix1, pix2, pix3, shifted, sv0, sv1, &dpix_val0, &dpix_val1, &dpix_val2, &dpix_val3);");
+		}
+	} else {
+		if (genlock) {
+			outf("do_shres_pix_genlock(pix0, pix1, pix2, pix3, shifted, sv0, sv1, &dpix_val0, NULL, &dpix_val2, NULL, &gpix0, NULL, &gpix2, NULL);");
+		} else {
+			outf("do_shres_pix(pix0, pix1, pix2, pix3, shifted, sv0, sv1, &dpix_val0, NULL, &dpix_val2, NULL);");
+		}
+	}
 }
 
 static void gen_sprpix_ecs(int i)
@@ -569,7 +577,11 @@ static void gen_matchspr(int i)
 static void gen_sprmerge(int off, int k, int dbl)
 {
 	outf("if (sv%d) {", k);
-	outf("	uae_u32 spix%d = denise_render_sprites2(pix%d, sv%d);", off, k, k);
+	if (aga) {
+		outf("	uae_u32 spix%d = denise_render_sprites_aga(pix%d, sv%d);", off, k, k);
+	} else {
+		outf("	uae_u32 spix%d = denise_render_sprites_ecs(pix%d, pix0, sv%d);", off, k, k);
+	}
 	outf("	if (spix%d) {", off);
 	outf("		dpix_val%d = denise_colors.acolors[spix%d];", off, off);
 	if (genlock) {
@@ -684,7 +696,7 @@ static void gen_pix_aga(void)
 		outf("internal_pixel_cnt += %d;", 4 / (1 << outres));
 	}
 
-	outf("if (denise_pixtotal >= 0 && denise_pixtotal < denise_pixtotal_max) {");
+	outf("if (denise_pixtotal >= 0 && buf1 < denise_pixtotal_max_buf_%dx) {", 1 << outres);
 
 	// bitplane/sprite merging
 	off = 0;
@@ -793,7 +805,10 @@ static void gen_pix(void)
 			if (modetype > 0) {
 				outf("	if (denise_hdiw && bpl1dat_trigger && !diw_disable) {");
 				gen_getbpl(i, maxplanes);
-				outf("	clxdat |= bplcoltable[pix%d];", i);
+				if (i == 0) {
+					// ocs/ecs: collision is always lores based
+					outf("	clxdat |= bplcoltable[pix0];");
+				}
 				if (planes > 4) {
 					outf("	if (decode_specials) {");
 					outf("		pix%d = decode_denise_specials(pix%d);", i, i);
@@ -835,7 +850,7 @@ static void gen_pix(void)
 		}
 	}
 
-	outf("if (denise_pixtotal >= 0 && denise_pixtotal < denise_pixtotal_max) {");
+	outf("if (denise_pixtotal >= 0 && buf1 < denise_pixtotal_max_buf_%dx) {", 1 << outres);
 
 	// bitplane/sprite merging
 	for (int i = 0; i < (1 << outres); i++) {
@@ -1131,30 +1146,44 @@ static void gen_fastdraw_mode(int off, int total)
 	} else if (res == 2) { // ECS shres
 		outf("uae_u8 c0 = *cp++;");
 		outf("uae_u8 c1 = *cp++;");
+		outf("uae_u8 c2 = *cp++;");
+		outf("uae_u8 c3 = *cp++;");
 		if (doubling == -2) {
-			outf("cp += 2;");
+			outf("cp += 4;");
 		}
-		outf("uae_u32 dpix_val0, dpix_val1;");
+		outf("uae_u32 dpix_val0, dpix_val1, dpix_val2, dpix_val3;");
 		if (genlock) {
-			outf("uae_u8 gpix0, gpix1;");
-			outf("get_shres_pix_genlock(c0, c1, &dpix_val0, &dpix_val1, &gpix0, &gpix1);");
+			outf("uae_u8 gpix0, gpix1, gpix2, gpix3;");
+			outf("do_shres_pix_fast_genlock(c0, c1, c2, c3, &dpix_val0, &dpix_val1, &dpix_val2, &dpix_val3, &gpix0, &gpix1, &gpix2, &gpix3);");
 		} else {
-			outf("get_shres_pix(c0, c1, &dpix_val0, &dpix_val1);");
+			outf("do_shres_pix_fast(c0, c1, c2, c3, &dpix_val0, &dpix_val1, &dpix_val2, &dpix_val3);");
 		}
-		if (doubling < 0) {
+		if (doubling < 0 && filtered) {
 			outf("dpix_val0 = filter_pixel(dpix_val0, dpix_val1);");
 			if (genlock) {
 				outf("gpix0 = filter_pixel_genlock(gpix0, gpix1);");
+			}
+			outf("dpix_val2 = filter_pixel(dpix_val2, dpix_val3);");
+			if (genlock) {
+				outf("gpix2 = filter_pixel_genlock(gpix2, gpix3);");
 			}
 		}
 		outf("*buf1++ = dpix_val0;");
 		if (doubling == 0) {
 			outf("*buf1++ = dpix_val1;");
 		}
+		outf("*buf1++ = dpix_val2;");
+		if (doubling == 0) {
+			outf("*buf1++ = dpix_val3;");
+		}
 		if (isbuf2) {
 			outf("*buf2++ = dpix_val0;");
 			if (doubling == 0) {
 				outf("*buf2++ = dpix_val1;");
+			}
+			outf("*buf2++ = dpix_val2;");
+			if (doubling == 0) {
+				outf("*buf2++ = dpix_val3;");
 			}
 		}
 		if (genlock) {
@@ -1162,9 +1191,10 @@ static void gen_fastdraw_mode(int off, int total)
 			if (doubling == 0) {
 				outf("*gbuf++ = gpix1;");
 			}
-		}
-		if (doubling == 0) {
-			outf("cnt += bufaddv;");
+			outf("*gbuf++ = gpix2;");
+			if (doubling == 0) {
+				outf("*gbuf++ = gpix3;");
+			}
 		}
 		return;
 	} else {
@@ -1189,14 +1219,16 @@ static void gen_fastdraw_mode(int off, int total)
 		outf("*buf2++ = col;");
 	}
 	if (genlock) {
-		outf("gpix = get_genlock_transparency_fast(c);");
-		outf("*gbuf++ = gpix;");
+		outf("*gbuf++ = get_genlock_transparency_fast(c);");
 	}
 }
 
 static void gen_fastdraw(void)
 {
 	int doubling = outres - res;
+	if (ecsshres) {
+		doubling += 2;
+	}
 
 	outf("uae_u8 *cp = *cpp;");
 	outf("uae_u8 *cp2 = *cp2p;");
@@ -1288,16 +1320,21 @@ static void gen_fastdraw(void)
 		outf("uae_u8 c;");
 		outf("uae_u32 col;");
 	}
-	if (doubling <= 0) {
+	if (ecsshres) {
+		// ecs superhires needs to draw 4 pixels in single "cycle".
 		gen_fastdraw_mode(0, 1);
-	} else if (doubling == 1) {
-		gen_fastdraw_mode(0, 2);
-		gen_fastdraw_mode(1, 2);
-	} else if (doubling == 2) {
-		gen_fastdraw_mode(0, 4);
-		gen_fastdraw_mode(1, 4);
-		gen_fastdraw_mode(2, 4);
-		gen_fastdraw_mode(3, 4);
+	} else {
+		if (doubling <= 0) {
+			gen_fastdraw_mode(0, 1);
+		} else if (doubling == 1) {
+			gen_fastdraw_mode(0, 2);
+			gen_fastdraw_mode(1, 2);
+		} else if (doubling == 2) {
+			gen_fastdraw_mode(0, 4);
+			gen_fastdraw_mode(1, 4);
+			gen_fastdraw_mode(2, 4);
+			gen_fastdraw_mode(3, 4);
+		}
 	}
 	outf("}");
 	outf("if (cnt >= bpl1dat_trigger_offset && !bpl) {");
@@ -1799,91 +1836,96 @@ int main (int argc, char *argv[])
 				if (filtered && outres != 1) {
 					continue;
 				}
-				char funcname[200];
-				sprintf(funcname, "lts_ecs_shres_d%s%s", 
-					outres == 0 ? "lores" : (outres == 1 ? "hires" : "shres"),
-					genlock ? "_genlock" : "");
-				strcpy(funcnamep, funcname);
-				funcnamep += strlen(funcnamep) + 1;
-				*funcnamep = 0;
-				if (filtered) {
-					strcat(funcname, "_filtered");
-				}
-				outf("static void %s(void)", funcname);
-				outf("{");
-				gen_start();
-				gen_init();
-				gen_prepix(0);
-				gen_prepix(1);
-				gen_prepix(2);
-				gen_prepix(3);
-				outf("bool shifted = false;");
-				outf("checkhorizontal1_ecs(denise_hcounter, denise_hcounter_next, h);");
-				outf("if (!denise_blank_active) {");
-				outf("	dpix_val0 = bordercolor_ecs_shres;");
-				outf("	dpix_val1 = bordercolor_ecs_shres;");
-				outf("	dpix_val2 = bordercolor_ecs_shres;");
-				outf("	dpix_val3 = bordercolor_ecs_shres;");
-				outf("	if (denise_hdiw && bpl1dat_trigger && !diw_disable) {");
-				outf("  shifted = true;");
-				outf("pix0 = getbpl2();");
-				outf("shiftbpl2();");
-				outf("pix1 = getbpl2();");
-				outf("shiftbpl2();");
-				outf("pix2 = getbpl2();");
-				outf("shiftbpl2();");
-				outf("pix3 = getbpl2();");
-				outf("shiftbpl2();");
-				if (genlock) {
-					outf("get_shres_pix_genlock(pix0, pix1, &dpix_val0, &dpix_val1, &gpix0, &gpix1);");
-					outf("get_shres_pix_genlock(pix2, pix3, &dpix_val2, &dpix_val3, &gpix2, &gpix3);");
-				} else {
-					outf("get_shres_pix(pix0, pix1, &dpix_val0, &dpix_val1);");
-					outf("get_shres_pix(pix2, pix3, &dpix_val2, &dpix_val3);");
-				}
-				outf("}");
-				outf("}");
-				if (outres == 1) {
-					gen_sprpix(0);
-					gen_matchspr(0);
-					gen_sprpix(1);
-					gen_matchspr(2);
-					gen_ecsshresspr();
-					outf("if (denise_pixtotal >= 0 && denise_pixtotal < denise_pixtotal_max) {");
+				for (oddeven = 0; oddeven < 2; oddeven++) {
+					char funcname[200];
+					sprintf(funcname, "lts_ecs_shres_n%d_d%s%s", 
+						oddeven,
+						outres == 0 ? "lores" : (outres == 1 ? "hires" : "shres"),
+						genlock ? "_genlock" : "");
+					strcpy(funcnamep, funcname);
+					funcnamep += strlen(funcnamep) + 1;
+					*funcnamep = 0;
 					if (filtered) {
-						outf("dpix_val0 = filter_pixel(dpix_val0, dpix_val1);");
-						outf("dpix_val2 = filter_pixel(dpix_val2, dpix_val3);");
-						if (genlock) {
-							outf("gpix0 = filter_pixel_genlock(gpix0, gpix1);");
-							outf("gpix2 = filter_pixel_genlock(gpix2, gpix3);");
-						}
+						strcat(funcname, "_filtered");
 					}
-					gen_storepix(0, 0);
-					gen_storepix(2, 2);
+					outf("static void %s(void)", funcname);
+					outf("{");
+					gen_start();
+					gen_init();
+					gen_prepix(0);
+					gen_prepix(1);
+					gen_prepix(2);
+					gen_prepix(3);
+					outf("bool shifted = false;");
+					outf("checkhorizontal1_ecs(denise_hcounter, denise_hcounter_next, h);");
+					outf("if (!denise_blank_active) {");
+					outf("	dpix_val0 = bordercolor_ecs_shres;");
+					outf("	dpix_val1 = bordercolor_ecs_shres;");
+					outf("	dpix_val2 = bordercolor_ecs_shres;");
+					outf("	dpix_val3 = bordercolor_ecs_shres;");
+					outf("	if (denise_hdiw && bpl1dat_trigger && !diw_disable) {");
+					outf("  shifted = true;");
+					outf("pix0 = getbpl2();");
+					outf("shiftbpl2();");
+					outf("pix1 = getbpl2();");
+					outf("shiftbpl2();");
+					outf("pix2 = getbpl2();");
+					outf("shiftbpl2();");
+					outf("pix3 = getbpl2();");
+					outf("shiftbpl2();");
+	#if 0
+					if (genlock) {
+						outf("get_shres_pix_genlock(pix0, pix2, &dpix_val0, &dpix_val2, &gpix0, &gpix2);");
+						outf("get_shres_pix_genlock(pix1, pix3, &dpix_val1, &dpix_val3, &gpix1, &gpix3);");
+					} else {
+						outf("get_shres_pix(pix0, pix2, &dpix_val0, &dpix_val2);");
+						outf("get_shres_pix(pix1, pix3, &dpix_val1, &dpix_val3);");
+					}
+	#endif
 					outf("}");
-				} else if (outres == 2) {
-					gen_sprpix(0);
-					gen_matchspr(0);
-					gen_sprpix(1);
-					gen_matchspr(2);
-					gen_ecsshresspr();
-					outf("if (denise_pixtotal >= 0 && denise_pixtotal < denise_pixtotal_max) {");
-					gen_storepix(0, 0);
-					gen_storepix(1, 1);
-					gen_storepix(2, 2);
-					gen_storepix(3, 3);
 					outf("}");
+					if (outres == 1) {
+						gen_sprpix(0);
+						gen_matchspr(0);
+						gen_sprpix(1);
+						gen_matchspr(2);
+						gen_ecsshresspr(filtered);
+						outf("if (denise_pixtotal >= 0 && buf1 < denise_pixtotal_max_buf_2x) {");
+						if (filtered) {
+							outf("dpix_val0 = filter_pixel(dpix_val0, dpix_val1);");
+							outf("dpix_val2 = filter_pixel(dpix_val2, dpix_val3);");
+							if (genlock) {
+								outf("gpix0 = filter_pixel_genlock(gpix0, gpix1);");
+								outf("gpix2 = filter_pixel_genlock(gpix2, gpix3);");
+							}
+						}
+						gen_storepix(0, 0);
+						gen_storepix(2, 2);
+						outf("}");
+					} else if (outres == 2) {
+						gen_sprpix(0);
+						gen_matchspr(0);
+						gen_sprpix(1);
+						gen_matchspr(2);
+						gen_ecsshresspr(true);
+						outf("if (denise_pixtotal >= 0 && buf1 < denise_pixtotal_max_buf_4x) {");
+						gen_storepix(0, 0);
+						gen_storepix(1, 1);
+						gen_storepix(2, 2);
+						gen_storepix(3, 3);
+						outf("}");
+					}
+					outf("if (!shifted) {");
+					outf("shiftbpl2();");
+					outf("shiftbpl2();");
+					outf("shiftbpl2();");
+					outf("shiftbpl2();");
+					outf("}");
+					gen_copybpl();
+					outf("internal_pixel_cnt += 4;");
+					gen_end();
+					gen_tail();
 				}
-				outf("if (!shifted) {");
-				outf("shiftbpl2();");
-				outf("shiftbpl2();");
-				outf("shiftbpl2();");
-				outf("shiftbpl2();");
-				outf("}");
-				gen_copybpl();
-				outf("internal_pixel_cnt += 4;");
-				gen_end();
-				gen_tail();
 			}
 		}
 
@@ -1893,6 +1935,7 @@ int main (int argc, char *argv[])
 	// fast drawing
 	filtered = 0;
 	genlock = 0;
+	ecsshres = 0;
 
 	set_outfile("../../linetoscr_ecs_fast.cpp");
 	aga = 0;
@@ -1901,6 +1944,7 @@ int main (int argc, char *argv[])
 	for (isbuf2 = 0; isbuf2 < 2; isbuf2++) {
 		for (outres = 0; outres < 3; outres++) {
 			for (res = 0; res < 3; res++) {
+				ecsshres = res == 2;
 				for (modes = 0; modes < 5; modes++) {
 					if (gen_fasthead()) {
 						gen_fastdraw();
@@ -1920,6 +1964,7 @@ int main (int argc, char *argv[])
 			}
 		}
 	}
+	ecsshres = 0;
 	write_funcs_fast("linetoscr_ecs_fast_funcs");
 
 	set_outfile("../../linetoscr_aga_fast.cpp");
@@ -1957,6 +2002,7 @@ int main (int argc, char *argv[])
 	for (isbuf2 = 0; isbuf2 < 2; isbuf2++) {
 		for (outres = 0; outres < 3; outres++) {
 			for (res = 0; res < 3; res++) {
+				ecsshres = res == 2;
 				for (modes = 0; modes < 5; modes++) {
 					if (gen_fasthead()) {
 						gen_fastdraw();
@@ -1976,6 +2022,7 @@ int main (int argc, char *argv[])
 			}
 		}
 	}
+	ecsshres = 0;
 	write_funcs_fast("linetoscr_ecs_genlock_fast_funcs");
 
 	set_outfile("../../linetoscr_aga_genlock_fast.cpp");

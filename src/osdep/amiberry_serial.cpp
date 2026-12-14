@@ -32,6 +32,7 @@
 #include "rp.h"
 #endif
 #include "parser.h"
+#include "host_fs.h"
 
 #ifdef WITH_MIDI
 #include "midi.h"
@@ -48,7 +49,9 @@
 #include <ws2tcpip.h>
 #include <fcntl.h>
 #else
+#include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/socket.h>
 #include <sys/mman.h>
 #include <fcntl.h>
 #endif
@@ -256,6 +259,7 @@ static bool gotlogwrite;
 static evt_t lastbitcycle;
 static int serial_recv_previous, serial_send_previous;
 static int serdatr_last_got;
+static uae_u8 ninebitdata;
 int serdev;
 int seriallog = 0, log_sercon = 0;
 int serial_enet;
@@ -297,10 +301,10 @@ unsigned int timeout = 1000;
 static SOCKET serialsocket = UAE_SOCKET_INVALID;
 static SOCKET serialconn = UAE_SOCKET_INVALID;
 static BOOL tcpserial;
+static int serial_output_fd = -1; // File/FIFO sink; never polled for input.
 
 static bool tcp_is_connected ()
 {
-#ifdef SERIAL_ENET
 	if (serialsocket == UAE_SOCKET_INVALID) {
 		return false;
 	}
@@ -315,26 +319,20 @@ static bool tcp_is_connected ()
 		}
 	}
 	return serialconn != UAE_SOCKET_INVALID;
-#else
-	return false;
-#endif
 }
 
 static void tcp_disconnect ()
 {
-#ifdef SERIAL_ENET
 	if (serialconn == UAE_SOCKET_INVALID) {
 		return;
 	}
 	uae_socket_close(serialconn);
 	serialconn = UAE_SOCKET_INVALID;
 	write_log(_T("TCP: Serial disconnect\n"));
-#endif
 }
 
 static void closetcp ()
 {
-#ifdef SERIAL_ENET
 	if (serialconn != UAE_SOCKET_INVALID) {
 		uae_socket_close(serialconn);
 		serialconn = UAE_SOCKET_INVALID;
@@ -343,13 +341,10 @@ static void closetcp ()
 		uae_socket_close(serialsocket);
 		serialsocket = UAE_SOCKET_INVALID;
 	}
-	// WSACleanup ();
-#endif
 }
 
 static int opentcp (const TCHAR *sername)
 {
-#ifdef SERIAL_ENET
 	serialsocket = uae_tcp_listen_uri(sername, "1234", UAE_SOCKET_DEFAULT);
 	if (serialsocket == UAE_SOCKET_INVALID) {
 		return 0;
@@ -362,18 +357,71 @@ static int opentcp (const TCHAR *sername)
 	}
 	tcpserial = TRUE;
 	return 1;
+}
+
+static bool serial_output_is_pipe(const STAT& st)
+{
+#ifndef _WIN32
+	return S_ISFIFO(st.st_mode);
 #else
-	return 0;
+	(void)st;
+	return false;
 #endif
+}
+
+static bool open_serial_output(const TCHAR* path, bool create, bool pipe)
+{
+	int flags = O_WRONLY | O_APPEND | O_BINARY;
+	if (create)
+		flags |= O_CREAT;
+#ifndef _WIN32
+	// Opening a FIFO read/write lets it wait for an external reader without
+	// blocking the emulator or generating SIGPIPE when a reader leaves.
+	if (pipe)
+		flags = O_RDWR;
+	flags |= O_NONBLOCK | O_NOCTTY | O_CLOEXEC;
+#else
+	flags |= _O_NOINHERIT;
+#endif
+	const int fd = host_open(path, flags, 0644);
+	if (fd < 0) {
+		write_log(_T("SERIAL: Could not open output '%s': %s\n"), path, strerror(errno));
+		return false;
+	}
+	STAT st;
+	if (fstat(fd, &st) < 0 || !(pipe ? serial_output_is_pipe(st) : S_ISREG(st.st_mode))) {
+		write_log(_T("SERIAL: '%s' is not the selected output type\n"), path);
+		close(fd);
+		return false;
+	}
+	serial_output_fd = fd;
+	dataininput = dataininputcnt = datainoutput = 0;
+	return true;
 }
 
 int openser (const TCHAR *sername)
 {
-#ifdef USE_LIBSERIALPORT
 	if (!_tcsnicmp(sername, _T("TCP:"), 4)) {
 		return opentcp(sername);
 	}
 
+	const bool file = !_tcsnicmp(sername, _T("FILE:"), 5);
+	const TCHAR* path = file ? sername + 5 : sername;
+	STAT st;
+	const bool exists = host_stat(path, &st) == 0;
+	const bool regular = exists && S_ISREG(st.st_mode);
+	// A bare path may be a serial device name. Never create it on a typo.
+	if (file) {
+		if (!regular && (!*path || exists || errno != ENOENT)) {
+			write_log(_T("SERIAL: FILE: needs a path to a regular file: '%s'\n"), path);
+			return 0;
+		}
+		return open_serial_output(path, true, false);
+	}
+	if (regular || (exists && serial_output_is_pipe(st)))
+		return open_serial_output(path, false, !regular);
+
+#ifdef USE_LIBSERIALPORT
 	if (sp_get_port_by_name(sername, &port) != SP_OK) {
 		write_log("Error finding serial port %s\n", sername);
 		return 0;
@@ -391,12 +439,21 @@ int openser (const TCHAR *sername)
 	sp_set_parity(port, SP_PARITY_NONE);
 	sp_set_stopbits(port, 1);
 	sp_set_flowcontrol(port, SP_FLOWCONTROL_NONE);
-#endif
 	return 1;
+#else
+	write_log(_T("SERIAL: Host serial ports are not supported in this build, ignoring %s\n"), sername);
+	return 0;
+#endif
 }
 
 void closeser ()
 {
+	if (serial_output_fd >= 0) {
+		writeser_flush();
+		close(serial_output_fd);
+		serial_output_fd = -1;
+		datainoutput = 0;
+	}
 	if (tcpserial) {
 		closetcp();
 		tcpserial = FALSE;
@@ -494,7 +551,8 @@ void serial_rethink()
 		// We get here if program cleared RBF bit but didn't yet read SERDATR
 		// Without this hack data can be lost when using fast emulation modes
 		// and physical serial port or internally emulated serial devices.
-		if (sdr && (intena & (1 << 11)) && (intena & (1 << 14)) && !(intreq & (1 << 11))) {
+		// A threaded CPU may hold a Disable() the chipset has not seen yet
+		if (sdr && (intena & (1 << 11)) && (intena & (1 << 14)) && !cpu_thread_inten_held() && !(intreq & (1 << 11))) {
 			INTREQ_INT(11, 0);
 		}
 	}
@@ -518,7 +576,7 @@ static TCHAR dochar(int v)
 	return '.';
 }
 
-int readser(int* buffer)
+int readser(uae_u8* buffer)
 {
 	if (tcpserial) {
 		if (tcp_is_connected()) {
@@ -586,15 +644,14 @@ void flushser()
 #ifdef USE_LIBSERIALPORT
 	if (port) {
 		sp_flush(port, SP_BUF_INPUT);
-	}
-	else {
-		while (readseravail(nullptr)) {
-			int data;
-			if (readser(&data) <= 0)
-				break;
-		}
+		return;
 	}
 #endif
+	while (readseravail(nullptr)) {
+		uae_u8 data;
+		if (readser(&data) <= 0)
+			break;
+	}
 }
 
 int readseravail(bool* breakcond)
@@ -703,8 +760,7 @@ static void checkreceive_enet()
 static void checkreceive_serial ()
 {
 #ifdef SERIAL_PORT
-	static int ninebitdata;
-	int recdata;
+	uae_u8 recdata;
 
 	if (!canreceive()) {
 		return;
@@ -847,39 +903,55 @@ static void checkreceive_serial ()
 #endif
 }
 
+static bool serial_has_host_output()
+{
+#ifdef USE_LIBSERIALPORT
+	if (port)
+		return true;
+#endif
+	return serial_output_fd >= 0;
+}
+
 static bool outser()
 {
 	if (datainoutput <= 0)
 		return true;
+
+	int bytes_written;
+	if (serial_output_fd >= 0) {
+		bytes_written = write(serial_output_fd, outputbuffer, datainoutput);
+		if (bytes_written < 0) {
+#ifndef _WIN32
+			if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+				return false;
+#endif
+			write_log(_T("SERIAL: Could not write to output: %s\n"), strerror(errno));
+			datainoutput = 0;
+			return false;
+		}
 #ifdef USE_LIBSERIALPORT
-	if (!port) {
+	} else if (port) {
+		memcpy(outputbufferout, outputbuffer, datainoutput);
+		bytes_written = sp_blocking_write(port, outputbufferout, datainoutput, timeout);
+		if (bytes_written < 0) {
+			write_log("Failed to write to serial port: %d\n", bytes_written);
+			datainoutput = 0;
+			return false;
+		}
+#endif
+	} else {
 		datainoutput = 0;
 		return true;
 	}
-	memcpy(outputbufferout, outputbuffer, datainoutput);
-	int bytes_written = sp_blocking_write(port, outputbufferout, datainoutput, timeout);
-	if (bytes_written < 0) {
-		write_log("Failed to write to serial port: %d\n", bytes_written);
-		datainoutput = 0;
-		return false;
-	}
-	if (bytes_written > datainoutput) {
+
+	if (bytes_written > datainoutput)
 		bytes_written = datainoutput;
-	}
 	if (bytes_written > 0) {
-		const int remaining = datainoutput - bytes_written;
-		if (remaining > 0) {
-			memmove(outputbuffer, outputbuffer + bytes_written, remaining);
-		}
-		datainoutput = remaining;
+		datainoutput -= bytes_written;
+		if (datainoutput > 0)
+			memmove(outputbuffer, outputbuffer + bytes_written, datainoutput);
 	}
-	if (datainoutput > 0) {
-		return false;
-	}
-#else
-	datainoutput = 0;
-#endif
-	return true;
+	return datainoutput == 0;
 }
 
 void writeser_flush()
@@ -912,8 +984,7 @@ void writeser(int c)
 		midi_send_byte(static_cast<uint8_t>(c));
 #endif
 	} else {
-#ifdef USE_LIBSERIALPORT
-		if (!port || !currprefs.use_serial)
+		if (!currprefs.use_serial || !serial_has_host_output())
 			return;
 		if (datainoutput + 1 < sizeof(outputbuffer)) {
 			outputbuffer[datainoutput++] = c;
@@ -922,16 +993,13 @@ void writeser(int c)
 			datainoutput = 0;
 		}
 		outser();
-#endif
 	}
 }
 
 int checkserwrite(int spaceneeded)
 {
-#ifdef USE_LIBSERIALPORT
-	if (!port || !currprefs.use_serial)
+	if (!currprefs.use_serial || !serial_has_host_output())
 		return 1;
-#endif
 #ifdef WITH_MIDI
 	if (midi_ready) {
 		return 1;
@@ -1448,7 +1516,7 @@ static void flushqueue(void)
 		if (!readseravail(&breakcond)) {
 			break;
 		}
-		int data;
+		uae_u8 data;
 		if (readser(&data) <= 0) {
 			break;
 		}
@@ -1905,6 +1973,7 @@ void serial_open()
 	}
 	serdev = 1;
 	ser_accurate = currprefs.cpu_memory_cycle_exact || (currprefs.cpu_model <= 68020 && currprefs.cpu_compatible && currprefs.m68k_speed == 0);
+	ninebitdata = 0;
 #endif
 }
 

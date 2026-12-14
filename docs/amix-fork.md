@@ -38,6 +38,49 @@ upstream merge (`1140aaa`, 2026-09-14, BlitterStudio `master` `808881e` =
 v8.3.0 + 36); it stays as it was, as the previous base. All fork work lands on
 `amix-v842`.
 
+On 2026-12-14 upstream `master` `9a509cc` (v8.5.0 and 338 commits past
+`v8.4.2`) was merged into `amix-v842`. Conflicts and how they were resolved:
+
+* `src/slirp/*` — upstream's taken whole. Upstream `fad903a` (#2867) passes
+  `MSG_NOSIGNAL` to every slirp `send()`, the fix this branch carried as
+  `6c092ad` (without its macOS `SO_NOSIGPIPE` part), and `149dd7a` (#2811)
+  is the `ip_reass` aliasing fix this branch carried as `5980de9`.
+  `tests/test_slirp_host_send_sigpipe.sh` is dropped; upstream's
+  `tests/test_slirp_ftp.sh` checks the same `EPIPE`-without-SIGPIPE case.
+* `src/fpp_native.cpp` — upstream's taken whole. Upstream `0e94ef4` (#2643)
+  adds an exact 80-bit FPU core (`fpu_core=exact`) and makes it the default
+  (`fpu_core=auto` picks it unless the JIT FPU is on); the old double-based
+  code is now `fpu_core=host`. The three native-FPU rows below were fixes to
+  that code; with the exact core the default, they are not carried forward,
+  and `tests/test_fpu_{fcmp,exten,nan}.sh` now check the default and exact
+  cores.
+* `src/cpummu30.cpp`, `src/include/cpummu.h` — upstream's accessors
+  (physical address kept, `islrmw030` branches, `hardware_bus_error`); the
+  bus-error-region checks are put back after each translation, and the D245
+  fix-up hook and `6cb3876` stay.
+* `src/include/rommgr.h` — upstream's new `ROMTYPE_A4092` took `0x00100099`;
+  `ROMTYPE_Z3660` is now `0x0010009a`.
+* `src/cfgfile.cpp`, `src/include/gfxboard.h`, `CMakeLists.txt`,
+  `cmake/SourceFiles.cmake`, `tests/run_tests.sh`, `.gitignore` — both sides
+  kept (`cmake/SourceFiles.cmake` takes upstream's wording for the slirp
+  `-fno-strict-aliasing` it now has too).
+* `src/zz9000.cpp` merged without a conflict but needed the new `masked`
+  argument (`9adc26a`) in the Z3660 planar-to-chunky call.
+
+Upstream changes in that merge that matter to the bench:
+
+* The CPU now runs on its own thread by default (`3aba140`); `e7a2b00` keeps
+  68030/68040 MMU guests running across thread hand-offs.
+* The default FPU is the exact 80-bit core (above). A config wanting the old
+  speed trade-off asks for `fpu_core=host`.
+* `a2065.cpp` is now identical to upstream: `92e90ea` is this branch's
+  transmit-log gating, and `2de3bf8` decodes chip addresses with A15 and
+  honours CSR3 BSWP.
+* MMU bus errors report the logical fault address (`c8eb0c3`), 68060
+  hardware bus errors set RE/WE in the FSLW (`90ed922`).
+* An A4092 board (`a4092`), and `a2091.cpp` keeps the 8727 direction bit out
+  of the DMA address (`85c43b9`).
+
 The v8.4.2 merge (169 upstream commits past `808881e`) conflicted in five files:
 
 * `src/ide.cpp` — upstream `e4c4ab0` orders the IDE thread's interrupt handoff
@@ -78,12 +121,13 @@ work.
 | **Z3660 RTG stand-in** | The Z3660 accelerator's onboard RTG as its firmware presents it: a 128 MB window, hard-mapped at `0x10000000` with no AutoConfig entry (`autoconfig_rtg NO`, `Z3660_RTG`) or as the 5195/1 AutoConfig board (`autoconfig_rtg YES`, `Z3660_RTG_AC`), a 32-bit register file that is a re-spin of the ZZ9000's, the framebuffer at `+0x200000`, and the GFXData mailbox the AmigaOS `Z3660.card` draws through. Modelled on the ZZ9000 board's state, blitter and scanout rather than on a copy of them. Exists nowhere upstream. | `src/zz9000.cpp`, [`z3660-rtg.md`](z3660-rtg.md) |
 | **D245 disk-I/O capture** | Opt-in host-side capture of every block transfer at `hdf_write()`/`hdf_read()`, with enough fidelity to replay a run and check the backing store byte for byte, plus three Python analysers. | `src/d245_writelog.cpp`, `tools/d245-*.py`, [`d245-writelog.md`](d245-writelog.md) |
 | **68030 MMU fault counters** | Opt-in counters and an event log for the 68030 demand-paging fault/resume paths — built to answer "did this suspect path run at all while the corruption happened". | `src/d245_mmustats.cpp` |
-| **Four standalone emulator fixes** | `a2091` stops the WD33C93 worker thread before freeing its state; `fpp` makes a 68060 without an FPU still take the unimplemented-EA exception; `a2065` stops hex-dumping every transmitted frame when logging is off; `uaenet` reports frames the backend fails to put on the wire. Each is upstreamable on its own merits. | `src/a2091.cpp`, `src/fpp.cpp`, `src/a2065.cpp`, `src/osdep/amiberry_uaenet.cpp` |
+| **Standalone emulator fixes** | `a2091` stops the WD33C93 worker thread before freeing its state; `fpp` makes a 68060 without an FPU still take the unimplemented-EA exception; `uaenet` reports frames the backend fails to put on the wire. Each is upstreamable on its own merits. (The fourth, `a2065` hex-dumping every transmitted frame, is upstream `92e90ea`.) | `src/a2091.cpp`, `src/fpp.cpp`, `src/osdep/amiberry_uaenet.cpp` |
 | **A2065 beside an NE2000-family board** | Upstream allows one network board per machine and drops the rest, A2065 first. Here the A2065 may sit beside one NE2000-family board (X-Surf, X-Surf-100 Z2/Z3, Ariadne II, AmigaNet, LAN Rover, the NE2000 PCI/PCMCIA/ISA cards), each on its own back end: `a2065=tap-a` plus `xsurf100z2_rom_file=:ENABLED` and `xsurf100z2_rom_options=tap-b` (optionally `mac=xx:xx:xx:xx:xx:xx,tap-b`). Two NE2000-family boards stay exclusive: they share one global core. Give each board its own tap — only one board can use SLIRP. The NE2000 boards also now poll their host receive queue, without which they received nothing on a tap or pcap back end. | `src/cfgfile.cpp`, `src/qemuvga/ne2000.cpp` |
 | **Named network device beyond the device list** | The host device list keeps the first 30 bridges and TAP devices in `/sys/class/net` order, and a board's configured device was looked up only in that list, so on a host with more network devices a named tap could be missed and the board fell back to SLIRP. A device named in the configuration is now looked up by name and added to the list (up to 8 such devices); the GUI lists stay as they were. A named device that does not exist is logged for every network board, `<board>: network device '<name>' not found; falling back to slirp`, as the A2065 already did. | `src/osdep/amiberry_uaenet.cpp`, `src/osdep/uaenet_sysfs.h`, `src/expansion.cpp`, `src/cfgfile.cpp` |
 | **NE2000-family link status** | The X-Surf-100's AX88796B answers a read of register `0x17` with its Device Status Register (`0x17`: device ready, link up, 100 Mb/s, full duplex) instead of decoding it as the data port, so a driver can read the link without moving the remote DMA; a write there (the chip's back-pressure jam limit) is ignored. Every other offset, and every other NE2000-family board, decodes as before. A cable switch, `ne2000_link_down=true` in the `.uae` config or `SET_CONFIG<TAB>ne2000_link_down<TAB>true|false` over the IPC socket at run time (`GET_CONFIG<TAB>ne2000_link_down` reads it), unplugs the board's cable: nothing is received (queued frames are dropped), nothing transmitted reaches the host, and the DSR reads `0x10`. A transmit still completes (TSR `PTX`): the AX88796B's TSR has no carrier bit and its MAC does not gate on the PHY's link. On the X-Surf's RTL8019AS with CONFIG2 set to auto-detect (PL=00) or 10Base2 (PL=11), the chip reports the coax fallback its datasheet describes: CONFIG0 BNC (bit 2) is set and a transmit aborts with TSR `0Eh` (collisions, aborted) and ISR `TXE`; with the link test disabled (PL=01, the model's reset value) neither changes. Off by default. | `src/qemuvga/ne2000.cpp`, `src/cfgfile.cpp`, `src/osdep/amiberry_ipc_socket.cpp`, `tests/test_ne2000_link.sh` |
 | **X-Surf-100 strict-board options** | Switches that make the X-Surf-100 model refuse what a real board may refuse, so a driver's fallbacks can be tried in emulation. Each is a `.uae` key and, at run time, `SET_CONFIG<TAB><key><TAB><value>` / `GET_CONFIG<TAB><key>` over the IPC socket; all off by default, and then the board behaves exactly as before. `xsurf100_strict_words=true`: a word access to a control register at board+`0x800`+4r (or the `0x1800` mirror) reaches register r only, on one byte lane (AX88796B datasheet 5.1, 6.1: control registers are 8 bits wide, only the data port takes 16-bit access); a word read gives the register in that half and `0xFF` in the other, and is one register read. Offsets `0x12`-`0x16` then decode as IFGS1, IFGS2, MEMR, BTCR and IFG (reset values `0Ch 12h 00h 00h 15h`, stored, no effect) instead of the data port. `xsurf100_word_lane=hi|lo` picks the lane at `0x800`: `hi` (default) is the maker's byte-swapped wiring, the chip's SD[7:0] on the high half of the 68k word; the unswapped `0x1800` area has the other half. `xsurf100_z3_byte_writes=accept|ignore`: in Zorro III mode a byte write to board+`0x800`-`0xFFF` is dropped; byte reads work. `xsurf100_reset_busy_us=N` (0-1000000): for N microseconds of emulated time after a software reset (a read of register `0x1F`), DSR D_RDY reads clear, writes to the chip are dropped and ISR RST stays set. `xsurf100_windows=ok|drop|corrupt`: the long-word windows at board+`0x8800`-`0x8FFF`; `drop` ignores writes there and reads all ones without moving the remote DMA, `corrupt` returns long reads with the two 16-bit halves swapped. `xsurf100_log=true` logs every chip access the board passes (size, offset, value, register, and whether it was accepted, narrowed to one lane or dropped and why), at most 256 lines in a burst refilled at one per 100 µs of emulated time (skipped lines are counted) and 100000 in all. The original X-Surf and the other NE2000-family boards ignore all of them. | `src/qemuvga/ne2000.cpp`, `src/cfgfile.cpp`, `src/osdep/amiberry_ipc_socket.cpp`, `tests/test_xsurf100_strict.sh` |
 | **Bus error regions** | A test option: CPU data accesses whose physical address falls in a chosen range end in a bus error, so a guest's bus-fault paths can be exercised in emulation (a dead device page inside a board's decode, a read of unassigned space such as `0xfffffffa` that a real A4000/030 bus-errors but the emulator would complete). `buserror_region=<start>,<len>` in the `.uae` config, repeatable up to 8 regions; at run time `SET_CONFIG` `buserror_region` / `_add` / `_remove` / `_clear` / `_hits` and `GET_CONFIG` `buserror_region` / `buserror_region_hits` (per-region counts) over the IPC socket. Checked in the MMU cores (`mmu_model` 68030, 68040, 68060) after translation; the guest gets the CPU's own bus-error frame with the logical address (68030 format $A/$B, 68040 format 7, 68060 format 4) while its mapping stays valid. Instruction fetches are not faulted. Off by default; then one load and a not-taken branch per data access. | `src/buserror_region.cpp`, `src/cpummu30.cpp`, `src/include/cpummu.h`, `src/cfgfile.cpp`, `src/osdep/amiberry_ipc_socket.cpp`, [`buserror-region.md`](buserror-region.md), `tests/test_buserror_region.sh` |
+| **Native FPU fixes (not carried past the 2026-12-14 merge)** | The next three rows fixed the double-based FPU code that was the default before upstream's exact core; that code is now upstream's `fpu_core=host`, without them. The default (exact) core gives the behaviour they describe. | — |
 | **FCMP on infinities and zeros** | The native FPU code (the default, `fpu_softfloat` off) computed FCMP as a subtraction, so two equal infinities compared unordered (`inf - inf` is NaN): `inf == inf` was false and `isnan(inf)` true for code compiled for a 68881/68882, 68040 or 68060. Equal infinities now set Z (and N for -inf), -0 compared with a zero sets N and Z, and an infinite operand sets N or nothing, never I, as the softfloat code does. With `fpu_strict`, +inf compared with a zero set N and -inf did not; both are the other way round now. The equal-infinity case is also WinUAE `b2e6784`. | `src/fpp_native.cpp`, `tests/test_fpu_fcmp.sh` |
 | **Extended infinities and NaNs (native FPU)** | The native FPU code converts the 96-bit extended format to and from a host double with `ldexp`/`frexp`, for FMOVE.X and FMOVEM.X both (so also an FSAVE/FMOVEM register save and restore). An extended infinity loaded from memory (`7fff 00000000 00000000`) became 0 and a NaN became an infinity; an infinity stored back came out as `3fff 00000000 00000000` (1.0 with no integer bit) and a NaN lost its sign. An exponent of `7fff` now loads as an infinity (fraction zero, the integer bit ignored) or a NaN, with its sign; an infinity is stored as `7fff 00000000 00000000` and a NaN as `7fff ffffffff ffffffff`, both with their sign. A double holds no extended denormal; that stays as it was (the softfloat code keeps it). NaN payloads and signalling NaNs: next row. The change is upstream Amiberry `0e94ef4` for these functions. | `src/fpp_native.cpp`, `tests/test_fpu_exten.sh` |
 | **NaN results and SNAN/OPERR (native FPU)** | The native FPU code took NaNs from the host FPU: an invalid operation (`inf - inf`, `0 / 0`, `inf * 0`, `sqrt(-1)`) gave the x86 default NaN, negative with only the quiet bit (`ffff ffffffff ffffffff` as extended, `fff8000000000000` as a double), and set no status; a quiet NaN lost its payload in FMOVE.X and a signalling NaN was neither quieted nor flagged. NaN results are now made by the 68881/68882/68040/68060 rules, checked against a real 68060: an invalid operation sets OPERR and gives the default NaN, positive with all fraction bits set (`7fff ffffffff ffffffff`, `7fffffffffffffff`); a NaN operand is the result, the destination's before the source's, quieted by setting fraction bit 62, its payload and sign kept; a signalling operand (also of FTST and FCMP) sets SNAN; SNAN and OPERR set the accrued IOP. The whole extended NaN is kept beside the double, so payloads survive FMOVE.X and FMOVEM.X moves the 96 bits untouched. Only NaN operands and results take the new path: an ordinary value costs one compare per operation. The JIT FPU (`compfpu`) is not changed, and enabled SNAN/OPERR traps are still not taken in the native code. | `src/fpp_native.cpp`, `tests/test_fpu_nan.sh` |
@@ -97,27 +141,20 @@ inert until a config asks for it.
 
 ## slirp and upstream's CPU thread
 
-**slirp survives a host client that hangs up** (`6c092ad`). With the built-in
-slirp network (`a2065=slirp` with port redirects), a host client that closed
-its connection while the guest was still sending made slirp's next `send()` on
-the host socket raise SIGPIPE, and the emulator ended with exit status 141 and
-no log line, typically within a few aborted downloads from a guest server.
-Every `send()` on a slirp host socket now passes `MSG_NOSIGNAL` (on macOS the
-host TCP sockets get `SO_NOSIGPIPE` instead), so the write fails, slirp closes
-that connection and the guest sees it reset. TAP back ends were not affected.
-`tests/test_slirp_host_send_sigpipe.sh` covers it. Upstream `master` has since
-reworked the slirp write path for active FTP (`d75323a`, #2829, 2026-12-08),
-adding two more `send()` calls; this branch does not have that FTP path, so the
-change was redone for current upstream and is being offered there.
+**slirp survives a host client that hangs up.** With the built-in slirp
+network (`a2065=slirp` with port redirects), a host client that closed its
+connection while the guest was still sending made slirp's next `send()` raise
+SIGPIPE, and the emulator ended with exit status 141 and no log line. This
+branch fixed it as `6c092ad`; upstream fixed it the same way in `fad903a`
+(#2867), and since the 2026-12-14 merge this branch runs upstream's code. On
+macOS upstream does not set `SO_NOSIGPIPE`, which `6c092ad` did.
 
-**Upstream's automatic CPU thread is not in this branch.** Upstream `3aba140`
-(#2641, 2026-11-14) runs the CPU on its own thread by default for every CPU
-model and mode. Upstream source from that commit until `e7a2b00` (#2816,
-2026-12-08, "preserve translated MMU PC across thread handoffs") halted Amix
-guests on 68030 and 68040 MMU configurations with `CPU halted: reason = 11`;
-`e7a2b00` fixed that upstream. This branch's upstream base, `v8.4.2`, predates
-both and has neither. A build of upstream from between the two needs
-`cpu_threaded=false` in the config.
+**Upstream's automatic CPU thread is in this branch since the 2026-12-14
+merge.** Upstream `3aba140` (#2641) runs the CPU on its own thread by default.
+Upstream source from that commit until `e7a2b00` (#2816, "preserve translated
+MMU PC across thread handoffs") halted Amix guests on 68030 and 68040 MMU
+configurations with `CPU halted: reason = 11`; this branch has both. A build of
+upstream from between the two needs `cpu_threaded=false` in the config.
 
 ## Building the bench binary
 
@@ -196,7 +233,8 @@ carrying a patch:
   plus upstream maintenance since (#2174). This fork has never patched either
   file.
 * **The a2065 hsync receive poll.** Merged upstream on 2026-07-08 as `9890eec`
-  (PR #2153). The only local `a2065` change left is the TX log gating above.
+  (PR #2153). The TX log gating this branch carried is upstream `92e90ea`;
+  `src/a2065.cpp` is upstream's.
 * **The 68030 MMU fault-resume fixes.** Found here, fixed upstream on 2026-07-26
   as `e1fc1c7` and `135c94d`, both in `v8.3.0`; the D245 notes above are the
   investigation, not a patch set. Since then this tree carries two later MMU
@@ -259,3 +297,7 @@ carrying a patch:
   passed on quiet with their payload, SNAN for a signalling NaN.
 * **2026-11-27** — The build date honours `SOURCE_DATE_EPOCH`, so the bench
   binary can be rebuilt byte for byte.
+* **2026-12-14** — upstream `master` `9a509cc` (v8.5.0 + upstream work since)
+  is merged into `amix-v842`. Upstream's slirp SIGPIPE fix replaces this
+  branch's, the exact 80-bit FPU core becomes the default, and the CPU runs on
+  its own thread (see *Branch of record*).

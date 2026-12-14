@@ -261,6 +261,9 @@ extern void inputdevice_read_msg(bool);
 extern void setmousebuttonstateall (int mouse, uae_u32 buttonbits, uae_u32 buttonmask);
 extern void setjoybuttonstateall (int joy, uae_u32 buttonbits, uae_u32 buttonmask);
 extern void setjoybuttonstate (int joy, int button, int state);
+extern bool inputdevice_joystick_is_cd32(int port);
+extern void inputdevice_set_joystick_state(uae_u64 client, int port, int directions, int buttons);
+extern void inputdevice_release_joystick(uae_u64 client);
 extern void setjoybuttonstate_osk(int joy, int button, int state);
 extern void setjoystickstate_osk(int joy, int axis, int state, int max);
 extern void setmousebuttonstate (int mouse, int button, int state);
@@ -344,9 +347,23 @@ extern int inputdevice_joyport_config(struct uae_prefs *p, const TCHAR *value1, 
 extern void inputdevice_joyport_config_store(struct uae_prefs *p, const TCHAR *value, int portnum, int mode, int submode, int type);
 extern int inputdevice_getjoyportdevice (int port, int val);
 extern void inputdevice_validate_jports (struct uae_prefs *p, int changedport, bool *fixedports);
+#ifdef AMIBERRY
+// The shared settings layer's variant: validates a configuration (which
+// may be a session copy) without updating the device usage history.
+extern void inputdevice_validate_jports_prefs_only (struct uae_prefs *p, int changedport);
+#endif
 extern void inputdevice_fix_prefs(struct uae_prefs *p, bool userconfig);
 extern void inputdevice_jportcustom_fixup(struct uae_prefs *p, TCHAR*, int);
 extern void inputdevice_joyport_keyboard_default(struct uae_prefs *p, const TCHAR *value, int portnum);
+// Configuring a joyport records process-global port memory: each port's
+// keyboard-layout fallback and the devices recently used in it.
+// Configuration previews save it first and restore it afterwards, so
+// building a preview leaves the running configuration's port memory alone.
+// Restoring frees the snapshot; a null snapshot (out of memory) restores
+// nothing.
+struct inputdevice_port_memory;
+extern struct inputdevice_port_memory *inputdevice_port_memory_save(void);
+extern void inputdevice_port_memory_restore(struct inputdevice_port_memory *saved);
 
 extern void inputdevice_init (void);
 extern void inputdevice_close (void);

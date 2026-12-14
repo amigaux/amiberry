@@ -1,6 +1,6 @@
 # QEMU-UAE PPC Plugin
 
-Amiberry PPC emulation uses an external `qemu-uae` plugin built from QEMU 11.0.1 plus the UAE PPC patch deck. The plugin is loaded at runtime, so Amiberry can keep the emulator core and the QEMU-derived code in separate build and release pipelines.
+Amiberry PPC emulation uses an external `qemu-uae` plugin built from QEMU 11.1.4 plus the UAE PPC patch deck. The plugin is loaded at runtime, so Amiberry can keep the emulator core and the QEMU-derived code in separate build and release pipelines.
 
 ## Architecture
 
@@ -11,14 +11,12 @@ Amiberry PPC emulation uses an external `qemu-uae` plugin built from QEMU 11.0.1
 
 ## Plugin Source
 
-The initial plugin work is based on:
+The [QEMU-UAE plugin repository](https://github.com/BlitterStudio/amiberry-qemu-uae) applies its PPC patch deck to the official QEMU 11.1.4 source. Amiberry CI and AppImage builds use [v11.1.4-amiberry.2](https://github.com/BlitterStudio/amiberry-qemu-uae/releases/tag/v11.1.4-amiberry.2), which includes the WinUAE PPC optimizations and fixes a hang when the guest reboots while Amiberry is trying to pause it.
 
-- QEMU release: https://download.qemu.org/qemu-11.0.1.tar.xz
-- QEMU-UAE fork: https://github.com/reinauer/qemu-uae/tree/qemu-v11.0.1-uae
+The patch deck descends from:
+
 - UAE PPC patch deck: https://github.com/reinauer/uae-ppc-plugin
 - WinUAE packaging reference: https://github.com/reinauer/WinUAE/commit/35a6df1537961a507bea0f1bd1ab9d0e3f711132
-
-The preferred long-term layout is a separate Amiberry-owned plugin repository that tracks the upstream QEMU release, applies the UAE patch deck in order, and publishes per-platform plugin artifacts.
 
 ## Runtime Placement
 
@@ -53,7 +51,7 @@ cmake -B build-no-ppc -DUSE_PPC=OFF
 cmake -B build-ppc-no-qemu -DUSE_PPC=ON -DUSE_QEMU_PPC=OFF
 ```
 
-`USE_PPC=ON` enables PPC accelerator board support in Amiberry. `USE_QEMU_PPC=ON` enables runtime loading of the QEMU-UAE PPC implementation. PCem/QEMU device glue remains controlled by `USE_PCEM`.
+`USE_PPC=ON` enables PPC accelerator board support in Amiberry. `USE_QEMU_PPC=ON` enables runtime loading of the QEMU-UAE PPC implementation. The 86Box/QEMU device glue is controlled by `USE_86BOX`.
 
 `QEMU_UAE_PLUGIN` is optional. When set, CMake validates that the artifact exists and that QEMU PPC support is enabled, then installs it beside the other Amiberry plugins.
 

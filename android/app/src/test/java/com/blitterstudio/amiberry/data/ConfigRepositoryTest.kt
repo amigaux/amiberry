@@ -1,6 +1,8 @@
 package com.blitterstudio.amiberry.data
 
 import com.blitterstudio.amiberry.data.model.EmulatorSettings
+import com.blitterstudio.amiberry.data.model.MountEntry
+import com.blitterstudio.amiberry.data.model.MountKind
 import com.blitterstudio.amiberry.data.model.StoragePaths
 import org.junit.Assert.*
 import org.junit.Rule
@@ -93,6 +95,34 @@ class ConfigRepositoryTest {
 		assertEquals(-1, parsed.settings.floppy2Type)
 	}
 
+	@Test
+	fun `saved storage media references reopen without converting them to local paths`() {
+		val adf = "/amiberry-document/Y29udGVudDovL2V4YW1wbGUvMQ/Disk%20One.adf"
+		val hdf = "/amiberry-document/Y29udGVudDovL2V4YW1wbGUvMg/System.hdf"
+		val cd = "/amiberry-document/Y29udGVudDovL2V4YW1wbGUvMw/Installation.chd"
+		val mount = MountEntry(kind = MountKind.Hardfile, path = hdf, device = "DH0")
+		val settings = EmulatorSettings(floppy0 = adf, cdImage = cd, hardDrives = listOf(mount))
+		val file = tempDir.newFile("shared.uae")
+		file.writeText(ConfigGenerator.generate(settings))
+		val reopened = ConfigParser.parse(file).settings
+		assertEquals(adf, reopened.floppy0)
+		assertEquals(cd, reopened.cdImage)
+		assertEquals(hdf, reopened.hardDrives.single().path)
+	}
+
+	@Test
+	fun `config category round trips and clears`() {
+		val file = tempDir.newFile("Workbench.uae")
+		file.writeText(ConfigGenerator.generate(EmulatorSettings()))
+		file.appendText("config_category=Games\n")
+
+		assertEquals("Games", ConfigParser.parse(file).category)
+
+		file.writeText(ConfigGenerator.generate(EmulatorSettings()))
+		assertEquals("", ConfigParser.parse(file).category)
+		assertFalse(file.readText().contains("config_category="))
+	}
+
 	// --- Duplicate config ---
 
 	@Test
@@ -133,8 +163,8 @@ class ConfigRepositoryTest {
 		val source = File("src/main/java/com/blitterstudio/amiberry/data/ConfigRepository.kt").readText()
 
 		assertTrue(
-			"ConfigRepository should expose saveResolved(...) with currentConfigName and allowOverwrite.",
-			Regex("""fun saveResolved\([\s\S]*currentConfigName[\s\S]*allowOverwrite""")
+			"ConfigRepository should expose saveResolved(...) with currentConfigPath and allowOverwrite.",
+			Regex("""fun saveResolved\([\s\S]*currentConfigPath[\s\S]*allowOverwrite""")
 				.containsMatchIn(source)
 		)
 		assertTrue(

@@ -1,6 +1,8 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <sys/resource.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -177,11 +179,19 @@ static void test_full_send_buffer_times_out()
 	if (pipe(abort_pipe) != 0)
 		exit(2);
 
-	/* The peer never reads, so filling the buffer makes send block. */
+	/* The peer never reads, so filling the buffer makes send block. Data
+	   still in flight to the peer frees send space after a fill (an ACK can
+	   be delayed), so the buffer is refilled whenever space appears, until
+	   it has stayed unwritable through a whole quiet interval, far longer
+	   than a delayed ACK and than the wait below. */
 	fcntl(pair.client, F_SETFL, fcntl(pair.client, F_GETFL) | O_NONBLOCK);
 	static char chunk[65536];
-	while (send(pair.client, chunk, sizeof(chunk), 0) > 0) {
-	}
+	wait_clock::time_point quiet_end;
+	do {
+		while (send(pair.client, chunk, sizeof(chunk), 0) > 0) {
+		}
+		quiet_end = wait_clock::now() + milliseconds(750);
+	} while (wait_for_socket(pair.client, abort_pipe[0], false, &quiet_end) == wait_result::ready);
 
 	const wait_clock::time_point start = wait_clock::now();
 	const wait_clock::time_point deadline = start + milliseconds(150);
@@ -194,15 +204,63 @@ static void test_full_send_buffer_times_out()
 	close_pair(pair);
 }
 
+/* Native descriptors above FD_SETSIZE must not be handed to select()'s fd_set. */
+static void test_descriptors_above_fd_setsize()
+{
+	rlimit limit{};
+	const rlim_t wanted = FD_SETSIZE + 64;
+	if (getrlimit(RLIMIT_NOFILE, &limit) != 0)
+		return;
+	if (limit.rlim_cur < wanted) {
+		if (limit.rlim_max < wanted) {
+			printf("SKIP: descriptor limit %lu is below FD_SETSIZE\n", (unsigned long)limit.rlim_max);
+			return;
+		}
+		limit.rlim_cur = wanted;
+		if (setrlimit(RLIMIT_NOFILE, &limit) != 0)
+			return;
+	}
+	const tcp_pair pair = make_tcp_pair();
+	const int high = dup2(pair.client, FD_SETSIZE + 8);
+	int abort_pipe[2];
+	if (high < 0 || pipe(abort_pipe) != 0)
+		exit(2);
+	const int abort_high = dup2(abort_pipe[0], FD_SETSIZE + 9);
+	if (abort_high < 0)
+		exit(2);
+
+	const wait_clock::time_point deadline = wait_clock::now() + milliseconds(100);
+	expect(wait_for_socket(high, abort_high, true, &deadline) == wait_result::timed_out,
+		"a socket above FD_SETSIZE can be waited on");
+	if (write(pair.server, "x", 1) != 1)
+		exit(2);
+	expect(wait_for_socket(high, abort_high, true, nullptr) == wait_result::ready,
+		"data on a socket above FD_SETSIZE makes it ready");
+	if (write(abort_pipe[1], "a", 1) != 1)
+		exit(2);
+	char byte;
+	if (read(high, &byte, 1) != 1)
+		exit(2);
+	expect(wait_for_socket(high, abort_high, true, nullptr) == wait_result::aborted,
+		"an abort descriptor above FD_SETSIZE is honoured");
+
+	close(abort_high);
+	close(high);
+	close(abort_pipe[0]);
+	close(abort_pipe[1]);
+	close_pair(pair);
+}
+
 int main()
 {
-	/* A regression here hangs in select(); fail instead of stalling the suite. */
+	/* A regression here hangs in poll(); fail instead of stalling the suite. */
 	alarm(20);
 
 	test_deadline_follows_the_direction_option();
 	test_silent_peer_times_out();
 	test_ready_and_abort_win_over_the_deadline();
 	test_full_send_buffer_times_out();
+	test_descriptors_above_fd_setsize();
 
 	if (failures)
 		return 1;

@@ -32,6 +32,8 @@ int disk_debug_track = -1;
 #include "disk.h"
 #include "gui.h"
 #include "zfile.h"
+#include "host_fs.h"
+#include "android_shared_media.h"
 #include "newcpu.h"
 #include "savestate.h"
 #include "cia.h"
@@ -81,7 +83,7 @@ int floppy_writemode = 0;
 #define FLOPPY_WRITE_LEN (currprefs.floppy_write_length > 256 ? currprefs.floppy_write_length / 2 : (currprefs.ntscmode ? (FLOPPY_WRITE_LEN_NTSC / 2) : (FLOPPY_WRITE_LEN_PAL / 2)))
 #define FLOPPY_WRITE_MAXLEN 0x3800
 /* This works out to 350 PAL, 408 NTSC */
-#define FLOPPY_GAP_LEN (FLOPPY_WRITE_LEN - 11 * 544)
+#define FLOPPY_GAP_LEN(ddhd) ((FLOPPY_WRITE_LEN - 11 * 544) * (ddhd))
 /* 7 CCK per bit */
 #define NORMAL_FLOPPY_SPEED (7 * 256)
 /* max supported floppy drives, for small memory systems */
@@ -155,7 +157,7 @@ typedef struct {
 	int revolutions;
 } trackid;
 
-#define MAX_TRACKS (2 * 83)
+#define MAX_TRACKS (2 * 84) // Two sides, including cylinder 83.
 
 /* We have three kinds of Amiga floppy drives
 * - internal A500/A2000 drive:
@@ -669,10 +671,10 @@ static int get_floppy_speed_from_image(drive *drv)
 	l = drv->tracklen;
 	drv->fourms = false;
 	if (!drv->tracktiming[0]) {
-		m = m * l / (2 * 8 * FLOPPY_WRITE_LEN * drv->ddhd);
+		m = m * (2 * 8 * FLOPPY_WRITE_LEN * drv->ddhd) / l;
 	}
 	// 4us track?
-	if (l < (FLOPPY_WRITE_LEN_PAL * 8) * 4 / 6) {
+	if (l < (FLOPPY_WRITE_LEN_PAL * 8 * drv->ddhd) * 4 / 6) {
 		m *= 2;
 		drv->fourms = true;
 	}
@@ -1019,15 +1021,15 @@ int DISK_validate_filename (struct uae_prefs *p, const TCHAR *fname_in, int num,
 static void updatemfmpos (drive *drv)
 {
 	if (drv->prevtracklen) {
-		drv->mfmpos = drv->mfmpos * (drv->tracklen * 1000 / drv->prevtracklen) / 1000;
-		if (drv->mfmpos >= drv->tracklen)
-			drv->mfmpos = drv->tracklen - 1;
+		const uae_s64 scaled = static_cast<uae_s64>(drv->mfmpos)
+			* (static_cast<uae_s64>(drv->tracklen) * 1000 / drv->prevtracklen) / 1000;
+		drv->mfmpos = scaled < 0 ? 0 : scaled >= drv->tracklen ? drv->tracklen - 1 : static_cast<int>(scaled);
 	}
 	drv->mfmpos %= drv->tracklen;
 	drv->prevtracklen = drv->tracklen;
 }
 
-static void track_reset (drive *drv)
+static void track_reset(drive *drv, bool formatted)
 {
 	drv->tracklen = FLOPPY_WRITE_LEN * drv->ddhd * 2 * 8;
 	drv->revolutions = 1;
@@ -1035,28 +1037,44 @@ static void track_reset (drive *drv)
 	drv->buffered_side = -1;
 	drv->skipoffset = -1;
 	drv->tracktiming[0] = 0;
-	memset (drv->bigmfmbuf, 0xaa, FLOPPY_WRITE_LEN * 2 * drv->ddhd);
+	// 0x00 should be random but it would also require random timing info which is not worth the trouble.
+	memset (drv->bigmfmbuf, formatted ? 0xaa : 0x00, FLOPPY_WRITE_LEN * 2 * drv->ddhd);
 	updatemfmpos (drv);
 }
 
 static int read_header_ext2 (struct zfile *diskfile, trackid *trackdata, int *num_tracks, int *ddhd)
 {
-	uae_u8 buffer[2 + 2 + 4 + 4];
+	uae_u8 buffer[2 + 2 + 4 + 4] = { 0 };
 	trackid *tid;
 	int offs;
-	int i;
+
+	for (int i = 0; i < MAX_TRACKS; i++) {
+		tid = trackdata + i;
+		tid->type = TRACK_NONE;
+		tid->bitlen = 0;
+	}
 
 	zfile_fseek (diskfile, 0, SEEK_SET);
 	zfile_fread (buffer, 1, 8, diskfile);
-	if (strncmp ((char*)buffer, "UAE-1ADF", 8))
+	if (strncmp ((char*)buffer, "UAE-1ADF", 8)) {
 		return 0;
+	}
 	zfile_fread (buffer, 1, 4, diskfile);
-	*num_tracks = buffer[2] * 256 + buffer[3];
-	offs = 8 + 2 + 2 + (*num_tracks) * (2 + 2 + 4 + 4);
+	const int declared_tracks = buffer[2] * 256 + buffer[3];
+	*num_tracks = declared_tracks;
+	if (*num_tracks > MAX_TRACKS) {
+		write_log(_T("extadf: Too many tracks (%d), using %d\n"), *num_tracks, MAX_TRACKS);
+		*num_tracks = MAX_TRACKS;
+	}
+	/* Track data starts after every header the image declares, including
+	 * the ones beyond MAX_TRACKS that are not parsed. */
+	offs = 8 + 2 + 2 + declared_tracks * (2 + 2 + 4 + 4);
 
-	for (i = 0; i < (*num_tracks); i++) {
+	for (int i = 0; i < (*num_tracks); i++) {
 		tid = trackdata + i;
-		zfile_fread (buffer, 2 + 2 + 4 + 4, 1, diskfile);
+		if (!zfile_fread(buffer, 2 + 2 + 4 + 4, 1, diskfile)) {
+			break;
+		}
 		tid->type = (image_tracktype)buffer[3];
 		tid->revolutions = buffer[2] + 1;
 		tid->len = buffer[5] * 65536 + buffer[6] * 256 + buffer[7];
@@ -1148,6 +1166,21 @@ static TCHAR *DISK_get_default_saveimagepath (const TCHAR *name, int type)
 // 1 = image dir
 TCHAR *DISK_get_saveimagepath(const TCHAR *name, int type)
 {
+	if (android_shared_media::is_path(name)) {
+		// Documents have no writable sibling path, and two providers (or
+		// folders) can supply identically named images.
+		uae_u8 digest[20];
+		get_sha1(const_cast<TCHAR*>(name), _tcslen(name), digest);
+		static constexpr char hex[] = "0123456789abcdef";
+		TCHAR leaf[sizeof(digest) * 2 + 1]{};
+		for (size_t i = 0; i < sizeof(digest); ++i) {
+			leaf[2 * i] = hex[digest[i] >> 4];
+			leaf[2 * i + 1] = hex[digest[i] & 15];
+		}
+		TCHAR directory[MAX_DPATH];
+		get_saveimage_path(directory, MAX_DPATH, 1);
+		return my_strdup((std::string(directory) + "document-" + leaf + "_save.adf").c_str());
+	}
 	int typev = type;
 
 	for (int i = 0; i < 2; i++) {
@@ -1208,7 +1241,7 @@ static int iswritefileempty(struct uae_prefs *p, int num, const TCHAR *name)
 {
 	struct zfile *zf;
 	bool wrprot;
-	uae_char buffer[8];
+	uae_char buffer[8] = { 0 };
 	trackid td[MAX_TRACKS];
 	int tracks, ddhd, i, ret;
 
@@ -1391,7 +1424,7 @@ static int drive_insert (drive *drv, struct uae_prefs *p, int dnum, const TCHAR 
 #else
 	if (drv->diskfile == NULL && !drv->catweasel) {
 #endif
-		track_reset (drv);
+		track_reset (drv, true);
 		return 0;
 	}
 
@@ -1399,12 +1432,14 @@ static int drive_insert (drive *drv, struct uae_prefs *p, int dnum, const TCHAR 
 		inprec_recorddiskchange (dnum, fname_in, drv->wrprot);
 
 		if (currprefs.floppyslots[dnum].df != fname_in) {
-			_tcsncpy (currprefs.floppyslots[dnum].df, fname_in, 255);
-			currprefs.floppyslots[dnum].df[255] = 0;
+			auto& path = currprefs.floppyslots[dnum].df;
+			_tcsncpy(path, fname_in, MAX_DPATH - 1);
+			path[MAX_DPATH - 1] = 0;
 		}
 		if (changed_prefs.floppyslots[dnum].df != fname_in) {
-			_tcsncpy (changed_prefs.floppyslots[dnum].df, fname_in, 255);
-			changed_prefs.floppyslots[dnum].df[255] = 0;
+			auto& path = changed_prefs.floppyslots[dnum].df;
+			_tcsncpy(path, fname_in, MAX_DPATH - 1);
+			path[MAX_DPATH - 1] = 0;
 		}
 		currprefs.floppyslots[dnum].forcedwriteprotect = forcedwriteprotect;
 		changed_prefs.floppyslots[dnum].forcedwriteprotect = forcedwriteprotect;
@@ -1491,7 +1526,7 @@ static int drive_insert (drive *drv, struct uae_prefs *p, int dnum, const TCHAR 
 			drv->diskfile = NULL;
 			return 0;
 		}
-		drv->num_tracks = num_tracks;
+		drv->num_tracks = min(num_tracks, MAX_TRACKS);
 		drv->filetype = ADF_SCP;
 #endif
 #ifdef FDI2RAW
@@ -2174,16 +2209,17 @@ static void decode_amigados(drive *drv, int tside)
 {
 	/* Normal AmigaDOS format track */
 	int tr = drv->cyl * 2 + tside;
+	int gap_len = FLOPPY_GAP_LEN(drv->ddhd);
 	int sec;
 	int dstmfmoffset = 0;
 	uae_u16 *dstmfmbuf = drv->bigmfmbuf;
-	int len = drv->num_secs * 544 + FLOPPY_GAP_LEN;
+	int len = drv->num_secs * 544 + gap_len;
 	int prevbit;
 
 	trackid *ti = drv->trackdata + tr;
 	memset (dstmfmbuf, 0xaa, len * 2);
-	dstmfmoffset += FLOPPY_GAP_LEN;
-	drv->skipoffset = (FLOPPY_GAP_LEN * 8) / 3 * 2;
+	dstmfmoffset += gap_len;
+	drv->skipoffset = (gap_len * 8) / 3 * 2;
 	drv->tracklen = len * 2 * 8;
 
 	prevbit = 0;
@@ -2299,12 +2335,13 @@ static void decode_diskspare(drive *drv, int tside)
 	int dstmfmoffset = 0;
 	int size = 512 + 8;
 	uae_u16 *dstmfmbuf = drv->bigmfmbuf;
-	int len = drv->num_secs * size + FLOPPY_GAP_LEN;
+	int gap_len = FLOPPY_GAP_LEN(drv->ddhd);
+	int len = drv->num_secs * size + gap_len;
 
 	trackid *ti = drv->trackdata + tr;
 	memset (dstmfmbuf, 0xaa, len * 2);
-	dstmfmoffset += FLOPPY_GAP_LEN;
-	drv->skipoffset = (FLOPPY_GAP_LEN * 8) / 3 * 2;
+	dstmfmoffset += gap_len;
+	drv->skipoffset = (gap_len * 8) / 3 * 2;
 	drv->tracklen = len * 2 * 8;
 
 	for (sec = 0; sec < drv->num_secs; sec++) {
@@ -2371,18 +2408,20 @@ static void decode_diskspare(drive *drv, int tside)
 static void drive_fill_bigbuf(drive *drv, int tside, int force)
 {
 	int tr = drv->cyl * 2 + tside;
-	trackid *ti = drv->trackdata + tr;
 	bool retrytrack;
 	int rev = -1;
 
+	if (tr < 0 || tr >= MAX_TRACKS || tr >= drv->num_tracks
 #ifdef FLOPPYBRIDGE
-	if ((!drv->diskfile && !drv->catweasel && !drv->bridge) || tr >= drv->num_tracks) {
+		|| (!drv->diskfile && !drv->catweasel && !drv->bridge)
 #else
-	if ((!drv->diskfile && !drv->catweasel) || tr >= drv->num_tracks) {
+		|| (!drv->diskfile && !drv->catweasel)
 #endif
-		track_reset (drv);
+	) {
+		track_reset(drv, true);
 		return;
 	}
+	trackid *ti = drv->trackdata + tr;
 
 	if (!force && drv->catweasel) {
 		drv->buffered_cyl = -1;
@@ -2435,7 +2474,7 @@ static void drive_fill_bigbuf(drive *drv, int tside, int force)
 		}
 		drv->buffered_cyl = -1;
 		if (!drv->tracklen) {
-			track_reset (drv);
+			track_reset(drv, true);
 			return;
 		}
 #endif
@@ -2448,7 +2487,12 @@ static void drive_fill_bigbuf(drive *drv, int tside, int force)
 	} else if (drv->filetype == ADF_SCP) {
 
 #ifdef SCP
-		scp_loadtrack(drv->bigmfmbuf, drv->tracktiming, drv->drvnum, tr, &drv->tracklen, &drv->multi_revolution, &drv->skipoffset, &drv->lastrev, retrytrack);
+		drv->multi_revolution = scp_loadtrack(drv->bigmfmbuf, drv->tracktiming, MAXMFMBUF,
+			drv->drvnum, tr, &drv->tracklen);
+		if (!drv->multi_revolution) {
+			drv->tracklen = 0;
+			drv->tracktiming[0] = 0;
+		}
 #endif
 
 	} else if (drv->filetype == ADF_FDI) {
@@ -2471,7 +2515,7 @@ static void drive_fill_bigbuf(drive *drv, int tside, int force)
 
 	} else if (ti->type == TRACK_NONE) {
 
-		;
+		track_reset(drv, false);
 
 	} else {
 		int i;
@@ -3177,25 +3221,34 @@ int disk_getwriteprotect (struct uae_prefs *p, const TCHAR *name, int num)
 	return diskfile_iswriteprotect (p, name, num, &needwritefile, &drvtype);
 }
 
+// name is a host file name (the floppy image or its save image), not an
+// Amiga filesystem name, so it is not an nname_to_host() input: host_path()
+// reads UTF-8 and ANSI host names alike.
 static void diskfile_readonly (const TCHAR *name, bool readonly)
 {
-	struct mystat st;
-	int mode, oldmode;
-
-	if (!my_stat (name, &st)) {
+	// SAF grants control access; there are no host permission bits to edit.
+	if (android_shared_media::is_path(name))
+		return;
+	namespace fs = std::filesystem;
+	std::error_code ec;
+	const fs::path path = host_path(name);
+	const fs::file_status status = fs::status(path, ec);
+	if (ec || !fs::exists(status)) {
 		write_log (_T("failed to access '%s'\n"), name);
 		return;
 	}
-	write_log(_T("'%s': old mode = %x\n"), name, st.mode);
-	oldmode = mode = st.mode;
-	mode &= ~FILEFLAG_WRITE;
-	if (!readonly)
-		mode |= FILEFLAG_WRITE;
-	if (mode != oldmode) {
-		if (!my_chmod (name, mode))
+	const bool oldwritable = (status.permissions() & fs::perms::owner_write) != fs::perms::none;
+	write_log(_T("'%s': old mode = %x\n"), name, oldwritable ? FILEFLAG_WRITE : 0);
+	const bool writable = !readonly;
+	if (writable != oldwritable) {
+		fs::perms perms = status.permissions() & ~(fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write);
+		if (writable)
+			perms |= fs::perms::owner_write;
+		fs::permissions(path, perms, ec);
+		if (ec)
 			write_log(_T("chmod failed!\n"));
 	}
-	write_log(_T("'%s': new mode = %x\n"), name, mode);
+	write_log(_T("'%s': new mode = %x\n"), name, writable ? FILEFLAG_WRITE : 0);
 }
 
 static void setdskchangetime (drive *drv, int dsktime)
@@ -3257,7 +3310,7 @@ int disk_setwriteprotect (struct uae_prefs *p, int num, const TCHAR *fname_in, b
 			if (!_tcscmp (fname_in, floppy[i].newname))
 				drive_eject (&floppy[i]);
 		}
-		_wunlink (name2);
+		host_remove (name2);
 	}
 
 	if (!needwritefile)
@@ -3304,7 +3357,7 @@ int DISK_history_add(const TCHAR *name, int idx, int type, int nopathfix)
 			return 0;
 		dfxhistory[type][idx][0] = 0;
 		for (i = 0; i < MAX_PREVIOUS_IMAGES; i++) {
-			if (!_tcsicmp (dfxhistory[type][i], path))
+			if (samepath(dfxhistory[type][i], path))
 				return 0;
 		}
 		_tcscpy (dfxhistory[type][idx], path);
@@ -3408,6 +3461,9 @@ static void floppybridge_getsetprofile(int i)
 
 static void DISK_check_change (void)
 {
+#ifdef AMIBERRY
+	drawbridge_check_prefs_changed();
+#endif
 	if (currprefs.floppy_speed != changed_prefs.floppy_speed)
 		currprefs.floppy_speed = changed_prefs.floppy_speed;
 	if (currprefs.floppy_read_only != changed_prefs.floppy_read_only)
@@ -3906,7 +3962,16 @@ static void fetchnextrevolution (drive *drv)
 		break;
 	case ADF_SCP:
 #ifdef SCP
-		scp_loadrevolution(drv->bigmfmbuf, drv->drvnum, drv->tracktiming, &drv->tracklen);
+		if (scp_loadrevolution(drv->bigmfmbuf, drv->tracktiming, MAXMFMBUF, drv->drvnum, &drv->tracklen)) {
+			drv->mfmpos %= drv->tracklen;
+			drv->prevtracklen = drv->tracklen;
+		} else {
+			drv->multi_revolution = 0;
+			const int buffered_side = drv->buffered_side;
+			track_reset(drv, false);
+			drv->buffered_side = buffered_side;
+			drv->trackspeed = get_floppy_speed_from_image(drv);
+		}
 #endif
 		break;
 	case ADF_FDI:
@@ -4890,7 +4955,7 @@ static void DSKLEN_2(uae_u16 v, int hpos)
 		}
 		dskdmaen = DSKDMA_READ;
 		DISK_start();
-		weirddma = dsklength < 544 * 11 + FLOPPY_GAP_LEN;
+		weirddma = dsklength < 544 * 11 + FLOPPY_GAP_LEN(1);
 	}
 	if (!(v & 0x8000)) {
 		if (dskdmaen != DSKDMA_OFF) {
@@ -5731,7 +5796,7 @@ int DISK_examine_image(struct uae_prefs *p, int num, struct diskinfo *di, bool d
 	uae_u32 dos, crc, crc2;
 	int wasdelayed = drv->dskchange_time;
 	int sectable[MAX_SECTORS] = { 0 };
-	int oldcyl, oldside, mfmpos;
+	int oldcyl, oldside, mfmpos, oldwp, oldwp2;
 	uae_u32 v = 0;
 #ifdef FLOPPYBRIDGE
 	bool fb = DISK_isfloppybridge(p, num);
@@ -5754,6 +5819,8 @@ int DISK_examine_image(struct uae_prefs *p, int num, struct diskinfo *di, bool d
 	di->unreadable = true;
 	oldcyl = drv->cyl;
 	oldside = side;
+	oldwp2 = drv->forcedwrprot;
+	oldwp = drv->wrprot;
 	mfmpos = drv->mfmpos;
 	drv->cyl = 0;
 	side = 0;
@@ -5775,6 +5842,8 @@ int DISK_examine_image(struct uae_prefs *p, int num, struct diskinfo *di, bool d
 	di->hd = drv->ddhd == 2;
 	drv->cyl = oldcyl;
 	side = oldside;
+	drv->wrprot = oldwp;
+	drv->forcedwrprot = oldwp2;
 	if (sectable[0] == 0 || sectable[1] == 0) {
 		ret = 2;
 		di->unreadable = true;

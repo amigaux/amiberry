@@ -2,6 +2,7 @@
 #include "sdl_compat.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -267,6 +268,8 @@ Uint64 SDL_GetPerformanceFrequency(void)
 
 Uint64 SDL_GetTicks(void) { return (Uint64)GetTickCount64(); }
 void SDL_Delay(Uint32 ms) { Sleep(ms); }
+// Sleep() has millisecond granularity; shorter waits become Sleep(0), a yield.
+void SDL_DelayNS(Uint64 ns) { Sleep((DWORD)(ns / 1000000ull)); }
 #else
 Uint64 SDL_GetPerformanceCounter(void)
 {
@@ -277,6 +280,14 @@ Uint64 SDL_GetPerformanceCounter(void)
 Uint64 SDL_GetPerformanceFrequency(void) { return 1000000000ull; }
 Uint64 SDL_GetTicks(void) { return SDL_GetPerformanceCounter() / 1000000ull; }
 void SDL_Delay(Uint32 ms) { usleep((useconds_t)ms * 1000); }
+void SDL_DelayNS(Uint64 ns)
+{
+	struct timespec ts;
+	ts.tv_sec = (time_t)(ns / 1000000000ull);
+	ts.tv_nsec = (long)(ns % 1000000000ull);
+	while (nanosleep(&ts, &ts) == -1 && errno == EINTR)
+		;
+}
 #endif
 
 int SDL_GetVersion(void) { return (3 << 16); }
@@ -986,6 +997,11 @@ bool SDL_GetWindowSize(SDL_Window* window, int* w, int* h)
 	if (h) *h = window ? window->h : 0;
 	return true;
 }
+float SDL_GetWindowPixelDensity(SDL_Window* window)
+{
+	(void)window;
+	return 1.0f;
+}
 void SDL_SetWindowGrab(SDL_Window* window, SDL_bool grabbed)
 {
 	(void)window;
@@ -1089,6 +1105,12 @@ SDL_Cursor* SDL_CreateColorCursor(SDL_Surface* surface, int hot_x, int hot_y)
 	(void)hot_x;
 	(void)hot_y;
 	return nullptr;
+}
+bool SDL_AddSurfaceAlternateImage(SDL_Surface* surface, SDL_Surface* image)
+{
+	(void)surface;
+	(void)image;
+	return false;
 }
 SDL_Cursor* SDL_CreateSystemCursor(SDL_SystemCursor id)
 {

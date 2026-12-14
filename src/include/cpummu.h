@@ -58,11 +58,27 @@ extern int mmu_pageshift, mmu_pageshift1m;
 extern uae_u16 mmu_opcode;
 extern bool mmu_restart;
 extern bool mmu_ttr_enabled, mmu_ttr_enabled_ins, mmu_ttr_enabled_data;
+// Write fast path for addresses not translated by the page tables: the cache
+// state of a data write that hits a writable DTT, or that misses both DTTs with
+// translation and DWO off, indexed by (regs.s << 8) | (addr >> 24). TTRs match
+// on A31-A24 only. MMU_WRITE_REGION_SLOW sends the write to the shortcut cache.
+// Exception processing sets CACHE_DISABLE_ALLOCATE in cache_default_data, so
+// there is a table for each setting and mmu_write_region points to the current
+// one. Change cache_default_data with mmu_set_cache_default_data().
+#define MMU_WRITE_REGION_SLOW 0xff
+extern uae_u8 mmu_write_region_tables[2][512];
+extern uae_u8 *mmu_write_region;
 extern bool rmw_cycle;
 extern uae_u8 mmu_cache_state;
 extern uae_u8 cache_default_ins, cache_default_data;
 
 extern void mmu_dump_tables(void);
+
+static inline void mmu_set_cache_default_data(uae_u8 v)
+{
+	cache_default_data = v;
+	mmu_write_region = mmu_write_region_tables[(v & CACHE_DISABLE_ALLOCATE) != 0];
+}
 
 #define MMU_TTR_LOGICAL_BASE				0xff000000
 #define MMU_TTR_LOGICAL_MASK				0x00ff0000
@@ -166,20 +182,98 @@ extern uae_u32 mmu_tagmask, mmu_pagemask, mmu_pagemaski;
 extern struct mmu_atc_line mmu_atc_array[ATC_TYPE][ATC_SLOTS][ATC_WAYS];
 
 extern void mmu_tt_modified(void);
-extern int mmu_match_ttr_ins(uaecptr addr, bool super);
-extern int mmu_match_ttr(uaecptr addr, bool super, bool data);
 extern void mmu_bus_error_ttr_write_fault(uaecptr addr, bool super, bool data, uae_u32 val, int size);
-extern int mmu_match_ttr_write(uaecptr addr, bool super, bool data, uae_u32 val, int size);
-extern int mmu_match_ttr_maybe_write(uaecptr addr, bool super, bool data, int size, bool write);
+
+/* check if an address matches a ttr */
+static ALWAYS_INLINE int mmu_do_match_ttr(uae_u32 ttr, uaecptr addr, bool super)
+{
+	if (ttr & MMU_TTR_BIT_ENABLED)	{	/* TTR enabled */
+		uae_u8 msb, mask;
+		
+		msb = ((addr ^ ttr) & MMU_TTR_LOGICAL_BASE) >> 24;
+		mask = (ttr & MMU_TTR_LOGICAL_MASK) >> 16;
+		
+		if (!(msb & ~mask)) {
+			
+			if ((ttr & MMU_TTR_BIT_SFIELD_ENABLED) == 0) {
+				if (((ttr & MMU_TTR_BIT_SFIELD_SUPER) == 0) != (super == 0)) {
+					return TTR_NO_MATCH;
+				}
+			}
+			if (ttr & MMU_TTR_CACHE_DISABLE) {
+				mmu_cache_state = CACHE_DISABLE_MMU;
+			} else {
+				mmu_cache_state = CACHE_ENABLE_ALL;
+				if (ttr & MMU_TTR_CACHE_MODE) {
+					mmu_cache_state |= CACHE_ENABLE_COPYBACK;
+				}
+			}
+			return (ttr & MMU_TTR_BIT_WRITE_PROTECT) ? TTR_NO_WRITE : TTR_OK_MATCH;
+		}
+	}
+	return TTR_NO_MATCH;
+}
+
+static ALWAYS_INLINE int mmu_match_ttr_ins(uaecptr addr, bool super)
+{
+	int res;
+	
+	if (!mmu_ttr_enabled_ins)
+		return TTR_NO_MATCH;
+	res = mmu_do_match_ttr(regs.itt0, addr, super);
+	if (res == TTR_NO_MATCH)
+		res = mmu_do_match_ttr(regs.itt1, addr, super);
+	return res;
+}
+
+static ALWAYS_INLINE int mmu_match_ttr(uaecptr addr, bool super, bool data)
+{
+	int res;
+	
+	if (!mmu_ttr_enabled)
+		return TTR_NO_MATCH;
+	if (data) {
+		res = mmu_do_match_ttr(regs.dtt0, addr, super);
+		if (res == TTR_NO_MATCH)
+			res = mmu_do_match_ttr(regs.dtt1, addr, super);
+	} else {
+		res = mmu_do_match_ttr(regs.itt0, addr, super);
+		if (res == TTR_NO_MATCH)
+			res = mmu_do_match_ttr(regs.itt1, addr, super);
+	}
+	return res;
+}
+
+static ALWAYS_INLINE int mmu_match_ttr_write(uaecptr addr, bool super, bool data, uae_u32 val, int size)
+{
+	int res = TTR_NO_MATCH;
+	if (mmu_ttr_enabled) {
+		res = mmu_match_ttr(addr, super, data);
+	}
+	if (res == TTR_NO_WRITE || (res == TTR_NO_MATCH && !regs.mmu_enabled && (regs.tcr & MMU_TCR_DWO)))
+		mmu_bus_error_ttr_write_fault(addr, super, data, val, size);
+	return res;
+}
+
+static ALWAYS_INLINE int mmu_match_ttr_maybe_write(uaecptr addr, bool super, bool data, int size, bool write)
+{
+	int res = TTR_NO_MATCH;
+	if (mmu_ttr_enabled) {
+		res = mmu_match_ttr(addr, super, data);
+	}
+	if (write && ((res == TTR_NO_WRITE) || (res == TTR_NO_MATCH && !regs.mmu_enabled && (regs.tcr & MMU_TCR_DWO))))
+		mmu_bus_error_ttr_write_fault(addr, super, data, 0, size);
+	return res;
+}
+
 extern uaecptr mmu_translate(uaecptr addr, uae_u32 val, bool super, bool data, bool write, int size);
-extern void mmu_hardware_bus_error(uaecptr addr, uae_u32 v, bool read, bool ins, int size);
 extern bool mmu_is_super_access(bool read);
 
 extern uae_u32 REGPARAM3 mmu060_get_rmw_bitfield (uae_u32 src, uae_u32 bdata[2], uae_s32 offset, int width) REGPARAM;
 extern void REGPARAM3 mmu060_put_rmw_bitfield (uae_u32 dst, uae_u32 bdata[2], uae_u32 val, uae_s32 offset, int width) REGPARAM;
 
-extern uae_u16 REGPARAM3 mmu_get_word_unaligned(uaecptr addr, bool data) REGPARAM;
-extern uae_u32 REGPARAM3 mmu_get_long_unaligned(uaecptr addr, bool data) REGPARAM;
+extern uae_u16 REGPARAM3 mmu_get_word_unaligned(uaecptr addr) REGPARAM;
+extern uae_u32 REGPARAM3 mmu_get_long_unaligned(uaecptr addr) REGPARAM;
 
 extern uae_u32 REGPARAM3 mmu_get_ilong_unaligned(uaecptr addr) REGPARAM;
 
@@ -261,239 +355,265 @@ extern int mmu_data_read_hit, mmu_data_read_miss;
 extern int mmu_data_write_hit, mmu_data_write_miss;
 #endif
 
+extern bool mmu_phys_plain;
+extern uaecptr REGPARAM3 mmu_translate_ins_slow(uaecptr addr, int size) REGPARAM;
+extern uaecptr REGPARAM3 mmu_translate_data_read_slow(uaecptr addr, int size) REGPARAM;
+extern uaecptr REGPARAM3 mmu_translate_data_write_slow(uaecptr addr, uae_u32 val, int size) REGPARAM;
+
+// The shortcut caches also hold TTR hits and MMU-off identity mappings, so a
+// hit skips the TTR decode entirely. They are flushed on TC/TTR/ATC changes.
+// The write cache only holds writable translations: write-protected TTR hits
+// fault in mmu_translate_data_write_slow, and ATC entries are added once M is set.
+static ALWAYS_INLINE uaecptr mmu_translate_ins(uaecptr addr, int size)
+{
+	if (likely(((addr & mmu_pagemaski) | regs.s) == atc_last_ins_laddr)) {
+		mmu_cache_state = atc_last_ins_cache;
+		return atc_last_ins_paddr | (addr & mmu_pagemask);
+	}
+	return mmu_translate_ins_slow(addr, size);
+}
+
+static ALWAYS_INLINE uaecptr mmu_translate_data_read(uaecptr addr, int size)
+{
+	uae_u32 idx1 = ((addr & mmu_pagemaski) >> mmu_pageshift1m) | regs.s;
+	uae_u32 idx2 = idx1 & (MMUFASTCACHE_ENTRIES - 1);
+	if (likely(atc_data_cache_read[idx2].log == idx1)) {
+		mmu_cache_state = atc_data_cache_read[idx2].cache_state;
+		return atc_data_cache_read[idx2].phys | (addr & mmu_pagemask);
+	}
+	return mmu_translate_data_read_slow(addr, size);
+}
+
+static ALWAYS_INLINE uaecptr mmu_translate_data_write(uaecptr addr, uae_u32 val, int size)
+{
+	// The address stays as it is, so the store does not wait for a table load.
+	uae_u8 cs = mmu_write_region[(regs.s << 8) | (addr >> 24)];
+	if (likely(cs != MMU_WRITE_REGION_SLOW)) {
+		mmu_cache_state = cs;
+		return addr;
+	}
+	uae_u32 idx1 = ((addr & mmu_pagemaski) >> mmu_pageshift1m) | regs.s;
+	uae_u32 idx2 = idx1 & (MMUFASTCACHE_ENTRIES - 1);
+	if (likely(atc_data_cache_write[idx2].log == idx1)) {
+		mmu_cache_state = atc_data_cache_write[idx2].cache_state;
+		return atc_data_cache_write[idx2].phys | (addr & mmu_pagemask);
+	}
+	return mmu_translate_data_write_slow(addr, val, size);
+}
+
 static ALWAYS_INLINE uae_u32 mmu_get_ilong(uaecptr addr, int size)
 {
-	mmu_cache_state = cache_default_ins;
-	if ((!mmu_ttr_enabled_ins || mmu_match_ttr_ins(addr,regs.s!=0) == TTR_NO_MATCH) && regs.mmu_enabled) {
-#if MMU_IPAGECACHE
-		if (((addr & mmu_pagemaski) | regs.s) == atc_last_ins_laddr) {
-#if CACHE_HIT_COUNT
-			mmu_ins_hit++;
-#endif
-			addr = atc_last_ins_paddr | (addr & mmu_pagemask);
-			mmu_cache_state = atc_last_ins_cache;
-		} else {
-#if CACHE_HIT_COUNT
-			mmu_ins_miss++;
-#endif
-#endif
-			addr = mmu_translate(addr, 0, regs.s!=0, false, false, size);
-#if MMU_IPAGECACHE
-		}
-#endif
-	}
-	return x_phys_get_ilong(addr);
+	uaecptr paddr = mmu_translate_ins(addr, size);
+	uae_u32 v;
+	if (likely(mmu_phys_plain))
+		v = phys_get_long(paddr);
+	else
+		v = x_phys_get_ilong(paddr);
+	if (unlikely(hardware_bus_error))
+		mmu_bus_error(addr, v, FC_INST, false, size, MMU_FSLW_RE, true);
+	return v;
 }
 
 static ALWAYS_INLINE uae_u16 mmu_get_iword(uaecptr addr, int size)
 {
-	mmu_cache_state = cache_default_ins;
-	if ((!mmu_ttr_enabled_ins || mmu_match_ttr_ins(addr,regs.s!=0) == TTR_NO_MATCH) && regs.mmu_enabled) {
-#if MMU_IPAGECACHE
-		if (((addr & mmu_pagemaski) | regs.s) == atc_last_ins_laddr) {
-#if CACHE_HIT_COUNT
-			mmu_ins_hit++;
-#endif
-			addr = atc_last_ins_paddr | (addr & mmu_pagemask);
-			mmu_cache_state = atc_last_ins_cache;
-		} else {
-#if CACHE_HIT_COUNT
-			mmu_ins_miss++;
-#endif
-#endif
-			addr = mmu_translate(addr, 0, regs.s!=0, false, false, size);
-#if MMU_IPAGECACHE
-		}
-#endif
-	}
-	return x_phys_get_iword(addr);
+	uaecptr paddr = mmu_translate_ins(addr, size);
+	uae_u16 v;
+	if (likely(mmu_phys_plain))
+		v = phys_get_word(paddr);
+	else
+		v = x_phys_get_iword(paddr);
+	if (unlikely(hardware_bus_error))
+		mmu_bus_error(addr, v, FC_INST, false, size, MMU_FSLW_RE, true);
+	return v;
 }
 
 
-static ALWAYS_INLINE uae_u32 mmu_get_long(uaecptr addr, bool data, int size)
+static ALWAYS_INLINE uae_u32 mmu_get_long(uaecptr addr, int size)
 {
-	const uaecptr laddr = addr;
-	mmu_cache_state = cache_default_data;
-	if ((!mmu_ttr_enabled || mmu_match_ttr(addr,regs.s!=0,data) == TTR_NO_MATCH) && regs.mmu_enabled) {
-#if MMU_DPAGECACHE
-		uae_u32 idx1 = ((addr & mmu_pagemaski) >> mmu_pageshift1m) | regs.s;
-		uae_u32 idx2 = idx1 & (MMUFASTCACHE_ENTRIES - 1);
-		if (atc_data_cache_read[idx2].log == idx1) {
-			addr = atc_data_cache_read[idx2].phys | (addr & mmu_pagemask);
-			mmu_cache_state = atc_data_cache_read[idx2].cache_state;
-#if CACHE_HIT_COUNT
-			mmu_data_read_hit++;
-#endif
-		} else {
-#if CACHE_HIT_COUNT
-			mmu_data_read_miss++;
-#endif
-#endif
-			addr = mmu_translate(addr, 0, regs.s!=0, data, false, size);
-#if MMU_DPAGECACHE
-		}
-#endif
-	}
-	if (unlikely(buserror_regions_active) && data)
-		buserror_region_mmu040(laddr, addr, 4, false, 0, size, (regs.s ? 4 : 0) | 1);
-	return x_phys_get_long(addr);
+	uaecptr paddr = mmu_translate_data_read(addr, size);
+	if (unlikely(buserror_regions_active))
+		buserror_region_mmu040(addr, paddr, 4, false, 0, size, (regs.s ? 4 : 0) | 1);
+	uae_u32 v;
+	if (likely(mmu_phys_plain))
+		v = phys_get_long(paddr);
+	else
+		v = x_phys_get_long(paddr);
+	if (unlikely(hardware_bus_error))
+		mmu_bus_error(addr, v, FC_DATA, false, size, MMU_FSLW_RE, true);
+	return v;
 }
 
-static ALWAYS_INLINE uae_u16 mmu_get_word(uaecptr addr, bool data, int size)
+static ALWAYS_INLINE uae_u16 mmu_get_word(uaecptr addr, int size)
 {
-	const uaecptr laddr = addr;
-	mmu_cache_state = cache_default_data;
-	if ((!mmu_ttr_enabled || mmu_match_ttr(addr,regs.s!=0,data) == TTR_NO_MATCH) && regs.mmu_enabled) {
-#if MMU_DPAGECACHE
-		uae_u32 idx1 = ((addr & mmu_pagemaski) >> mmu_pageshift1m) | regs.s;
-		uae_u32 idx2 = idx1 & (MMUFASTCACHE_ENTRIES - 1);
-		if (atc_data_cache_read[idx2].log == idx1) {
-			addr = atc_data_cache_read[idx2].phys | (addr & mmu_pagemask);
-			mmu_cache_state = atc_data_cache_read[idx2].cache_state;
-#if CACHE_HIT_COUNT
-			mmu_data_read_hit++;
-#endif
-		} else {
-#if CACHE_HIT_COUNT
-			mmu_data_read_miss++;
-#endif
-#endif
-			addr = mmu_translate(addr, 0, regs.s!=0, data, false, size);
-#if MMU_DPAGECACHE
-		}
-#endif
-	}
-	if (unlikely(buserror_regions_active) && data)
-		buserror_region_mmu040(laddr, addr, 2, false, 0, size, (regs.s ? 4 : 0) | 1);
-	return x_phys_get_word(addr);
+	uaecptr paddr = mmu_translate_data_read(addr, size);
+	if (unlikely(buserror_regions_active))
+		buserror_region_mmu040(addr, paddr, 2, false, 0, size, (regs.s ? 4 : 0) | 1);
+	uae_u16 v;
+	if (likely(mmu_phys_plain))
+		v = phys_get_word(paddr);
+	else
+		v = x_phys_get_word(paddr);
+	if (unlikely(hardware_bus_error))
+		mmu_bus_error(addr, v, FC_DATA, false, size, MMU_FSLW_RE, true);
+	return v;
 }
 
 static ALWAYS_INLINE uae_u8 mmu_get_byte(uaecptr addr, bool data, int size)
 {
-	const uaecptr laddr = addr;
-	mmu_cache_state = cache_default_data;
-	if ((!mmu_ttr_enabled || mmu_match_ttr(addr,regs.s!=0,data) == TTR_NO_MATCH) && regs.mmu_enabled) {
-#if MMU_DPAGECACHE
-		uae_u32 idx1 = ((addr & mmu_pagemaski) >> mmu_pageshift1m) | regs.s;
-		uae_u32 idx2 = idx1 & (MMUFASTCACHE_ENTRIES - 1);
-		if (atc_data_cache_read[idx2].log == idx1) {
-			addr = atc_data_cache_read[idx2].phys | (addr & mmu_pagemask);
-			mmu_cache_state = atc_data_cache_read[idx2].cache_state;
-#if CACHE_HIT_COUNT
-			mmu_data_read_hit++;
-#endif
-		} else {
-#if CACHE_HIT_COUNT
-			mmu_data_read_miss++;
-#endif
-#endif
-			addr = mmu_translate(addr, 0, regs.s!=0, data, false, size);
-#if MMU_DPAGECACHE
-		}
-#endif
-}
-	if (unlikely(buserror_regions_active) && data)
-		buserror_region_mmu040(laddr, addr, 1, false, 0, size, (regs.s ? 4 : 0) | 1);
-	return x_phys_get_byte(addr);
+	uaecptr paddr;
+	uae_u8 v;
+	if (data) {
+		paddr = mmu_translate_data_read(addr, size);
+		if (unlikely(buserror_regions_active))
+			buserror_region_mmu040(addr, paddr, 1, false, 0, size, (regs.s ? 4 : 0) | 1);
+		if (likely(mmu_phys_plain))
+			v = phys_get_byte(paddr);
+		else
+			v = x_phys_get_byte(paddr);
+	} else {
+		// Instruction space: the data shortcut cache can hold DTT identity
+		// entries, so use the ITT check and the ATC directly.
+		paddr = addr;
+		mmu_cache_state = cache_default_data;
+		if (mmu_match_ttr_ins(addr, regs.s != 0) == TTR_NO_MATCH && regs.mmu_enabled)
+			paddr = mmu_translate(addr, 0, regs.s != 0, false, false, size);
+		v = x_phys_get_byte(paddr);
+	}
+	if (unlikely(hardware_bus_error))
+		mmu_bus_error(addr, v, data ? FC_DATA : FC_INST, false, size, MMU_FSLW_RE, true);
+	return v;
 }
 
 static ALWAYS_INLINE void mmu_put_long(uaecptr addr, uae_u32 val, bool data, int size)
 {
-	const uaecptr laddr = addr;
-	mmu_cache_state = cache_default_data;
-	if ((!mmu_ttr_enabled || mmu_match_ttr_write(addr,regs.s!=0,data,val,size) == TTR_NO_MATCH) && regs.mmu_enabled) {
+	uaecptr paddr;
+	if (data) {
+		paddr = mmu_translate_data_write(addr, val, size);
+		if (unlikely(buserror_regions_active))
+			buserror_region_mmu040(addr, paddr, 4, true, val, size, (regs.s ? 4 : 0) | 1);
+		if (likely(mmu_phys_plain))
+			phys_put_long(paddr, val);
+		else
+			x_phys_put_long(paddr, val);
+	} else {
+		paddr = addr;
+		mmu_cache_state = cache_default_data;
+		if ((!mmu_ttr_enabled || mmu_match_ttr_write(addr,regs.s!=0,data,val,size) == TTR_NO_MATCH) && regs.mmu_enabled) {
 #if MMU_DPAGECACHE
-		uae_u32 idx1 = ((addr & mmu_pagemaski) >> mmu_pageshift1m) | regs.s;
-		uae_u32 idx2 = idx1 & (MMUFASTCACHE_ENTRIES - 1);
-		if (atc_data_cache_write[idx2].log == idx1) {
-			addr = atc_data_cache_write[idx2].phys | (addr & mmu_pagemask);
-			mmu_cache_state = atc_data_cache_write[idx2].cache_state;
+			uae_u32 idx1 = ((addr & mmu_pagemaski) >> mmu_pageshift1m) | regs.s;
+			uae_u32 idx2 = idx1 & (MMUFASTCACHE_ENTRIES - 1);
+			if (atc_data_cache_write[idx2].log == idx1) {
+				paddr = atc_data_cache_write[idx2].phys | (addr & mmu_pagemask);
+				mmu_cache_state = atc_data_cache_write[idx2].cache_state;
 #if CACHE_HIT_COUNT
-			mmu_data_write_hit++;
+				mmu_data_write_hit++;
 #endif
-		} else {
+			} else {
 #if CACHE_HIT_COUNT
-			mmu_data_write_miss++;
+				mmu_data_write_miss++;
 #endif
 #endif
-			addr = mmu_translate(addr, val, regs.s!=0, data, true, size);
+				paddr = mmu_translate(addr, val, regs.s!=0, data, true, size);
 #if MMU_DPAGECACHE
+			}
+#endif
 		}
-#endif
+		x_phys_put_long(paddr, val);
 	}
-	if (unlikely(buserror_regions_active) && data)
-		buserror_region_mmu040(laddr, addr, 4, true, val, size, (regs.s ? 4 : 0) | 1);
-	x_phys_put_long(addr, val);
+	if (unlikely(hardware_bus_error))
+		mmu_bus_error(addr, val, FC_DATA, true, size, MMU_FSLW_WE, true);
 }
 
 static ALWAYS_INLINE void mmu_put_word(uaecptr addr, uae_u16 val, bool data, int size)
 {
-	const uaecptr laddr = addr;
-	mmu_cache_state = cache_default_data;
-	if ((!mmu_ttr_enabled || mmu_match_ttr_write(addr,regs.s!=0,data,val,size) == TTR_NO_MATCH) && regs.mmu_enabled) {
+	uaecptr paddr;
+	if (data) {
+		paddr = mmu_translate_data_write(addr, val, size);
+		if (unlikely(buserror_regions_active))
+			buserror_region_mmu040(addr, paddr, 2, true, val, size, (regs.s ? 4 : 0) | 1);
+		if (likely(mmu_phys_plain))
+			phys_put_word(paddr, val);
+		else
+			x_phys_put_word(paddr, val);
+	} else {
+		paddr = addr;
+		mmu_cache_state = cache_default_data;
+		if ((!mmu_ttr_enabled || mmu_match_ttr_write(addr,regs.s!=0,data,val,size) == TTR_NO_MATCH) && regs.mmu_enabled) {
 #if MMU_DPAGECACHE
-		uae_u32 idx1 = ((addr & mmu_pagemaski) >> mmu_pageshift1m) | regs.s;
-		uae_u32 idx2 = idx1 & (MMUFASTCACHE_ENTRIES - 1);
-		if (atc_data_cache_write[idx2].log == idx1) {
-			addr = atc_data_cache_write[idx2].phys | (addr & mmu_pagemask);
-			mmu_cache_state = atc_data_cache_write[idx2].cache_state;
+			uae_u32 idx1 = ((addr & mmu_pagemaski) >> mmu_pageshift1m) | regs.s;
+			uae_u32 idx2 = idx1 & (MMUFASTCACHE_ENTRIES - 1);
+			if (atc_data_cache_write[idx2].log == idx1) {
+				paddr = atc_data_cache_write[idx2].phys | (addr & mmu_pagemask);
+				mmu_cache_state = atc_data_cache_write[idx2].cache_state;
 #if CACHE_HIT_COUNT
-			mmu_data_write_hit++;
+				mmu_data_write_hit++;
 #endif
-		} else {
+			} else {
 #if CACHE_HIT_COUNT
-			mmu_data_write_miss++;
+				mmu_data_write_miss++;
 #endif
 #endif
-			addr = mmu_translate(addr, val, regs.s!=0, data, true, size);
+				paddr = mmu_translate(addr, val, regs.s!=0, data, true, size);
 #if MMU_DPAGECACHE
+			}
+#endif
 		}
-#endif
+		x_phys_put_word(paddr, val);
 	}
-	if (unlikely(buserror_regions_active) && data)
-		buserror_region_mmu040(laddr, addr, 2, true, val, size, (regs.s ? 4 : 0) | 1);
-	x_phys_put_word(addr, val);
+	if (unlikely(hardware_bus_error))
+		mmu_bus_error(addr, val, FC_DATA, true, size, MMU_FSLW_WE, true);
 }
 
 static ALWAYS_INLINE void mmu_put_byte(uaecptr addr, uae_u8 val, bool data, int size)
 {
-	const uaecptr laddr = addr;
-	mmu_cache_state = cache_default_data;
-	if ((!mmu_ttr_enabled || mmu_match_ttr_write(addr,regs.s!=0,data,val,size) == TTR_NO_MATCH) && regs.mmu_enabled) {
+	uaecptr paddr;
+	if (data) {
+		paddr = mmu_translate_data_write(addr, val, size);
+		if (unlikely(buserror_regions_active))
+			buserror_region_mmu040(addr, paddr, 1, true, val, size, (regs.s ? 4 : 0) | 1);
+		if (likely(mmu_phys_plain))
+			phys_put_byte(paddr, val);
+		else
+			x_phys_put_byte(paddr, val);
+	} else {
+		paddr = addr;
+		mmu_cache_state = cache_default_data;
+		if ((!mmu_ttr_enabled || mmu_match_ttr_write(addr,regs.s!=0,data,val,size) == TTR_NO_MATCH) && regs.mmu_enabled) {
 #if MMU_DPAGECACHE
-		uae_u32 idx1 = ((addr & mmu_pagemaski) >> mmu_pageshift1m) | regs.s;
-		uae_u32 idx2 = idx1 & (MMUFASTCACHE_ENTRIES - 1);
-		if (atc_data_cache_write[idx2].log == idx1) {
-			addr = atc_data_cache_write[idx2].phys | (addr & mmu_pagemask);
-			mmu_cache_state = atc_data_cache_write[idx2].cache_state;
+			uae_u32 idx1 = ((addr & mmu_pagemaski) >> mmu_pageshift1m) | regs.s;
+			uae_u32 idx2 = idx1 & (MMUFASTCACHE_ENTRIES - 1);
+			if (atc_data_cache_write[idx2].log == idx1) {
+				paddr = atc_data_cache_write[idx2].phys | (addr & mmu_pagemask);
+				mmu_cache_state = atc_data_cache_write[idx2].cache_state;
 #if CACHE_HIT_COUNT
-			mmu_data_write_hit++;
+				mmu_data_write_hit++;
 #endif
-		} else {
+			} else {
 #if CACHE_HIT_COUNT
-			mmu_data_write_miss++;
+				mmu_data_write_miss++;
 #endif
 #endif
-			addr = mmu_translate(addr, val, regs.s!=0, data, true, size);
+				paddr = mmu_translate(addr, val, regs.s!=0, data, true, size);
 #if MMU_DPAGECACHE
+			}
+#endif
 		}
-#endif
+		x_phys_put_byte(paddr, val);
 	}
-	if (unlikely(buserror_regions_active) && data)
-		buserror_region_mmu040(laddr, addr, 1, true, val, size, (regs.s ? 4 : 0) | 1);
-	x_phys_put_byte(addr, val);
+	if (unlikely(hardware_bus_error))
+		mmu_bus_error(addr, val, FC_DATA, true, size, MMU_FSLW_WE, true);
 }
 
 static ALWAYS_INLINE uae_u32 mmu_get_user_long(uaecptr addr, bool super, bool write, int size, bool ci)
 {
-	const uaecptr laddr = addr;
+	uaecptr paddr = addr;
 	mmu_cache_state = cache_default_data;
 	if ((!mmu_ttr_enabled || mmu_match_ttr_maybe_write(addr,super,true,size,write) == TTR_NO_MATCH) && regs.mmu_enabled) {
 #if MMU_DPAGECACHE
 		uae_u32 idx1 = ((addr & mmu_pagemaski) >> mmu_pageshift1m) | (super ? 1 : 0);
 		uae_u32 idx2 = idx1 & (MMUFASTCACHE_ENTRIES - 1);
 		if (atc_data_cache_read[idx2].log == idx1) {
-			addr = atc_data_cache_read[idx2].phys | (addr & mmu_pagemask);
+			paddr = atc_data_cache_read[idx2].phys | (addr & mmu_pagemask);
 			mmu_cache_state = atc_data_cache_read[idx2].cache_state;
 #if CACHE_HIT_COUNT
 			mmu_data_read_hit++;
@@ -503,7 +623,7 @@ static ALWAYS_INLINE uae_u32 mmu_get_user_long(uaecptr addr, bool super, bool wr
 			mmu_data_read_miss++;
 #endif
 #endif
-			addr = mmu_translate(addr, 0, super, true, write, size);
+			paddr = mmu_translate(addr, 0, super, true, write, size);
 #if MMU_DPAGECACHE
 		}
 #endif
@@ -511,20 +631,23 @@ static ALWAYS_INLINE uae_u32 mmu_get_user_long(uaecptr addr, bool super, bool wr
 	if (ci)
 		mmu_cache_state = CACHE_DISABLE_MMU;
 	if (unlikely(buserror_regions_active))
-		buserror_region_mmu040(laddr, addr, 4, false, 0, size, (super ? 4 : 0) | 1);
-	return x_phys_get_long(addr);
+		buserror_region_mmu040(addr, paddr, 4, false, 0, size, (super ? 4 : 0) | 1);
+	uae_u32 v = x_phys_get_long(paddr);
+	if (unlikely(hardware_bus_error))
+		mmu_bus_error(addr, v, super ? 5 : 1, false, size, MMU_FSLW_RE, true);
+	return v;
 }
 
 static ALWAYS_INLINE uae_u16 mmu_get_user_word(uaecptr addr, bool super, bool write, int size, bool ci)
 {
-	const uaecptr laddr = addr;
+	uaecptr paddr = addr;
 	mmu_cache_state = cache_default_data;
 	if ((!mmu_ttr_enabled || mmu_match_ttr_maybe_write(addr,super,true,size,write) == TTR_NO_MATCH) && regs.mmu_enabled) {
 #if MMU_DPAGECACHE
 		uae_u32 idx1 = ((addr & mmu_pagemaski) >> mmu_pageshift1m) | (super ? 1 : 0);
 		uae_u32 idx2 = idx1 & (MMUFASTCACHE_ENTRIES - 1);
 		if (atc_data_cache_read[idx2].log == idx1) {
-			addr = atc_data_cache_read[idx2].phys | (addr & mmu_pagemask);
+			paddr = atc_data_cache_read[idx2].phys | (addr & mmu_pagemask);
 			mmu_cache_state = atc_data_cache_read[idx2].cache_state;
 #if CACHE_HIT_COUNT
 			mmu_data_read_hit++;
@@ -534,7 +657,7 @@ static ALWAYS_INLINE uae_u16 mmu_get_user_word(uaecptr addr, bool super, bool wr
 			mmu_data_read_miss++;
 #endif
 #endif
-			addr = mmu_translate(addr, 0, super, true, write, size);
+			paddr = mmu_translate(addr, 0, super, true, write, size);
 #if MMU_DPAGECACHE
 		}
 #endif
@@ -542,20 +665,23 @@ static ALWAYS_INLINE uae_u16 mmu_get_user_word(uaecptr addr, bool super, bool wr
 	if (ci)
 		mmu_cache_state = CACHE_DISABLE_MMU;
 	if (unlikely(buserror_regions_active))
-		buserror_region_mmu040(laddr, addr, 2, false, 0, size, (super ? 4 : 0) | 1);
-	return x_phys_get_word(addr);
+		buserror_region_mmu040(addr, paddr, 2, false, 0, size, (super ? 4 : 0) | 1);
+	uae_u16 v = x_phys_get_word(paddr);
+	if (unlikely(hardware_bus_error))
+		mmu_bus_error(addr, v, super ? 5 : 1, false, size, MMU_FSLW_RE, true);
+	return v;
 }
 
 static ALWAYS_INLINE uae_u8 mmu_get_user_byte(uaecptr addr, bool super, bool write, int size, bool ci)
 {
-	const uaecptr laddr = addr;
+	uaecptr paddr = addr;
 	mmu_cache_state = cache_default_data;
 	if ((!mmu_ttr_enabled || mmu_match_ttr_maybe_write(addr,super,true,size,write) == TTR_NO_MATCH) && regs.mmu_enabled) {
 #if MMU_DPAGECACHE
 		uae_u32 idx1 = ((addr & mmu_pagemaski) >> mmu_pageshift1m) | (super ? 1 : 0);
 		uae_u32 idx2 = idx1 & (MMUFASTCACHE_ENTRIES - 1);
 		if (atc_data_cache_read[idx2].log == idx1) {
-			addr = atc_data_cache_read[idx2].phys | (addr & mmu_pagemask);
+			paddr = atc_data_cache_read[idx2].phys | (addr & mmu_pagemask);
 			mmu_cache_state = atc_data_cache_read[idx2].cache_state;
 #if CACHE_HIT_COUNT
 			mmu_data_read_hit++;
@@ -565,7 +691,7 @@ static ALWAYS_INLINE uae_u8 mmu_get_user_byte(uaecptr addr, bool super, bool wri
 			mmu_data_read_miss++;
 #endif
 #endif
-			addr = mmu_translate(addr, 0, super, true, write, size);
+			paddr = mmu_translate(addr, 0, super, true, write, size);
 #if MMU_DPAGECACHE
 		}
 #endif
@@ -573,20 +699,23 @@ static ALWAYS_INLINE uae_u8 mmu_get_user_byte(uaecptr addr, bool super, bool wri
 	if (ci)
 		mmu_cache_state = CACHE_DISABLE_MMU;
 	if (unlikely(buserror_regions_active))
-		buserror_region_mmu040(laddr, addr, 1, false, 0, size, (super ? 4 : 0) | 1);
-	return x_phys_get_byte(addr);
+		buserror_region_mmu040(addr, paddr, 1, false, 0, size, (super ? 4 : 0) | 1);
+	uae_u8 v = x_phys_get_byte(paddr);
+	if (unlikely(hardware_bus_error))
+		mmu_bus_error(addr, v, super ? 5 : 1, false, size, MMU_FSLW_RE, true);
+	return v;
 }
 
 static ALWAYS_INLINE void mmu_put_user_long(uaecptr addr, uae_u32 val, bool super, int size, bool ci)
 {
-	const uaecptr laddr = addr;
+	uaecptr paddr = addr;
 	mmu_cache_state = cache_default_data;
 	if ((!mmu_ttr_enabled || mmu_match_ttr_write(addr,super,true,val,size) == TTR_NO_MATCH) && regs.mmu_enabled) {
 #if MMU_DPAGECACHE
 		uae_u32 idx1 = ((addr & mmu_pagemaski) >> mmu_pageshift1m) | (super ? 1 : 0);
 		uae_u32 idx2 = idx1 & (MMUFASTCACHE_ENTRIES - 1);
 		if (atc_data_cache_write[idx2].log == idx1) {
-			addr = atc_data_cache_write[idx2].phys | (addr & mmu_pagemask);
+			paddr = atc_data_cache_write[idx2].phys | (addr & mmu_pagemask);
 			mmu_cache_state = atc_data_cache_write[idx2].cache_state;
 #if CACHE_HIT_COUNT
 			mmu_data_write_hit++;
@@ -596,7 +725,7 @@ static ALWAYS_INLINE void mmu_put_user_long(uaecptr addr, uae_u32 val, bool supe
 			mmu_data_write_miss++;
 #endif
 #endif
-			addr = mmu_translate(addr, val, super, true, true, size);
+			paddr = mmu_translate(addr, val, super, true, true, size);
 #if MMU_DPAGECACHE
 		}
 #endif
@@ -604,20 +733,22 @@ static ALWAYS_INLINE void mmu_put_user_long(uaecptr addr, uae_u32 val, bool supe
 	if (ci)
 		mmu_cache_state = CACHE_DISABLE_MMU;
 	if (unlikely(buserror_regions_active))
-		buserror_region_mmu040(laddr, addr, 4, true, val, size, (super ? 4 : 0) | 1);
-	x_phys_put_long(addr, val);
+		buserror_region_mmu040(addr, paddr, 4, true, val, size, (super ? 4 : 0) | 1);
+	x_phys_put_long(paddr, val);
+	if (unlikely(hardware_bus_error))
+		mmu_bus_error(addr, val, super ? 5 : 1, true, size, MMU_FSLW_WE, true);
 }
 
 static ALWAYS_INLINE void mmu_put_user_word(uaecptr addr, uae_u16 val, bool super, int size, bool ci)
 {
-	const uaecptr laddr = addr;
+	uaecptr paddr = addr;
 	mmu_cache_state = cache_default_data;
 	if ((!mmu_ttr_enabled || mmu_match_ttr_write(addr,super,true,val,size) == TTR_NO_MATCH) && regs.mmu_enabled) {
 #if MMU_DPAGECACHE
 		uae_u32 idx1 = ((addr & mmu_pagemaski) >> mmu_pageshift1m) | (super ? 1 : 0);
 		uae_u32 idx2 = idx1 & (MMUFASTCACHE_ENTRIES - 1);
 		if (atc_data_cache_write[idx2].log == idx1) {
-			addr = atc_data_cache_write[idx2].phys | (addr & mmu_pagemask);
+			paddr = atc_data_cache_write[idx2].phys | (addr & mmu_pagemask);
 			mmu_cache_state = atc_data_cache_write[idx2].cache_state;
 #if CACHE_HIT_COUNT
 			mmu_data_write_hit++;
@@ -627,7 +758,7 @@ static ALWAYS_INLINE void mmu_put_user_word(uaecptr addr, uae_u16 val, bool supe
 			mmu_data_write_miss++;
 #endif
 #endif
-			addr = mmu_translate(addr, val, super, true, true, size);
+			paddr = mmu_translate(addr, val, super, true, true, size);
 #if MMU_DPAGECACHE
 		}
 #endif
@@ -635,20 +766,22 @@ static ALWAYS_INLINE void mmu_put_user_word(uaecptr addr, uae_u16 val, bool supe
 	if (ci)
 		mmu_cache_state = CACHE_DISABLE_MMU;
 	if (unlikely(buserror_regions_active))
-		buserror_region_mmu040(laddr, addr, 2, true, val, size, (super ? 4 : 0) | 1);
-	x_phys_put_word(addr, val);
+		buserror_region_mmu040(addr, paddr, 2, true, val, size, (super ? 4 : 0) | 1);
+	x_phys_put_word(paddr, val);
+	if (unlikely(hardware_bus_error))
+		mmu_bus_error(addr, val, super ? 5 : 1, true, size, MMU_FSLW_WE, true);
 }
 
 static ALWAYS_INLINE void mmu_put_user_byte(uaecptr addr, uae_u8 val, bool super, int size, bool ci)
 {
-	const uaecptr laddr = addr;
+	uaecptr paddr = addr;
 	mmu_cache_state = cache_default_data;
 	if ((!mmu_ttr_enabled || mmu_match_ttr_write(addr,super,true,val,size) == TTR_NO_MATCH) && regs.mmu_enabled) {
 #if MMU_DPAGECACHE
 		uae_u32 idx1 = ((addr & mmu_pagemaski) >> mmu_pageshift1m) | (super ? 1 : 0);
 		uae_u32 idx2 = idx1 & (MMUFASTCACHE_ENTRIES - 1);
 		if (atc_data_cache_write[idx2].log == idx1) {
-			addr = atc_data_cache_write[idx2].phys | (addr & mmu_pagemask);
+			paddr = atc_data_cache_write[idx2].phys | (addr & mmu_pagemask);
 			mmu_cache_state = atc_data_cache_write[idx2].cache_state;
 #if CACHE_HIT_COUNT
 			mmu_data_write_hit++;
@@ -658,7 +791,7 @@ static ALWAYS_INLINE void mmu_put_user_byte(uaecptr addr, uae_u8 val, bool super
 			mmu_data_write_miss++;
 #endif
 #endif
-			addr = mmu_translate(addr, val, super, true, true, size);
+			paddr = mmu_translate(addr, val, super, true, true, size);
 #if MMU_DPAGECACHE
 		}
 #endif
@@ -666,8 +799,10 @@ static ALWAYS_INLINE void mmu_put_user_byte(uaecptr addr, uae_u8 val, bool super
 	if (ci)
 		mmu_cache_state = CACHE_DISABLE_MMU;
 	if (unlikely(buserror_regions_active))
-		buserror_region_mmu040(laddr, addr, 1, true, val, size, (super ? 4 : 0) | 1);
-	x_phys_put_byte(addr, val);
+		buserror_region_mmu040(addr, paddr, 1, true, val, size, (super ? 4 : 0) | 1);
+	x_phys_put_byte(paddr, val);
+	if (unlikely(hardware_bus_error))
+		mmu_bus_error(addr, val, super ? 5 : 1, true, size, MMU_FSLW_WE, true);
 }
 
 
@@ -752,14 +887,14 @@ static ALWAYS_INLINE uae_u16 uae_mmu040_get_ibyte(uaecptr addr)
 static ALWAYS_INLINE uae_u32 uae_mmu040_get_long(uaecptr addr)
 {
 	if (unlikely(is_unaligned_page(addr, 4)))
-		return mmu_get_long_unaligned(addr, true);
-	return mmu_get_long(addr, true, sz_long);
+		return mmu_get_long_unaligned(addr);
+	return mmu_get_long(addr, sz_long);
 }
 static ALWAYS_INLINE uae_u16 uae_mmu040_get_word(uaecptr addr)
 {
 	if (unlikely(is_unaligned_page(addr, 2)))
-		return mmu_get_word_unaligned(addr, true);
-	return mmu_get_word(addr, true, sz_word);
+		return mmu_get_word_unaligned(addr);
+	return mmu_get_word(addr, sz_word);
 }
 static ALWAYS_INLINE uae_u8 uae_mmu040_get_byte(uaecptr addr)
 {
@@ -803,14 +938,14 @@ static ALWAYS_INLINE uae_u16 uae_mmu060_get_ibyte(uaecptr addr)
 static ALWAYS_INLINE uae_u32 uae_mmu060_get_long(uaecptr addr)
 {
 	if (unlikely(is_unaligned_page(addr, 4)))
-		return mmu_get_long_unaligned(addr, true);
-	return mmu_get_long(addr, true, sz_long);
+		return mmu_get_long_unaligned(addr);
+	return mmu_get_long(addr, sz_long);
 }
 static ALWAYS_INLINE uae_u16 uae_mmu060_get_word(uaecptr addr)
 {
 	if (unlikely(is_unaligned_page(addr, 2)))
-		return mmu_get_word_unaligned(addr, true);
-	return mmu_get_word(addr, true, sz_word);
+		return mmu_get_word_unaligned(addr);
+	return mmu_get_word(addr, sz_word);
 }
 static ALWAYS_INLINE uae_u8 uae_mmu060_get_byte(uaecptr addr)
 {

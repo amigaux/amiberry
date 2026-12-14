@@ -5,13 +5,12 @@
 #include "devices.h"
 
 #include "options.h"
+#include "rtc.h"
 #include "uae.h"
 #include "threaddep/thread.h"
 #include "memory.h"
 #include "audio.h"
-#ifdef WITH_THREADED_CPU
 #include "cpu_thread.h"
-#endif
 #ifdef GFXBOARD
 #include "gfxboard.h"
 #endif
@@ -132,6 +131,13 @@ static DEVICE_INT device_resets[MAX_DEVICE_ITEMS];
 static bool device_reset_done[MAX_DEVICE_ITEMS];
 static int device_callbacks_cnt;
 static DEVICE_VOID device_callbacks[MAX_DEVICE_ITEMS];
+static int device_intrevector_cnt;
+static struct {
+	DEVICE_INTV callback;
+	int vector;
+} device_intrevectors[MAX_DEVICE_ITEMS];
+// Only availability is read off the chipset thread, not the callbacks.
+static volatile uae_atomic device_intrevector_mask;
 
 void device_call_main_thread_callbacks(void)
 {
@@ -167,6 +173,8 @@ static void reset_device_items(void)
 	device_resets_cnt = 0;
 	device_leave_cnt = 0;
 	device_leave_early_cnt = 0;
+	device_intrevector_cnt = 0;
+	atomic_set(&device_intrevector_mask, 0);
 	memset(device_reset_done, 0, sizeof(device_reset_done));
 }
 
@@ -190,6 +198,35 @@ void device_add_check_config(DEVICE_VOID p)
 {
 	add_device_item(device_configs, &device_configs_cnt, p);
 }
+void device_add_intrevector(DEVICE_INTV p, int vector)
+{
+	for (int i = 0; i < device_intrevector_cnt; i++) {
+		if (device_intrevectors[i].callback == p && device_intrevectors[i].vector == vector)
+			return;
+	}
+	if (device_intrevector_cnt < MAX_DEVICE_ITEMS) {
+		device_intrevectors[device_intrevector_cnt++] = { p, vector };
+		atomic_or(&device_intrevector_mask, 1u << (vector - 24));
+	}
+}
+
+bool device_has_intrevector(int vector)
+{
+	return (atomic_read(&device_intrevector_mask) & (1u << (vector - 24))) != 0;
+}
+
+int device_check_intrevector(int vector)
+{
+	for (int i = 0; i < device_intrevector_cnt; i++) {
+		if (device_intrevectors[i].vector == vector) {
+			int v = device_intrevectors[i].callback(vector);
+			if (v >= 0)
+				return v;
+		}
+	}
+	return vector;
+}
+
 void device_add_exit(DEVICE_VOID p, DEVICE_VOID p2)
 {
 	if (p != NULL) {
@@ -241,6 +278,7 @@ void devices_reset_ext(int hardreset)
 
 void devices_reset(int hardreset)
 {
+	rtc_rebase();
 	gdb_server_reset();
 	memset(device_reset_done, 0, sizeof(device_reset_done));
 #ifdef AMIBERRY
@@ -248,6 +286,12 @@ void devices_reset(int hardreset)
 #endif
 	// must be first
 	init_eventtab();
+#ifdef AMIBERRY
+	// The boards this reset brings in (expamem_reset() copies them in
+	// anyway): init_shm() and its autoconfig scans must lay memory out for
+	// them, not for the running ones.
+	expamem_bring_in_boards();
+#endif
 	init_shm();
 
 #ifdef GFXBOARD
@@ -459,12 +503,10 @@ void virtualdevice_free(void)
 
 void do_leave_program (void)
 {
-#ifdef WITH_THREADED_CPU
 	// Print CPU thread diagnostics before cleanup
-	if (currprefs.cpu_thread && cpu_thread_diag.enable_diagnostics) {
+	if (cpu_thread_diag_enabled()) {
 		cpu_thread_diag_print_stats();
 	}
-#endif
 
 	virtualdevice_free();
 	graphics_leave();
@@ -488,6 +530,18 @@ void virtualdevice_init (void)
 	if (!thread_sema) {
 		uae_sem_init(&thread_sema, 0, 1);
 	}
+
+	// bsdsocket.library, uaenet.device and uaeserial.device live in the UAE
+	// Boot ROM rebuilt below: their install, the boot ROM placement and the
+	// resident scan read these currprefs flags, so the settings take effect
+	// here and nowhere else. A configuration loaded while emulating reaches
+	// changed_prefs only, and a hard reset does not copy them (#2709).
+	// fixup_prefs() rule: no bsdsocket.library with the indirect boot ROM,
+	// which only a restart changes. uaescsi.device keeps the running
+	// setting: blkdev picked the host CD backends by it.
+	currprefs.socket_emu = changed_prefs.socket_emu && currprefs.uaeboard < 3;
+	currprefs.sana2 = changed_prefs.sana2;
+	currprefs.uaeserial = changed_prefs.uaeserial;
 
 	reset_device_items();
 
@@ -539,8 +593,10 @@ void virtualdevice_init (void)
 
 void devices_restore_start(void)
 {
+	rtc_rebase();
 	restore_audio_start();
 	restore_cia_start();
+	restore_rtc_start();
 	restore_blkdev_start();
 	restore_custom_start();
 	changed_prefs.bogomem.size = 0;
@@ -581,6 +637,7 @@ void devices_pause(void)
 
 void devices_unpause(void)
 {
+	rtc_rebase();
 	blkdev_exitgui();
 #ifdef RETROPLATFORM
 	rp_pause(0);

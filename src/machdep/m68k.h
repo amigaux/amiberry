@@ -34,7 +34,7 @@
 #ifndef M68K_FLAGS_H
 #define M68K_FLAGS_H
 
-#if defined(CPU_i386) || defined(CPU_x86_64)
+#if defined(CPU_x86_64)
 
 #ifdef __cplusplus
 # include <cstdlib>
@@ -51,13 +51,8 @@
    unsigned long hereunder is either 64-bit or 32-bit wide depending
    on the target.  */
 struct flag_struct {
-#if defined(CPU_x86_64)
 	uint64 cznv;
 	uint64 x;
-#else
-	uint32 cznv;
-	uint32 x;
-#endif
 };
 
 /*
@@ -444,9 +439,30 @@ static inline int cctrue(int cc)
 			"movb %%ah,regflags+1\n\t" \
 			: : "qmi" (s), "q" (d) : "%eax","cc","memory")
 
+/* Combined CZNV updates for gencpu output: compute all four flags with one
+   host instruction and store them at once (lahf/seto produce this layout). */
+#ifdef __GNUC__
+#define X86_CZNV_OP(insn, t, s, d) do { t d_ = (t)(d); uae_u16 f_; \
+	__asm__(insn " %2,%0\n\t" ASM_LAHF "\n\tseto %%al" : "+r"(d_), "=a"(f_) : "ri"((t)(s)) : "cc"); \
+	SET_CZNV(f_); } while (0)
+#define X86_CZNV_TEST(t, v) do { uae_u16 f_; \
+	if (__builtin_constant_p(v)) { SET_CZNV((((v) == 0) << FLAGBIT_Z) | (((v) < 0) << FLAGBIT_N)); break; } \
+	__asm__("test %1,%1\n\t" ASM_LAHF "\n\tseto %%al" : "=a"(f_) : "r"((t)(v)) : "cc"); \
+	SET_CZNV(f_); } while (0)
+#define SET_CZNV_ADDB(c, z, n, v, s, d) X86_CZNV_OP("addb", uae_u8, s, d)
+#define SET_CZNV_ADDW(c, z, n, v, s, d) X86_CZNV_OP("addw", uae_u16, s, d)
+#define SET_CZNV_ADDL(c, z, n, v, s, d) X86_CZNV_OP("addl", uae_u32, s, d)
+#define SET_CZNV_SUBB(c, z, n, v, s, d) X86_CZNV_OP("subb", uae_u8, s, d)
+#define SET_CZNV_SUBW(c, z, n, v, s, d) X86_CZNV_OP("subw", uae_u16, s, d)
+#define SET_CZNV_SUBL(c, z, n, v, s, d) X86_CZNV_OP("subl", uae_u32, s, d)
+#define SET_CZNV_LOGICALB(v) X86_CZNV_TEST(uae_u8, v)
+#define SET_CZNV_LOGICALW(v) X86_CZNV_TEST(uae_u16, v)
+#define SET_CZNV_LOGICALL(v) X86_CZNV_TEST(uae_u32, v)
+#endif
+
 #endif /* SAHF_SETO_PROFITABLE */
 
-#elif defined(CPU_riscv64) || defined(CPU_loongarch64) || defined(CPU_arm) || defined(CPU_AARCH64)
+#elif defined(CPU_riscv64) || defined(CPU_loongarch64) || defined(CPU_AARCH64) || defined(CPU_powerpc)
 
 #ifdef __cplusplus
 # include <cstdlib>
@@ -461,19 +477,11 @@ static inline int cctrue(int cc)
  * name on every host, matching WinUAE's ARM64 definition.
  */
 struct flag_struct {
-#if defined(CPU_riscv64) || defined(CPU_loongarch64) || defined(CPU_AARCH64)
 	union {
 		uae_u64 cznv;
 		uae_u64 nzcv;
 	};
 	uae_u64 x;
-#else
-	union {
-		uae_u32 cznv;
-		uae_u32 nzcv;
-	};
-	uae_u32 x;
-#endif
 };
 
 #define FLAGBIT_N   31
@@ -535,227 +543,6 @@ static inline int cctrue(int cc)
 	return 0;
 }
 
-
-#define optflag_testl(v) do {\
-  __asm__ __volatile__ ("tst %[rv],%[rv]\n\t" \
-                        "mrs %[nzcv],cpsr\n\t" \
-                        "bic %[nzcv],#0x30000000\n\t" \
-                        : [nzcv] "=r" (regflags.nzcv) \
-                        : [rv] "r" (v) \
-                        : "cc"); \
-  } while(0)
-
-#define optflag_addl(v, s, d) do { \
-  __asm__ __volatile__ ("adds %[rv],%[rd],%[rs]\n\t" \
-                        "mrs %[nzcv],cpsr\n\t" \
-                        : [nzcv] "=r" (regflags.nzcv), [rv] "=r" (v) \
-                        : [rs] "ri" (s), [rd] "1" (d) \
-                        : "cc"); \
-    COPY_CARRY(); \
-    } while(0)
-
-#define optflag_subl(v, s, d) do { \
-  __asm__ __volatile__ ("subs %[rv],%[rd],%[rs]\n\t" \
-                        "mrs %[nzcv],cpsr\n\t" \
-                        "eor %[nzcv],#0x20000000\n\t" \
-                        : [nzcv] "=r" (regflags.nzcv), [rv] "=r" (v) \
-                        : [rs] "ri" (s), [rd] "1" (d) \
-                        : "cc"); \
-    COPY_CARRY(); \
-    } while(0)
-
-#define optflag_cmpl(s, d) do { \
-  __asm__ __volatile__ ("cmp %[rd],%[rs]\n\t" \
-                        "mrs %[nzcv],cpsr\n\t" \
-                        "eor %[nzcv],#0x20000000\n\t" \
-                        : [nzcv] "=r" (regflags.nzcv) \
-                        : [rs] "ri" (s), [rd] "0" (d) \
-                        : "cc"); \
-  } while(0)
-
-#if defined(ARMV6_ASSEMBLY)
-
-// #pragma message "ARM/v6 Assembly optimized flags"
-
-#define optflag_testw(v) do { \
-  __asm__ __volatile__ ("sxth %[rv],%[rv]\n\t" \
-                        "tst %[rv],%[rv]\n\t" \
-                        "mrs %[nzcv],cpsr\n\t" \
-                        "bic %[nzcv],#0x30000000\n\t" \
-                        : [nzcv] "=r" (regflags.nzcv) \
-                        : [rv] "0" (v) \
-                        : "cc"); \
-        }while(0)
-
-#define optflag_testb(v) do {\
-  __asm__ __volatile__ ("sxtb %[rv],%[rv]\n\t" \
-                        "tst %[rv],%[rv]\n\t" \
-                        "mrs %[nzcv],cpsr\n\t" \
-                        "bic %[nzcv],#0x30000000\n\t" \
-                        : [nzcv] "=r" (regflags.nzcv) \
-                        : [rv] "0" (v) \
-                        : "cc"); \
-        }while(0)
-
-#define optflag_addw(v, s, d) do { \
-  __asm__ __volatile__ ("sxth %[rd],%[rd]\n\t" \
-			"sxth %[rs],%[rs]\n\t" \
-                        "adds %[rd],%[rd],%[rs]\n\t" \
-                        "mrs %[nzcv],cpsr\n\t" \
-                        : [nzcv] "=r" (regflags.nzcv), [rv] "=r" (v) \
-                        : [rs] "ri" (s), [rd] "1" (d) \
-                        : "cc"); \
-    COPY_CARRY(); \
-    } while(0)
-
-#define optflag_addb(v, s, d) do { \
-  __asm__ __volatile__ ("sxtb %[rd],%[rd]\n\t" \
-			"sxtb %[rs],%[rs]\n\t" \
-                        "adds %[rd],%[rd],%[rs]\n\t" \
-                        "mrs %[nzcv],cpsr\n\t" \
-                        : [nzcv] "=r" (regflags.nzcv), [rv] "=r" (v) \
-                        : [rs] "ri" (s), [rd] "1" (d) \
-                        : "cc"); \
-    COPY_CARRY(); \
-    } while(0)
-
-#define optflag_subw(v, s, d) do { \
-  __asm__ __volatile__ ("sxth %[rd],%[rd]\n\t" \
-			"sxth %[rs],%[rs]\n\t" \
-                        "subs %[rd],%[rd],%[rs]\n\t" \
-                        "mrs %[nzcv],cpsr\n\t" \
-                        "eor %[nzcv],#0x20000000\n\t" \
-                        : [nzcv] "=r" (regflags.nzcv), [rv] "=r" (v) \
-                        : [rs] "ri" (s), [rd] "1" (d) \
-                        : "cc"); \
-    COPY_CARRY(); \
-    } while(0)
-
-#define optflag_subb(v, s, d) do { \
-  __asm__ __volatile__ ("sxtb %[rd],%[rd]\n\t" \
-			"sxtb %[rs],%[rs]\n\t" \
-                        "subs %[rd],%[rd],%[rs]\n\t" \
-                        "mrs %[nzcv],cpsr\n\t" \
-                        "eor %[nzcv],#0x20000000\n\t" \
-                        : [nzcv] "=r" (regflags.nzcv), [rv] "=r" (v) \
-                        : [rs] "ri" (s), [rd] "1" (d) \
-                        : "cc"); \
-    COPY_CARRY(); \
-    } while(0)
-
-#define optflag_cmpw(s, d) do { \
-  __asm__ __volatile__ ("sxth %[rd],%[rd]\n\t" \
-			"sxth %[rs],%[rs]\n\t" \
-                        "cmp %[rd],%[rs]\n\t" \
-                        "mrs %[nzcv],cpsr\n\t" \
-                        "eor %[nzcv],#0x20000000\n\t" \
-                        : [nzcv] "=r" (regflags.nzcv) \
-                        : [rs] "ri" (s), [rd] "0" (d) \
-                        : "cc"); \
-  } while(0)
-
-#define optflag_cmpb(s, d) do { \
-  __asm__ __volatile__ ("sxtb %[rd],%[rd]\n\t" \
-			"sxtb %[rs],%[rs]\n\t" \
-                        "cmp %[rd],%[rs]\n\t" \
-                        "mrs %[nzcv],cpsr\n\t" \
-                        "eor %[nzcv],#0x20000000\n\t" \
-                        : [nzcv] "=r" (regflags.nzcv) \
-                        : [rs] "ri" (s), [rd] "0" (d) \
-                        : "cc"); \
-  } while(0)
-
-#else
-
-// #pragma message "ARM/generic Assembly optimized flags"
-
-#define optflag_testw(v) do { \
-  __asm__ __volatile__ ("lsl %[rv],%[rv],#16\n\t" \
-                        "tst %[rv],%[rv]\n\t" \
-                        "mrs %[nzcv],cpsr\n\t" \
-                        "bic %[nzcv],#0x30000000\n\t" \
-                        : [nzcv] "=r" (regflags.nzcv) \
-                        : [rv] "0" (v) \
-                        : "cc"); \
-	}while(0)
-
-#define optflag_testb(v) do {\
-  __asm__ __volatile__ ("lsl %[rv],%[rv],#24\n\t" \
-                        "tst %[rv],%[rv]\n\t" \
-                        "mrs %[nzcv],cpsr\n\t" \
-                        "bic %[nzcv],#0x30000000\n\t" \
-                        : [nzcv] "=r" (regflags.nzcv) \
-                        : [rv] "0" (v) \
-                        : "cc"); \
-	}while(0)
-
-#define optflag_addw(v, s, d) do { \
-  __asm__ __volatile__ ("lsl %[rd],%[rd],#16\n\t" \
-                        "adds %[rd],%[rd],%[rs],lsl #16\n\t" \
-                        "mrs %[nzcv],cpsr\n\t" \
-                        "lsr %[rv],%[rd],#16\n\t" \
-                        : [nzcv] "=r" (regflags.nzcv), [rv] "=r" (v) \
-                        : [rs] "ri" (s), [rd] "1" (d) \
-                        : "cc"); \
-    COPY_CARRY(); \
-    } while(0)
-
-#define optflag_addb(v, s, d) do { \
-  __asm__ __volatile__ ("lsl %[rd],%[rd],#24\n\t" \
-                        "adds %[rd],%[rd],%[rs],lsl #24\n\t" \
-                        "mrs %[nzcv],cpsr\n\t" \
-                        "lsr %[rv],%[rd],#24\n\t" \
-                        : [nzcv] "=r" (regflags.nzcv), [rv] "=r" (v) \
-                        : [rs] "ri" (s), [rd] "1" (d) \
-                        : "cc"); \
-    COPY_CARRY(); \
-    } while(0)
-
-#define optflag_subw(v, s, d) do { \
-  __asm__ __volatile__ ("lsl %[rd],%[rd],#16\n\t" \
-                        "subs %[rd],%[rd],%[rs],lsl #16\n\t" \
-                        "mrs %[nzcv],cpsr\n\t" \
-                        "eor %[nzcv],#0x20000000\n\t" \
-                        "lsr %[rv],%[rd],#16\n\t" \
-                        : [nzcv] "=r" (regflags.nzcv), [rv] "=r" (v) \
-                        : [rs] "ri" (s), [rd] "1" (d) \
-                        : "cc"); \
-    COPY_CARRY(); \
-    } while(0)
-
-#define optflag_subb(v, s, d) do { \
-  __asm__ __volatile__ ("lsl %[rd],%[rd],#24\n\t" \
-                        "subs %[rd],%[rd],%[rs],lsl #24\n\t" \
-                        "mrs %[nzcv],cpsr\n\t" \
-                        "eor %[nzcv],#0x20000000\n\t" \
-                        "lsr %[rv],%[rd],#24\n\t" \
-                        : [nzcv] "=r" (regflags.nzcv), [rv] "=r" (v) \
-                        : [rs] "ri" (s), [rd] "1" (d) \
-                        : "cc"); \
-    COPY_CARRY(); \
-    } while(0)
-
-#define optflag_cmpw(s, d) do { \
-  __asm__ __volatile__ ("lsl %[rd],%[rd],#16\n\t" \
-                        "cmp %[rd],%[rs],lsl #16\n\t" \
-                        "mrs %[nzcv],cpsr\n\t" \
-                        "eor %[nzcv],#0x20000000\n\t" \
-                        : [nzcv] "=r" (regflags.nzcv) \
-                        : [rs] "ri" (s), [rd] "0" (d) \
-                        : "cc"); \
-  } while(0)
-
-#define optflag_cmpb(s, d) do { \
-  __asm__ __volatile__ ("lsl %[rd],%[rd],#24\n\t" \
-                        "cmp %[rd],%[rs],lsl #24\n\t" \
-                        "mrs %[nzcv],cpsr\n\t" \
-                        "eor %[nzcv],#0x20000000\n\t" \
-                        : [nzcv] "=r" (regflags.nzcv) \
-                        : [rs] "ri" (s), [rd] "0" (d) \
-                        : "cc"); \
-  } while(0)
-
-#endif
 
 #else
 
@@ -826,5 +613,25 @@ static inline int cctrue(const int cc)
 }
 
 #endif /* OPTIMIZED_FLAGS */
+
+/* Portable combined CZNV updates (gencpu output): one store instead of four
+   read-modify-write flag updates. */
+#ifndef SET_CZNV_ADDL
+#ifdef FLAGBIT_C
+#define SET_CZNV4(c, z, n, v) SET_CZNV((((uae_u32)(c) & 1) << FLAGBIT_C) | (((uae_u32)(z) & 1) << FLAGBIT_Z) | \
+	(((uae_u32)(n) & 1) << FLAGBIT_N) | (((uae_u32)(v) & 1) << FLAGBIT_V))
+#else
+#define SET_CZNV4(c, z, n, v) do { SET_CFLG(c); SET_ZFLG(z); SET_NFLG(n); SET_VFLG(v); } while (0)
+#endif
+#define SET_CZNV_ADDB(c, z, n, v, s, d) SET_CZNV4(c, z, n, v)
+#define SET_CZNV_ADDW(c, z, n, v, s, d) SET_CZNV4(c, z, n, v)
+#define SET_CZNV_ADDL(c, z, n, v, s, d) SET_CZNV4(c, z, n, v)
+#define SET_CZNV_SUBB(c, z, n, v, s, d) SET_CZNV4(c, z, n, v)
+#define SET_CZNV_SUBW(c, z, n, v, s, d) SET_CZNV4(c, z, n, v)
+#define SET_CZNV_SUBL(c, z, n, v, s, d) SET_CZNV4(c, z, n, v)
+#define SET_CZNV_LOGICALB(v) SET_CZNV4(0, (v) == 0, (v) < 0, 0)
+#define SET_CZNV_LOGICALW(v) SET_CZNV4(0, (v) == 0, (v) < 0, 0)
+#define SET_CZNV_LOGICALL(v) SET_CZNV4(0, (v) == 0, (v) < 0, 0)
+#endif
 
 #endif /* M68K_FLAGS_H */

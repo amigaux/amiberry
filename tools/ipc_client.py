@@ -153,6 +153,9 @@ def print_help():
   RESUME                    - Resume emulation
   RESET [HARD|SOFT]         - Reset emulation (default: SOFT)
   FRAME_ADVANCE [n]         - Advance n frames (when paused, default: 1)
+  OPEN_SETTINGS             - Open the settings UI over a running emulation
+  CHOOSE_MEDIA <what>       - Ask the user for a file (DF0-DF3, LOADSTATE, SAVESTATE, CD);
+                              a system file dialog holds IPC until it is answered
 
 === Floppy Disk ===
   INSERTFLOPPY <path> <drv> - Insert floppy in drive (0-3)
@@ -224,7 +227,9 @@ def print_help():
   LIST_CONFIGS              - List available config files
 
 === Input ===
-  SEND_KEY <keycode> <state>- Send key (state: 0=release, 1=press)
+  SEND_JOYSTICK <port> <dirs> <buttons> - Full joystick state; see docs/ipc.md
+  SEND_KEY <keycode> <state>- Send key (state: 0=release, 1=press); Amiga keys
+                              (0x00-0x7F) need a running emulation to press
   SEND_MOUSE <dx> <dy> <btn>- Send mouse input (btn: bit0=L, bit1=R, bit2=M)
   SEND_MOUSE_ABS <x> <y> <btn>
                             - Send absolute window coordinates and buttons
@@ -232,6 +237,10 @@ def print_help():
   SET_MOUSE_SPEED <10-200>  - Set mouse sensitivity
   GET_MOUSE_SPEED           - Get current mouse speed
   TOGGLE_MOUSE_GRAB         - Toggle mouse capture
+
+=== Clipboard ===
+  SET_CLIPBOARD <base64>    - Put UTF-8 text (base64) on the guest clipboard
+  GET_CLIPBOARD_STATE       - ready=0|1 pending=0|1; see docs/ipc.md
 
 === Joystick/Gamepad ===
   GET_JOYPORT_MODE <port>   - Get port mode (port: 0-3)
@@ -267,6 +276,9 @@ def print_help():
   DEBUG_STEP_OVER           - Step over (skip subroutine calls)
   DEBUG_CONTINUE            - Continue execution until next breakpoint
   MONITOR <text>            - Run a GDB monitor command (see docs/gdb-debugging.md)
+  GDB_SERVER_STATUS         - GDB server state: enabled, port, listening, connected
+  GDB_SERVER_ENABLE [port]  - Turn the GDB server on, optionally on another port
+  GDB_SERVER_DISABLE        - Turn the GDB server off and drop its client
   GET_CPU_REGS              - Get all CPU register values
   GET_CUSTOM_REGS           - Get Amiga custom chip register values
   DISASSEMBLE <addr> [n]    - Disassemble n instructions at address

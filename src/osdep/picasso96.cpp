@@ -1225,6 +1225,13 @@ bool p96_is_zero_copy_surface(int monid, const void* pixels)
 	return rtg_vram && pixels == rtg_vram;
 }
 
+// The feature overlay (PIP) is composited into the copied frame by
+// picasso_flushoverlay(), which a zero-copy surface never receives.
+bool p96_overlay_active()
+{
+	return overlay_vram && overlay_active;
+}
+
 // True if ptr lies inside any RTG board's VRAM, using the same natmem mapping as
 // p96_get_render_buffer_pointer(). A zero-copy surface wraps VRAM at whatever
 // XYOffset was current when it was created, so a range test still catches it
@@ -2128,18 +2135,17 @@ static void do_blitrect_frame_buffer (struct RenderInfo *ri, struct
 			if (ri->BytesPerRow == dstri->BytesPerRow && total_width == ri->BytesPerRow) {
 				// write_log("Optimized BlitRect: w=%d, h=%d, bpr=%d\n", width, height, ri->BytesPerRow);
 				memmove(dst, src, total_width * height);
-			} else if (ri->Memory == dstri->Memory && dsty == srcy) {
-				// write_log("BlitRect Fallback 1: w=%d, h=%d, bpr=%d vs tot=%d\n", width, height, ri->BytesPerRow, total_width);
+			} else if (dst <= src) {
+				// Pitches are equal when the rectangles overlap (the caller
+				// copies the source otherwise), so the address order decides
+				// the direction, whichever RenderInfo each one came from.
 				for (int i = 0; i < height; i++, src += ri->BytesPerRow, dst += dstri->BytesPerRow)
 					memmove (dst, src, total_width);
-			} else if (dsty < srcy) {
-				for (int i = 0; i < height; i++, src += ri->BytesPerRow, dst += dstri->BytesPerRow)
-					memcpy (dst, src, total_width);
 			} else {
 				src += (height - 1) * ri->BytesPerRow;
 				dst += (height - 1) * dstri->BytesPerRow;
 				for (int i = 0; i < height; i++, src -= ri->BytesPerRow, dst -= dstri->BytesPerRow)
-					memcpy (dst, src, total_width);
+					memmove (dst, src, total_width);
 			}
 
 		} else {
@@ -2333,16 +2339,72 @@ static uae_u32 REGPARAM2 picasso_SetSpriteColor (TrapContext *ctx)
 }
 
 #ifdef AMIBERRY
-static void putmousepixel(const SDL_Surface* cursor_surface, const int x, const int y, const int c, const uae_u32 *ct)
+// pixel_at(x, y) returns source pixel (x, y) as RGBA32, 0 where transparent.
+template <typename PixelAt>
+static SDL_Surface* create_host_cursor_surface(const int src_w, const int src_h,
+	const int dst_w, const int dst_h, const PixelAt& pixel_at)
 {
-	const auto* fmt = SDL_GetPixelFormatDetails(cursor_surface->format);
-	const int bpp = fmt ? fmt->bytes_per_pixel : 4;
-	auto* const target_pixel = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(cursor_surface->pixels) + y * cursor_surface->pitch + x * bpp);
-	if (c == 0) {
-		*target_pixel = 0;
-	} else {
-		*target_pixel = amiberry_cursor_rgba32_from_rgb24(ct[c]);
+	SDL_Surface* surface = SDL_CreateSurface(dst_w, dst_h, SDL_PIXELFORMAT_RGBA32);
+	if (!surface) {
+		return nullptr;
 	}
+	for (int y = 0; y < dst_h; y++) {
+		auto* const row = reinterpret_cast<uint32_t*>(
+			static_cast<uint8_t*>(surface->pixels) + y * surface->pitch);
+		const int src_y = amiberry_cursor_scaled_source_index(y, dst_h, src_h);
+		for (int x = 0; x < dst_w; x++) {
+			row[x] = pixel_at(amiberry_cursor_scaled_source_index(x, dst_w, src_w), src_y);
+		}
+	}
+	return surface;
+}
+
+// Host cursor units per decoded cursor pixel, so the host cursor is as large
+// as the pointer the Amiga display would show.
+static void host_cursor_display_scale(const int monid, const bool native,
+	float* scale_x, float* scale_y, float* pixel_density)
+{
+	if (getgfxwindowscale(monid, scale_x, scale_y) && native) {
+		// Decoded native cursors use mousehack units, hires pixels and
+		// interlaced lines, while the scale is per native buffer pixel.
+		*scale_x *= static_cast<float>(1 << currprefs.gfx_resolution) / 2.0f;
+		*scale_y *= static_cast<float>(1 << coord_native_line_shift()) / 2.0f;
+	}
+	SDL_Window* window = AMonitors[monid].amiga_window;
+	*pixel_density = window ? SDL_GetWindowPixelDensity(window) : 1.0f;
+}
+
+template <typename PixelAt>
+static SDL_Cursor* create_host_cursor(const int src_w, const int src_h,
+	const AmiberryCursorHostImage& layout, const PixelAt& pixel_at)
+{
+	SDL_Surface* surface = create_host_cursor_surface(src_w, src_h,
+		layout.width, layout.height, pixel_at);
+	if (!surface) {
+		return nullptr;
+	}
+	if (layout.pixel_width != layout.width || layout.pixel_height != layout.height) {
+		// HiDPI windows pick this copy instead of upscaling the cursor units.
+		SDL_Surface* hidpi = create_host_cursor_surface(src_w, src_h,
+			layout.pixel_width, layout.pixel_height, pixel_at);
+		if (hidpi) {
+			SDL_AddSurfaceAlternateImage(surface, hidpi);
+			SDL_DestroySurface(hidpi);
+		}
+	}
+	SDL_Cursor* cursor = SDL_CreateColorCursor(surface, layout.hot_x, layout.hot_y);
+	SDL_DestroySurface(surface);
+	return cursor;
+}
+
+// Pen image: pen 0 is transparent, pens 1-3 take their colour from ct.
+static SDL_Cursor* create_host_cursor(const uae_u8* image, const int pitch,
+	const int src_w, const int src_h, const uae_u32* ct, const AmiberryCursorHostImage& layout)
+{
+	return create_host_cursor(src_w, src_h, layout, [=](const int x, const int y) {
+		const int c = image[y * pitch + x];
+		return c ? amiberry_cursor_rgba32_from_rgb24(ct[c]) : 0u;
+	});
 }
 #else
 static void putwinmousepixel(HDC andDC, HDC xorDC, int x, int y, int c, uae_u32 *ct)
@@ -2367,6 +2429,9 @@ static int tmp_sprite_hotspot_x, tmp_sprite_hotspot_y;
 static int tmp_sprite_residual_x, tmp_sprite_residual_y;
 static int tmp_sprite_chipset = -1;
 static int tmp_sprite_monid = -1;
+static AmiberryCursorHostImage tmp_sprite_layout;
+// Last image picasso_update_external_host_cursor() built p96_cursor from.
+static uae_u32 tmp_external_cursor_data[CURSORMAXWIDTH * CURSORMAXHEIGHT];
 #endif
 
 extern uaecptr sprite_0;
@@ -2380,7 +2445,8 @@ extern uae_u32 sprite_0_colors[4];
 static int createwindowscursor(int monid, int set, int chipset)
 {
 #ifdef AMIBERRY
-	SDL_Surface* cursor_surface = nullptr;
+	float scale_x = 1.0f, scale_y = 1.0f, pixel_density = 1.0f;
+	AmiberryCursorHostImage layout{};
 	int ret = 0;
 	bool isdata = false;
 	SDL_Cursor* old_cursor = p96_cursor;
@@ -2409,6 +2475,7 @@ static int createwindowscursor(int monid, int set, int chipset)
 		isfullscreen() == 0)) {
 		goto exit;
 	}
+	host_cursor_display_scale(monid, chipset != 0, &scale_x, &scale_y, &pixel_density);
 
 	if (chipset) {
 		reset_p96_cursor_hotspot_tracker();
@@ -2536,8 +2603,11 @@ static int createwindowscursor(int monid, int set, int chipset)
 				residual_y = 0;
 			}
 
+			layout = amiberry_cursor_host_image(w, h, hotspot_x, hotspot_y,
+				scale_x, scale_y, pixel_density);
 			const bool cursor_update_needed = !cursor_cache_matches
-				|| hotspot_x != tmp_sprite_hotspot_x || hotspot_y != tmp_sprite_hotspot_y;
+				|| hotspot_x != tmp_sprite_hotspot_x || hotspot_y != tmp_sprite_hotspot_y
+				|| !amiberry_cursor_host_image_equal(layout, tmp_sprite_layout);
 			if (amiberry_input_cursor_hotspot_should_defer_swap(cursor_update_needed,
 				old_cursor && tmp_sprite_chipset == 0, hotspot_tracker)) {
 				SDL_SetCursor(old_cursor);
@@ -2550,7 +2620,9 @@ static int createwindowscursor(int monid, int set, int chipset)
 		}
 	}
 
-	if (cursor_cache_matches && hotspot_x == tmp_sprite_hotspot_x && hotspot_y == tmp_sprite_hotspot_y) {
+	layout = amiberry_cursor_host_image(w, h, hotspot_x, hotspot_y, scale_x, scale_y, pixel_density);
+	if (cursor_cache_matches && hotspot_x == tmp_sprite_hotspot_x && hotspot_y == tmp_sprite_hotspot_y
+		&& amiberry_cursor_host_image_equal(layout, tmp_sprite_layout)) {
 		if (SDL_GetCursor() == p96_cursor) {
 			SDL_ShowCursor();
 			tmp_sprite_residual_x = residual_x;
@@ -2563,34 +2635,22 @@ static int createwindowscursor(int monid, int set, int chipset)
 
 	p96_cursor = nullptr;
 
-	write_log(_T("p96_cursor: %dx%d\n"), w, h);
+	write_log(_T("p96_cursor: %dx%d -> %dx%d\n"), w, h, layout.width, layout.height);
 
 	tmp_sprite_w = tmp_sprite_h = 0;
 	tmp_sprite_hotspot_x = tmp_sprite_hotspot_y = 0;
 	tmp_sprite_residual_x = tmp_sprite_residual_y = 0;
 	tmp_sprite_chipset = -1;
 	tmp_sprite_monid = -1;
+	tmp_sprite_layout = {};
 
-	cursor_surface = SDL_CreateSurface(w, h, SDL_PIXELFORMAT_RGBA32);
-	if (!cursor_surface)
-		goto end;
-
-	isdata = false;
-	for (int y = 0; y < h; y++) {
-		uae_u8* s = image + y * w;
-		for (int x = 0; x < w; x++) {
-			int c = *s++;
-			putmousepixel(cursor_surface, x, y, c, ct);
-			if (c > 0) {
-				isdata = true;
-			}
-		}
-	}
+	isdata = std::any_of(image, image + datasize, [](const uae_u8 c) { return c != 0; });
 	ret = 1;
-
-end:
 	if (isdata) {
-		p96_cursor = SDL_CreateColorCursor(cursor_surface, hotspot_x, hotspot_y);
+		p96_cursor = create_host_cursor(image, w, w, h, ct, layout);
+		ret = p96_cursor != nullptr;
+	}
+	if (p96_cursor) {
 		tmp_sprite_w = w;
 		tmp_sprite_h = h;
 		tmp_sprite_hotspot_x = hotspot_x;
@@ -2599,14 +2659,9 @@ end:
 		tmp_sprite_residual_y = residual_y;
 		tmp_sprite_chipset = chipset;
 		tmp_sprite_monid = monid;
+		tmp_sprite_layout = layout;
 		memcpy(tmp_sprite_data, image, datasize);
 		memcpy(tmp_sprite_colors, ct, sizeof(uae_u32) * 4);
-	}
-
-	if (cursor_surface != nullptr)
-	{
-		SDL_DestroySurface(cursor_surface);
-		cursor_surface = nullptr;
 	}
 
 	if (p96_cursor) {
@@ -2811,11 +2866,10 @@ exit:
 }
 
 #ifdef AMIBERRY
-void picasso_update_external_host_cursor(const int monid, const uae_u8* image, const int image_pitch,
-	const int width, const int height, const uae_u32* colors,
-	int hotspot_x, int hotspot_y)
+void picasso_update_external_host_cursor(const int monid, const uae_u32* image, const int image_pitch,
+	const int width, const int height, int hotspot_x, int hotspot_y)
 {
-	if (!picasso_uses_host_cursor(monid) || !image || !colors
+	if (!picasso_uses_host_cursor(monid) || !image
 		|| width <= 0 || height <= 0 || image_pitch < width
 		|| width > CURSORMAXWIDTH || height > CURSORMAXHEIGHT) {
 		picasso_clear_external_host_cursor(monid);
@@ -2824,13 +2878,18 @@ void picasso_update_external_host_cursor(const int monid, const uae_u8* image, c
 
 	hotspot_x = std::clamp(hotspot_x, 0, width - 1);
 	hotspot_y = std::clamp(hotspot_y, 0, height - 1);
+	float scale_x = 1.0f, scale_y = 1.0f, pixel_density = 1.0f;
+	host_cursor_display_scale(monid, false, &scale_x, &scale_y, &pixel_density);
+	const AmiberryCursorHostImage layout = amiberry_cursor_host_image(width, height,
+		hotspot_x, hotspot_y, scale_x, scale_y, pixel_density);
 	bool same_image = p96_cursor && tmp_sprite_chipset == 2
 		&& tmp_sprite_monid == monid
 		&& tmp_sprite_w == width && tmp_sprite_h == height
 		&& tmp_sprite_hotspot_x == hotspot_x && tmp_sprite_hotspot_y == hotspot_y
-		&& !memcmp(tmp_sprite_colors, colors, sizeof(uae_u32) * 4);
+		&& amiberry_cursor_host_image_equal(layout, tmp_sprite_layout);
 	for (int y = 0; same_image && y < height; ++y) {
-		same_image = !memcmp(tmp_sprite_data + y * width, image + y * image_pitch, width);
+		same_image = !memcmp(tmp_external_cursor_data + y * width, image + y * image_pitch,
+			width * sizeof(uae_u32));
 	}
 	if (same_image) {
 		if (SDL_GetCursor() != p96_cursor) {
@@ -2842,24 +2901,18 @@ void picasso_update_external_host_cursor(const int monid, const uae_u8* image, c
 		return;
 	}
 
-	SDL_Surface* cursor_surface = SDL_CreateSurface(width, height, SDL_PIXELFORMAT_RGBA32);
-	if (!cursor_surface) {
-		return;
-	}
-
 	bool has_visible_pixel = false;
-	for (int y = 0; y < height; ++y) {
-		for (int x = 0; x < width; ++x) {
-			const int color = image[y * image_pitch + x];
-			putmousepixel(cursor_surface, x, y, color, colors);
-			has_visible_pixel |= color != 0;
-		}
+	for (int y = 0; y < height && !has_visible_pixel; ++y) {
+		const uae_u32* row = image + y * image_pitch;
+		has_visible_pixel = std::any_of(row, row + width, [](const uae_u32 c) { return (c >> 24) != 0; });
 	}
 
 	SDL_Cursor* new_cursor = has_visible_pixel
-		? SDL_CreateColorCursor(cursor_surface, hotspot_x, hotspot_y)
+		? create_host_cursor(width, height, layout, [=](const int x, const int y) {
+			const uae_u32 c = image[y * image_pitch + x];
+			return (c >> 24) ? amiberry_cursor_rgba32_from_rgb24(c & 0x00ffffff) : 0u;
+		})
 		: nullptr;
-	SDL_DestroySurface(cursor_surface);
 	if (!new_cursor) {
 		picasso_clear_external_host_cursor(monid);
 		return;
@@ -2875,10 +2928,11 @@ void picasso_update_external_host_cursor(const int monid, const uae_u8* image, c
 	tmp_sprite_residual_y = 0;
 	tmp_sprite_chipset = 2;
 	tmp_sprite_monid = monid;
+	tmp_sprite_layout = layout;
 	for (int y = 0; y < height; ++y) {
-		memcpy(tmp_sprite_data + y * width, image + y * image_pitch, width);
+		memcpy(tmp_external_cursor_data + y * width, image + y * image_pitch,
+			width * sizeof(uae_u32));
 	}
-	memcpy(tmp_sprite_colors, colors, sizeof(uae_u32) * 4);
 
 	SDL_SetCursor(p96_cursor);
 	SDL_ShowCursor();
@@ -2901,6 +2955,7 @@ void picasso_clear_external_host_cursor(const int monid)
 		tmp_sprite_residual_y = 0;
 		tmp_sprite_chipset = -1;
 		tmp_sprite_monid = -1;
+		tmp_sprite_layout = {};
 	}
 }
 #endif
@@ -2978,9 +3033,11 @@ static uae_u32 setspriteimage(TrapContext *ctx, uaecptr bi)
 		goto end;
 	}
 
-	cursordata = xmalloc (uae_u8, w * h);
+	// Build the full image, then keep what fits the cursor surface.
+	uae_u8 *image = xmalloc(uae_u8, w * h);
+	cursordata = nullptr;
 	for (y = 0, yy = 0; y < h; y++, yy++) {
-		uae_u8 *p = cursordata + w * y;
+		uae_u8 *p = image + w * y;
 		const uae_u8 *pprev = p;
 		const uaecptr img = iptr + 4 * hiressprite + yy * 4 * hiressprite;
 		x = 0;
@@ -3001,7 +3058,8 @@ static uae_u32 setspriteimage(TrapContext *ctx, uaecptr bi)
 				}
 			}
 		}
-		if (doubledsprite && y < h) {
+		// With an odd height the last row has no copy.
+		if (doubledsprite && y + 1 < h) {
 			y++;
 			memcpy(p, pprev, w);
 		}
@@ -3013,6 +3071,14 @@ static uae_u32 setspriteimage(TrapContext *ctx, uaecptr bi)
 	cursorheight = h;
 	if (cursorheight > CURSORMAXHEIGHT)
 		cursorheight = CURSORMAXHEIGHT;
+	// Readers walk rows of cursorwidth bytes, so store with that stride.
+	cursordata = xcalloc(uae_u8, cursorwidth * cursorheight);
+	if (cursordata) {
+		for (y = 0; y < cursorheight; y++) {
+			memcpy(cursordata + cursorwidth * y, image + w * y, cursorwidth);
+		}
+	}
+	xfree(image);
 
 	createwindowscursor(currprefs.rtgboards[0].monitor_id, 1, 0);
 
@@ -4338,8 +4404,20 @@ static uae_u32 REGPARAM2 picasso_SetPanning (TrapContext *ctx)
 		oldscr = start_of_screen;
 	}
 
-	bme_width = trap_get_word(ctx, bmeptr + PSSO_BitMapExtra_Width);
-	bme_height = trap_get_word(ctx, bmeptr + PSSO_BitMapExtra_Height);
+	// Without a BitMapExtra the visible size is all there is.
+	if (bmeptr) {
+		bme_width = trap_get_word(ctx, bmeptr + PSSO_BitMapExtra_Width);
+		bme_height = trap_get_word(ctx, bmeptr + PSSO_BitMapExtra_Height);
+	} else {
+		bme_width = Width;
+		bme_height = state->Height;
+	}
+	if (!bme_width) {
+		bme_width = state->Width;
+	}
+	if (!bme_height) {
+		bme_height = state->Height;
+	}
 	rgbf = state->RGBFormat;
 
 	state->Address = start_of_screen; /* Amiga-side address */
@@ -4390,16 +4468,42 @@ static uae_u32 REGPARAM2 picasso_SetSplitPosition(TrapContext *ctx)
 
 	auto pos = static_cast<uae_s16>(trap_get_dreg(ctx, 0));
 	trap_put_word(ctx, bi + PSSO_BoardInfo_YSplit, pos);
+	vidinfo->setsplitposition_called = 1;
 	pos--;
 	if (pos != vidinfo->splitypos) {
 		vidinfo->splitypos = pos;
 		vidinfo->full_refresh = 1;
+#ifdef AMIBERRY
+		// A split screen cannot be shown by a zero-copy surface, which is
+		// the board memory itself; rebind the host surface.
+		if (p96_is_zero_copy_enabled(monid)) {
+			adisplays[monid].picasso_zero_copy_update_needed = true;
+		}
+#endif
 	}
 	unlockrtg();
 	return 1;
 }
 
-#ifdef CPU_64_BIT
+// SetSplitPosition stores the split in BoardInfo, so this is the value
+// P96 expects to be shown. Used when the display is reopened and after
+// a state restore, both of which would otherwise drop the split. P96
+// versions without screen dragging never call SetSplitPosition() and leave
+// BoardInfo YSplit undefined, so it is only valid once the call happened.
+int picasso_get_splitypos(int monid)
+{
+	if (monid != currprefs.rtgboards[0].monitor_id || !boardinfo) {
+		return -1;
+	}
+	if (!picasso_vidinfo[monid].setsplitposition_called) {
+		return -1;
+	}
+	if (!trap_valid_address(nullptr, boardinfo + PSSO_BoardInfo_YSplit, 2)) {
+		return -1;
+	}
+	return static_cast<uae_s16>(trap_get_word(nullptr, boardinfo + PSSO_BoardInfo_YSplit)) - 1;
+}
+
 static void do_xor8(uae_u8 *p, int w, uae_u32 v)
 {
 	while (ALIGN_POINTER_TO32(p) != 7 && w) {
@@ -4421,28 +4525,6 @@ static void do_xor8(uae_u8 *p, int w, uae_u32 v)
 		w--;
 	}
 }
-#else
-static void do_xor8(uae_u8 *p, int w, uae_u32 v)
-{
-	while (ALIGN_POINTER_TO32(p) != 3 && w) {
-		*p ^= v;
-		p++;
-		w--;
-	}
-	while (w >= 2 * 4) {
-		*((uae_u32*)p) ^= v;
-		p += 4;
-		*((uae_u32*)p) ^= v;
-		p += 4;
-		w -= 2 * 4;
-	}
-	while (w) {
-		*p ^= v;
-		p++;
-		w--;
-	}
-}
-#endif
 /*
 * InvertRect:
 *
@@ -4480,7 +4562,7 @@ static uae_u32 REGPARAM2 picasso_InvertRect (TrapContext *ctx)
 
 	if (CopyRenderInfoStructureA2U(ctx, renderinfo, &ri)) {
 		P96TRACE((_T("InvertRect %dbpp 0x%02x\n"), Bpp, mask));
-		if (!validatecoords(ctx, &ri, ri.RGBFormat, &X, &Y, &Width, &Height))
+		if (!validatecoords(ctx, &ri, RGBFmt, &X, &Y, &Width, &Height))
 			return 1;
 #ifdef AMIBERRY
 		mark_dirty(rtg_index, ri.Memory + Y * ri.BytesPerRow + X * Bpp, Height * ri.BytesPerRow);
@@ -4616,8 +4698,8 @@ static int BlitRectHelper(TrapContext *ctx)
 {
 	struct RenderInfo *ri = blitrectdata.ri;
 	struct RenderInfo *dstri = blitrectdata.dstri;
-	const uae_u32 srcx = blitrectdata.srcx;
-	const uae_u32 srcy = blitrectdata.srcy;
+	uae_u32 srcx = blitrectdata.srcx;
+	uae_u32 srcy = blitrectdata.srcy;
 	const uae_u32 dstx = blitrectdata.dstx;
 	const uae_u32 dsty = blitrectdata.dsty;
 	uae_u32 width = blitrectdata.width;
@@ -4630,7 +4712,8 @@ static int BlitRectHelper(TrapContext *ctx)
 
 	if (!validatecoords(ctx, ri, RGBFmt, &srcx, &srcy, &width, &height))
 		return 1;
-	if (!validatecoords(ctx, dstri, RGBFmt, &dstx, &dsty, &width, &height))
+	// Without a destination RenderInfo the blit writes into the source.
+	if (!validatecoords(ctx, dstri ? dstri : ri, RGBFmt, &dstx, &dsty, &width, &height))
 		return 1;
 
 	uae_u8 Bpp = GetBytesPerPixel(RGBFmt);
@@ -4643,7 +4726,7 @@ static int BlitRectHelper(TrapContext *ctx)
 	* If we have a destination RenderInfo, then we've been called from picasso_BlitRectNoMaskComplete()
 	* and we need to put the results on the screen from the frame-buffer.
 	*/
-	if (dstri == nullptr || dstri->Memory == ri->Memory) {
+	if (dstri == nullptr || (dstri->Memory == ri->Memory && dstri->BytesPerRow == ri->BytesPerRow)) {
 		dstri = ri;
 	}
 	/* Do our virtual frame-buffer memory first */
@@ -4658,11 +4741,44 @@ static int BlitRectHelper(TrapContext *ctx)
 		}
 	}
 #endif
+
+	// The blitters pick one traversal direction from the source pitch,
+	// which cannot protect overlapping rectangles with different pitches.
+	// Copy the source first in that case. A swap also writes its source,
+	// so leave that layout to the software fallback.
+	struct RenderInfo snapri;
+	uae_u8 *snapshot = nullptr;
+	if (dstri != ri && dstri->BytesPerRow != ri->BytesPerRow) {
+		uae_u32 rowbytes = width * Bpp;
+		uae_u8 *s0 = ri->Memory + srcx * Bpp + srcy * ri->BytesPerRow;
+		uae_u8 *d0 = dstri->Memory + dstx * Bpp + dsty * dstri->BytesPerRow;
+		uae_u8 *s1 = s0 + (height - 1) * ri->BytesPerRow + rowbytes;
+		uae_u8 *d1 = d0 + (height - 1) * dstri->BytesPerRow + rowbytes;
+		if (s0 < d1 && d0 < s1) {
+			if (opcode == BLIT_SWAP) {
+				return 0;
+			}
+			snapshot = xmalloc(uae_u8, rowbytes * height);
+			if (!snapshot) {
+				return 0;
+			}
+			for (uae_u32 y = 0; y < height; y++) {
+				memcpy(snapshot + y * rowbytes, s0 + y * ri->BytesPerRow, rowbytes);
+			}
+			snapri = *ri;
+			snapri.Memory = snapshot;
+			snapri.BytesPerRow = static_cast<uae_s16>(rowbytes);
+			ri = &snapri;
+			srcx = 0;
+			srcy = 0;
+		}
+	}
 	if (transparent) {
 		do_blitrect_frame_buffer_transparent(ri, dstri, srcx, srcy, dstx, dsty, width, height, mask, transparentcolor, RGBFmt, opcode);
 	} else {
 		do_blitrect_frame_buffer(ri, dstri, srcx, srcy, dstx, dsty, width, height, mask, RGBFmt, opcode);
 	}
+	xfree(snapshot);
 	return 1;
 }
 
@@ -4672,11 +4788,16 @@ static int BlitRect(TrapContext *ctx, uaecptr ri, uaecptr dstri,
 	bool transparent, uae_u32 transparentcolor,
 	uae_u8 RGBFmt, BLIT_OPCODE opcode)
 {
-	/* Set up the params */
-	CopyRenderInfoStructureA2U(ctx, ri, &blitrectdata.ri_struct);
+	/* Set up the params. Without a valid RenderInfo, leave the blit to
+	 * the software fallback rather than using the previous call's. */
+	if (!CopyRenderInfoStructureA2U(ctx, ri, &blitrectdata.ri_struct)) {
+		return 0;
+	}
 	blitrectdata.ri = &blitrectdata.ri_struct;
 	if(dstri) {
-		CopyRenderInfoStructureA2U(ctx, dstri, &blitrectdata.dstri_struct);
+		if (!CopyRenderInfoStructureA2U(ctx, dstri, &blitrectdata.dstri_struct)) {
+			return 0;
+		}
 		blitrectdata.dstri = &blitrectdata.dstri_struct;
 	} else {
 		blitrectdata.dstri = nullptr;
@@ -4969,8 +5090,16 @@ static uae_u32 REGPARAM2 picasso_BlitPattern(TrapContext *ctx)
 									break;
 								case 3:
 									{
-										auto *addr = reinterpret_cast<uae_u32*>(uae_mem2 + bits * 3);
-										*addr ^= rgbmask;
+										uae_u8 *addr = uae_mem2 + bits * 3;
+										if (cols + bits < W - 1) {
+											*reinterpret_cast<uae_u32*>(addr) ^= rgbmask;
+										} else {
+											// The fourth byte of a long is past
+											// the end of the row.
+											addr[0] ^= 0xff;
+											addr[1] ^= 0xff;
+											addr[2] ^= 0xff;
+										}
 									}
 									break;
 								case 4:
@@ -5070,20 +5199,31 @@ static uae_u32 REGPARAM2 picasso_BlitTemplate(TrapContext *ctx)
 		bgpen = tmp.BgPen;
 		endianswap (&bgpen, Bpp);
 
+		// One bit per pixel: each row uses the bytes from XOffset / 8 that
+		// cover XOffset % 8 + W bits.
+		if (!W || !H || tmp.BytesPerRow < 0) {
+			return 1;
+		}
+		const int tmpl_offset = tmp.XOffset / 8;
+		const int tmpl_rowbytes = (bitoffset + W + 7) / 8;
+		const int tmpl_size = tmpl_offset + (H - 1) * tmp.BytesPerRow + tmpl_rowbytes;
 		uae_u8 *tmpl_buffer = nullptr;
 		if (indirect) {
-			const int tmpl_offset = tmp.XOffset / 8;
-			const int tmpl_size = tmpl_offset + H * tmp.BytesPerRow;
 			tmpl_buffer = xcalloc(uae_u8, tmpl_size + 1);
 			trap_get_bytes(ctx, tmpl_buffer, tmp.AMemory, tmpl_size);
 			tmpl_base = tmpl_buffer + tmpl_offset;
 		} else {
-			tmpl_base = tmp.Memory + tmp.XOffset / 8;
+			if (!trap_valid_address(ctx, tmp.AMemory, tmpl_size)) {
+				write_log(_T("ERROR - Invalid Template memory region %08x (%d bytes)\n"), tmp.AMemory, tmpl_size);
+				return 0;
+			}
+			tmpl_base = tmp.Memory + tmpl_offset;
 		}
 
 		for (int rows = 0; rows < H; rows++, uae_mem += ri.BytesPerRow, tmpl_base += tmp.BytesPerRow) {
 			uae_u8 *uae_mem2 = uae_mem;
 			const uae_u8 *tmpl_mem = tmpl_base;
+			int tmpl_index = 0;
 			unsigned int data;
 
 			data = *tmpl_mem;
@@ -5095,7 +5235,11 @@ static uae_u32 REGPARAM2 picasso_BlitTemplate(TrapContext *ctx)
 				max = std::min(max, 8);
 
 				data <<= 8;
-				data |= *++tmpl_mem;
+				// The last byte of a row is not needed when the remaining
+				// bits fit in the previous one.
+				if (++tmpl_index < tmpl_rowbytes) {
+					data |= tmpl_mem[tmpl_index];
+				}
 
 				byte = data >> (8 - bitoffset);
 				byte ^= inversion;
@@ -5143,8 +5287,16 @@ static uae_u32 REGPARAM2 picasso_BlitTemplate(TrapContext *ctx)
 									break;
 								case 3:
 									{
-										const auto addr = reinterpret_cast<uae_u32*>(uae_mem2 + bits * 3);
-										*addr ^= rgbmask;
+										uae_u8 *addr = uae_mem2 + bits * 3;
+										if (cols + bits < W - 1) {
+											*reinterpret_cast<uae_u32*>(addr) ^= rgbmask;
+										} else {
+											// The fourth byte of a long is past
+											// the end of the row.
+											addr[0] ^= 0xff;
+											addr[1] ^= 0xff;
+											addr[2] ^= 0xff;
+										}
 									}
 									break;
 								case 4:
@@ -5441,7 +5593,7 @@ static uae_u32 getcim(uae_u8 v, int bpp, int *maxcp, uaecptr acim, uae_u32 *cim,
 		else if (vc < 15)
 			vc = 15;
 		else if (vc < 31)
-			vc = 32;
+			vc = 31;
 		else if (vc < 63)
 			vc = 63;
 		else
@@ -5481,7 +5633,7 @@ static uae_u32 REGPARAM2 picasso_BlitPlanar2Chunky (TrapContext *ctx)
 	const uae_u32 srcy = static_cast<uae_u16>(trap_get_dreg(ctx, 1));
 	const uae_u32 dstx = static_cast<uae_u16>(trap_get_dreg(ctx, 2));
 	const uae_u32 dsty = static_cast<uae_u16>(trap_get_dreg(ctx, 3));
-	const uae_u32 width = static_cast<uae_u16>(trap_get_dreg(ctx, 4));
+	uae_u32 width = static_cast<uae_u16>(trap_get_dreg(ctx, 4));
 	const uae_u32 height = static_cast<uae_u16>(trap_get_dreg(ctx, 5));
 	const uae_u8 minterm = static_cast<uae_u8>(trap_get_dreg(ctx, 6)) & 0xFF;
 	const uae_u8 mask = static_cast<uae_u8>(trap_get_dreg(ctx, 7)) & 0xFF;
@@ -5493,6 +5645,9 @@ static uae_u32 REGPARAM2 picasso_BlitPlanar2Chunky (TrapContext *ctx)
 		return 0;
 
 	if (CopyRenderInfoStructureA2U(ctx, ri, &local_ri) && CopyBitMapStructureA2U(ctx, bm, &local_bm)) {
+		if (!validatecoords(ctx, &local_ri, local_ri.RGBFormat, &dstx, &dsty, &width, &height)) {
+			return 1;
+		}
 		P96TRACE((_T("BlitPlanar2Chunky(%d, %d, %d, %d, %d, %d) Minterm 0x%x, Mask 0x%x, Depth %d\n"),
 			srcx, srcy, dstx, dsty, width, height, minterm, mask, local_bm.Depth));
 		P96TRACE((_T("P2C - BitMap has %d BPR, %d rows\n"), local_bm.BytesPerRow, local_bm.Rows));
@@ -5743,7 +5898,7 @@ static uae_u32 REGPARAM2 picasso_BlitPlanar2Direct(TrapContext *ctx)
 	const uae_u32 srcy = static_cast<uae_u16>(trap_get_dreg(ctx, 1));
 	const uae_u32 dstx = static_cast<uae_u16>(trap_get_dreg(ctx, 2));
 	const uae_u32 dsty = static_cast<uae_u16>(trap_get_dreg(ctx, 3));
-	const uae_u32 width = static_cast<uae_u16>(trap_get_dreg(ctx, 4));
+	uae_u32 width = static_cast<uae_u16>(trap_get_dreg(ctx, 4));
 	const uae_u32 height = static_cast<uae_u16>(trap_get_dreg(ctx, 5));
 	const auto minterm = static_cast<uae_u8>(trap_get_dreg(ctx, 6));
 	const auto Mask = static_cast<uae_u8>(trap_get_dreg(ctx, 7));
@@ -5755,6 +5910,9 @@ static uae_u32 REGPARAM2 picasso_BlitPlanar2Direct(TrapContext *ctx)
 		return 0;
 
 	if (CopyRenderInfoStructureA2U(ctx, ri, &local_ri) && CopyBitMapStructureA2U(ctx, bm, &local_bm)) {
+		if (!validatecoords(ctx, &local_ri, local_ri.RGBFormat, &dstx, &dsty, &width, &height)) {
+			return 1;
+		}
 		P96TRACE((_T("BlitPlanar2Direct(%d, %d, %d, %d, %d, %d) Minterm 0x%x, Mask 0x%x, Depth %d\n"),
 			srcx, srcy, dstx, dsty, width, height, minterm, Mask, local_bm.Depth));
 		PlanarToDirect(ctx, &local_ri, &local_bm, srcx, srcy, dstx, dsty, width, height, minterm, Mask, cim);
@@ -5803,7 +5961,9 @@ static void copyrow(int monid, uae_u8 *src, uae_u8 *dst, int x, int y, int width
 	int convert_mode = convert_modep[0];
 
 	if (y >= vidinfo->splitypos && vidinfo->splitypos >= 0) {
-		src = gfxmem_banks[monid]->start + natmem_offset;
+		// The split screen is a uaegfx feature and uaegfx is board 0,
+		// whichever monitor it is shown on.
+		src = gfxmem_banks[0]->start + natmem_offset;
 		if (state->dualclut) {
 			clut += 256;
 		}
@@ -5846,6 +6006,11 @@ static void copyrow(int monid, uae_u8 *src, uae_u8 *dst, int x, int y, int width
 		case RGBFB_A8R8G8B8_32:
 #else
 		case RGBFB_R8G8B8A8_32:
+			// Direct copy only when the host surface has the same byte order.
+			// libretro's XRGB8888 frame is B8G8R8A8, so convert it below.
+			if (vidinfo->host_mode != RGBFB_R8G8B8A8)
+				break;
+			[[fallthrough]];
 #endif
 		case RGBFB_R5G6B5PC_16:
 		memcpy(dst2 + dx * dstpix, src2 + x * srcpix, width * dstpix);
@@ -6348,26 +6513,79 @@ void fb_copyrow(int monid, uae_u8 *src, uae_u8 *dst, int x, int y, int width, in
 		vidinfo->picasso_convert, p96_rgbx16);
 }
 
-static void copyallinvert(int monid, uae_u8 *src, uae_u8 *dst, int pwidth, int pheight, int srcbytesperrow, int srcpixbytes, int dstbytesperrow, int dstpixbytes, const int *mode_convert)
+static uae_u32 vram_wrap(uae_s64 pos, uae_u32 vram_size)
+{
+	return (uae_u32)(((pos % vram_size) + vram_size) % vram_size);
+}
+
+// Copy part of display row y of a screen that starts at offset off in the
+// board memory. Like the address counter of an SVGA chip, the scanout
+// wraps from the end of the board memory to its start.
+static void copyrow_wrap(int monid, uae_u8 *vram, uae_u32 vram_size, int off, uae_u8 *dst, int x, int y, int width, int srcbytesperrow, int srcpixbytes, int dstbytesperrow, int dstpixbytes, const int *convert_modep, const uae_u32 *p96_rgbx16p)
 {
 	struct picasso_vidbuf_description *vidinfo = &picasso_vidinfo[monid];
 
-	const int w = pwidth * dstpixbytes;
-	uae_u8 *src2 = src;
-	for (int y = 0; y < pheight; y++) {
-		for (int x = 0; x < w; x++)
-			src2[x] ^= 0xff;
-		copyrow(monid, src, dst, 0, y, pwidth, srcbytesperrow, srcpixbytes, 0, y, dstbytesperrow, dstpixbytes, mode_convert, p96_rgbx16);
-		for (int x = 0; x < w; x++)
-			src2[x] ^= 0xff;
-		src2 += srcbytesperrow;
+	if (width <= 0) {
+		return;
+	}
+	if (vidinfo->splitypos >= 0 && y >= vidinfo->splitypos) {
+		// copyrow() reads the lower split screen from the start of the
+		// board memory itself.
+		copyrow(monid, vram, dst, x, y, width, srcbytesperrow, srcpixbytes, x, y, dstbytesperrow, dstpixbytes, convert_modep, p96_rgbx16p);
+		return;
+	}
+	uae_u32 start = vram_wrap((uae_s64)off + (uae_s64)y * srcbytesperrow + (uae_s64)x * srcpixbytes, vram_size);
+	uae_u32 len = width * srcpixbytes;
+	if (start + len <= vram_size) {
+		copyrow(monid, vram + start, dst, 0, 0, width, srcbytesperrow, srcpixbytes, x, y, dstbytesperrow, dstpixbytes, convert_modep, p96_rgbx16p);
+		return;
+	}
+	if (len > vram_size) {
+		return;
+	}
+	// The row crosses the end of the board memory. Copy the pixels before
+	// and after the end directly, and a pixel that the end splits through
+	// a small buffer.
+	uae_u32 first = vram_size - start;
+	int before = first / srcpixbytes;
+	uae_u32 split = first % srcpixbytes;
+	uae_u32 next = 0;
+	if (before > 0) {
+		copyrow(monid, vram + start, dst, 0, 0, before, srcbytesperrow, srcpixbytes, x, y, dstbytesperrow, dstpixbytes, convert_modep, p96_rgbx16p);
+	}
+	if (split) {
+		// Some conversions read a long per pixel.
+		uae_u8 pixel[8] = { 0 };
+		memcpy(pixel, vram + start + before * srcpixbytes, split);
+		memcpy(pixel + split, vram, srcpixbytes - split);
+		copyrow(monid, pixel, dst, 0, 0, 1, srcbytesperrow, srcpixbytes, x + before, y, dstbytesperrow, dstpixbytes, convert_modep, p96_rgbx16p);
+		before++;
+		next = srcpixbytes - split;
+	}
+	if (before < width) {
+		copyrow(monid, vram + next, dst, 0, 0, width - before, srcbytesperrow, srcpixbytes, x + before, y, dstbytesperrow, dstpixbytes, convert_modep, p96_rgbx16p);
 	}
 }
 
-static void copyall(int monid, uae_u8 *src, uae_u8 *dst, int pwidth, int pheight, int srcbytesperrow, int srcpixbytes, int dstbytesperrow, int dstpixbytes, const int *mode_convert)
+static void copyallinvert(int monid, uae_u8 *vram, uae_u32 vram_size, int off, uae_u8 *dst, int pwidth, int pheight, int srcbytesperrow, int srcpixbytes, int dstbytesperrow, int dstpixbytes, const int *mode_convert)
+{
+	const int w = pwidth * dstpixbytes;
+	for (int y = 0; y < pheight; y++) {
+		uae_u32 row = vram_wrap((uae_s64)off + (uae_s64)y * srcbytesperrow, vram_size);
+		for (int x = 0; x < w; x++) {
+			vram[(row + x) % vram_size] ^= 0xff;
+		}
+		copyrow_wrap(monid, vram, vram_size, off, dst, 0, y, pwidth, srcbytesperrow, srcpixbytes, dstbytesperrow, dstpixbytes, mode_convert, p96_rgbx16);
+		for (int x = 0; x < w; x++) {
+			vram[(row + x) % vram_size] ^= 0xff;
+		}
+	}
+}
+
+static void copyall(int monid, uae_u8 *vram, uae_u32 vram_size, int off, uae_u8 *dst, int pwidth, int pheight, int srcbytesperrow, int srcpixbytes, int dstbytesperrow, int dstpixbytes, const int *mode_convert)
 {
 	for (int y = 0; y < pheight; y++) {
-		copyrow(monid, src, dst, 0, y, pwidth, srcbytesperrow, srcpixbytes, 0, y, dstbytesperrow, dstpixbytes, mode_convert, p96_rgbx16);
+		copyrow_wrap(monid, vram, vram_size, off, dst, 0, y, pwidth, srcbytesperrow, srcpixbytes, dstbytesperrow, dstpixbytes, mode_convert, p96_rgbx16);
 	}
 }
 
@@ -6375,8 +6593,9 @@ uae_u8 *uaegfx_getrtgbuffer(const int monid, int *widthp, int *heightp, int *pit
 {
 	const struct picasso_vidbuf_description *vidinfo = &picasso_vidinfo[monid];
 	const struct picasso96_state_struct *state = &picasso96_state[monid];
-	uae_u8 *src = gfxmem_banks[monid]->start + natmem_offset;
-	const int off = state->XYOffset - gfxmem_banks[monid]->start;
+	// uaegfx is board 0, whichever monitor it is shown on.
+	uae_u8 *src = gfxmem_banks[0]->start + natmem_offset;
+	const int off = state->XYOffset - gfxmem_banks[0]->start;
 	int width, height, pixbytes;
 	uae_u8 *dst;
 	int convert[2];
@@ -6397,7 +6616,7 @@ uae_u8 *uaegfx_getrtgbuffer(const int monid, int *widthp, int *heightp, int *pit
 	convert[1] = convert[0];
 	alloc_colors_picasso(8, 8, 8, 0, 8, 16, state->RGBFormat, p96_rgbx16);
 
-	copyall (monid, src + off, dst, width, height, state->BytesPerRow, state->BytesPerPixel, width * pixbytes, pixbytes, convert);
+	copyall(monid, src, gfxmem_banks[0]->allocated_size, off, dst, width, height, state->BytesPerRow, state->BytesPerPixel, width * pixbytes, pixbytes, convert);
 	if (pixbytes == 1) {
 		for (int i = 0; i < 256; i++) {
 			palette[i * 3 + 0] = state->CLUT[i].Red;
@@ -6423,6 +6642,52 @@ void uaegfx_freertgbuffer(int monid, uae_u8 *dst)
 void picasso_invalidate(int monid, int x, int y, int w, int h)
 {
 	DX_Invalidate(&AMonitors[monid], x, y, w, h);
+}
+
+// Copy the display rows that a changed page of the board memory covers.
+// realoffset is the offset of the page from the first of those rows, and
+// y0 is the display row they start at. With copy false only the affected
+// row range is tracked, for the zero-copy path whose surface is the board
+// memory itself.
+static void flushrows(int monid, int index, uae_u8 *src, uae_u32 vram_size, int off, uae_u8 *dst, int realoffset, int y0, int pwidth, int pheight, int *miny, int *maxy, int *flushlines, bool copy)
+{
+	struct picasso96_state_struct *state = &picasso96_state[monid];
+	struct picasso_vidbuf_description *vidinfo = &picasso_vidinfo[monid];
+	int y = realoffset / state->BytesPerRow + y0;
+
+	if (y >= pheight) {
+		return;
+	}
+	int x = (realoffset % state->BytesPerRow) / state->BytesPerPixel;
+	if (x < pwidth) {
+		if (copy) {
+			copyrow_wrap(monid, src, vram_size, off, dst, x, y, pwidth - x,
+				state->BytesPerRow, state->BytesPerPixel,
+				vidinfo->rowbytes, vidinfo->pixbytes,
+				vidinfo->picasso_convert, p96_rgbx16);
+		}
+		(*flushlines)++;
+	}
+	int w = (gwwpagesize[index] - (state->BytesPerRow - x * state->BytesPerPixel) + state->BytesPerPixel - 1) / state->BytesPerPixel;
+	if (y < *miny) {
+		*miny = y;
+	}
+	y++;
+	while (y < pheight && w > 0) {
+		int maxw = w > pwidth ? pwidth : w;
+		if (copy) {
+			copyrow_wrap(monid, src, vram_size, off, dst, 0, y, maxw,
+				state->BytesPerRow, state->BytesPerPixel,
+				vidinfo->rowbytes, vidinfo->pixbytes,
+				vidinfo->picasso_convert, p96_rgbx16);
+		}
+		w -= maxw;
+		y++;
+		(*flushlines)++;
+	}
+	if (y > *maxy) {
+		*maxy = y;
+	}
 }
 
 #if !defined(_WIN32) || defined(AMIBERRY)
@@ -6520,18 +6785,40 @@ static void picasso_flushpixels(int index, uae_u8 *src, int off, bool render)
 	int pwidth = state->Width > state->VirtualWidth ? state->VirtualWidth : state->Width;
 	int pheight = state->Height > state->VirtualHeight ? state->VirtualHeight : state->Height;
 	int maxy = -1;
-	int miny = pheight - 1;
 	int flushlines = 0, matchcount = 0;
 	int partial_gwwcnt = -1; // dirty pages drained once, reused for both split regions
 	struct picasso_vidbuf_description *vidinfo = &picasso_vidinfo[monid];
 	bool overlay_updated = false;
 
+	// SetPanning can place the screen anywhere in the board memory. Like
+	// on SVGA chips, rows past its end wrap around to its start.
+	uae_u32 vram_size = gfxmem_banks[index]->allocated_size;
+	if (off < 0 || (uae_u32)off >= vram_size || state->BytesPerRow <= 0) {
+		return;
+	}
+	if (pheight > (int)(vram_size / state->BytesPerRow)) {
+		pheight = vram_size / state->BytesPerRow;
+	}
+	int miny = pheight - 1;
+	int upper = vidinfo->splitypos >= 0 && vidinfo->splitypos < pheight ? vidinfo->splitypos : pheight;
+	uae_u32 upper_end = off + state->BytesPerRow * upper;
+	uae_u32 wrap_end = 0;
+	if (upper_end > vram_size) {
+		wrap_end = upper_end - vram_size;
+		upper_end = vram_size;
+	}
+	uae_u32 lower_end = vidinfo->splitypos >= 0 ? state->BytesPerRow * (pheight - upper) : 0;
+	if (lower_end < wrap_end) {
+		lower_end = wrap_end;
+	}
+
 	src_start[0] = src + (off & ~gwwpagemask[index]);
-	src_end[0] = src + ((off + state->BytesPerRow * pheight + gwwpagesize[index] - 1) & ~gwwpagemask[index]);
-	if (vidinfo->splitypos >= 0) {
-		src_end[0] = src + ((off + state->BytesPerRow * vidinfo->splitypos + gwwpagesize[index] - 1) & ~gwwpagemask[index]);
+	src_end[0] = src + ((upper_end + gwwpagesize[index] - 1) & ~gwwpagemask[index]);
+	if (vidinfo->splitypos >= 0 || wrap_end) {
+		// The lower split screen and the wrapped rows both start at the
+		// beginning of the board memory.
 		src_start[1] = src;
-		src_end[1] = src + ((state->BytesPerRow * (pheight - vidinfo->splitypos) + gwwpagesize[index] - 1) & ~gwwpagemask[index]);
+		src_end[1] = src + ((lower_end + gwwpagesize[index] - 1) & ~gwwpagemask[index]);
 	} else {
 		src_start[1] = src_end[1] = nullptr;
 	}
@@ -6696,12 +6983,12 @@ static void picasso_flushpixels(int index, uae_u8 *src, int off, bool render)
 			if (dofull) {
 				if (!zero_copy) {
 					if (flashscreen != 0) {
-						copyallinvert(monid, src + off, dst, pwidth, pheight,
+						copyallinvert(monid, src, vram_size, off, dst, pwidth, pheight,
 							state->BytesPerRow, state->BytesPerPixel,
 							vidinfo->rowbytes, vidinfo->pixbytes,
 							vidinfo->picasso_convert);
 					} else {
-						copyall(monid, src + off, dst, pwidth, pheight,
+						copyall(monid, src, vram_size, off, dst, pwidth, pheight,
 							state->BytesPerRow, state->BytesPerPixel,
 							vidinfo->rowbytes, vidinfo->pixbytes,
 							vidinfo->picasso_convert);
@@ -6713,59 +7000,25 @@ static void picasso_flushpixels(int index, uae_u8 *src, int off, bool render)
 				break;
 			}
 
-			if (split) {
-				off = 0;
-			}
-
 			for (int i = 0; i < gwwcnt; i++) {
 				uae_u8 *p = (uae_u8 *)gwwbuf[index][i];
 
-				if (p >= src_start[split] && p < src_end[split]) {
-					int y, x, realoffset;
-
-					if (p >= src + off) {
-						realoffset = (int)(p - (src + off));
-					} else {
-						realoffset = 0;
-					}
-
-					y = realoffset / state->BytesPerRow;
-					if (split) {
-						y += vidinfo->splitypos;
-					}
-					if (y < pheight) {
-						int w = (gwwpagesize[index] + state->BytesPerPixel - 1) / state->BytesPerPixel;
-						x = (realoffset % state->BytesPerRow) / state->BytesPerPixel;
-						if (x < pwidth) {
-							if (!zero_copy) {
-								copyrow(monid, src + off, dst, x, y, pwidth - x,
-									state->BytesPerRow, state->BytesPerPixel,
-									x, y, vidinfo->rowbytes, vidinfo->pixbytes,
-									vidinfo->picasso_convert, p96_rgbx16);
-							}
-							flushlines++;
-						}
-						w = (gwwpagesize[index] - (state->BytesPerRow - x * state->BytesPerPixel) + state->BytesPerPixel - 1) / state->BytesPerPixel;
-						if (y < miny) {
-							miny = y;
-						}
-						y++;
-						while (y < pheight && w > 0) {
-							int maxw = w > pwidth ? pwidth : w;
-							if (!zero_copy) {
-								copyrow(monid, src + off, dst, 0, y, maxw,
-									state->BytesPerRow, state->BytesPerPixel,
-									0, y, vidinfo->rowbytes, vidinfo->pixbytes,
-									vidinfo->picasso_convert, p96_rgbx16);
-							}
-							w -= maxw;
-							y++;
-							flushlines++;
-						}
-						if (y > maxy) {
-							maxy = y;
-						}
-					}
+				if (p < src_start[split] || p >= src_end[split]) {
+					continue;
+				}
+				int poff = (int)(p - src);
+				if (!split) {
+					flushrows(monid, index, src, vram_size, off, dst, poff > off ? poff - off : 0, 0,
+						pwidth, pheight, &miny, &maxy, &flushlines, !zero_copy);
+					continue;
+				}
+				if (vidinfo->splitypos >= 0) {
+					flushrows(monid, index, src, vram_size, off, dst, poff, vidinfo->splitypos,
+						pwidth, pheight, &miny, &maxy, &flushlines, !zero_copy);
+				}
+				if ((uae_u32)poff < wrap_end) {
+					flushrows(monid, index, src, vram_size, off, dst, (int)(poff + vram_size - off), 0,
+						pwidth, pheight, &miny, &maxy, &flushlines, !zero_copy);
 				}
 			}
 		}
@@ -6958,6 +7211,21 @@ uae_u8* p96_get_render_buffer_pointer(int monid)
 	return state->XYOffset + natmem_offset;
 }
 
+// True if the RTG screen starting at XYOffset lies entirely inside the
+// uaegfx board memory. A zero-copy surface is that memory itself: it can
+// neither wrap the rows that SetPanning pushed past the end of the board
+// memory nor compose the lower half of a split screen, so only a screen
+// that fits and is unsplit may be bound zero-copy.
+bool p96_screen_fits_board_memory(int monid)
+{
+	if (monid < 0 || monid >= MAX_RTG_BOARDS || gfxmem_banks[0] == nullptr)
+		return false;
+	const struct picasso96_state_struct *state = &picasso96_state[monid];
+	const uae_u64 off = (uae_u64)(state->XYOffset - gfxmem_banks[0]->start);
+	return off < gfxmem_banks[0]->allocated_size && state->BytesPerRow > 0
+		&& off + (uae_u64)state->BytesPerRow * state->Height <= gfxmem_banks[0]->allocated_size;
+}
+
 /* Call this function first, near the beginning of code flow
 * Place in InitGraphics() which seems reasonable...
 * Also put it in reset_drawing() for safe-keeping.  */
@@ -7072,10 +7340,12 @@ static uae_u32 REGPARAM2 picasso_SetMemoryMode(TrapContext *ctx)
 #if USE_OVERLAY
 
 #define OVERLAY_COOKIE 0x12345678
+// Limit for a whole tag list walk, so a TAG_MORE loop cannot hang the emulator.
+#define OVERLAY_MAX_TAGS 4096
 
-static uaecptr gettag(TrapContext *ctx, uaecptr p, uae_u32 *tagp, uae_u32 *valp)
+static uaecptr gettag(TrapContext *ctx, uaecptr p, uae_u32 *tagp, uae_u32 *valp, int *budget)
 {
-	for (;;) {
+	while (p && (*budget)-- > 0) {
 		uae_u32 tag = trap_get_long(ctx, p);
 		uae_u32 val = trap_get_long(ctx, p + 4);
 #if OVERLAY_DEBUG > 2
@@ -7099,6 +7369,7 @@ static uaecptr gettag(TrapContext *ctx, uaecptr p, uae_u32 *tagp, uae_u32 *valp)
 		*valp = val;
 		return p + 8;
 	}
+	return 0;
 }
 static void settag(TrapContext *ctx, uaecptr p, uae_u32 v)
 {
@@ -7169,22 +7440,23 @@ static void overlaygettag(TrapContext *ctx, uae_u32 tag, uae_u32 val)
 		break;
 	case FA_Colors32:
 		{
+			// LoadRGB32() table: count/first header, count RGB triplets,
+			// repeated until a header with a zero count.
 			while(val) {
-				uae_u8 tmpbuf[256 * 3 * 4 + 4];
+				uae_u8 tmpbuf[256 * 3 * 4];
 				const uae_u32 v = trap_get_long(ctx, val);
 				val += 4;
 				const uae_u16 num = v >> 16;
-				if (num > 256)
+				if (num == 0 || num > 256) {
 					break;
+				}
 				const uae_u16 first = v & 0xffff;
-				trap_get_bytes(ctx, tmpbuf, val, num * 3 * 4 + 4);
+				trap_get_bytes(ctx, tmpbuf, val, num * 3 * 4);
 				for (int i = 0; i < num && (first + i) < 256; i++) {
 					overlay_clutc[first + i].Red = tmpbuf[i * 3 * 4 + 0];
 					overlay_clutc[first + i].Green = tmpbuf[i * 3 * 4 + 4];
 					overlay_clutc[first + i].Blue = tmpbuf[i * 3 * 4 + 8];
 				}
-				if (!tmpbuf[num])
-					break;
 				val += num * 3 * 4;
 			}
 			if (picasso_palette(overlay_clutc, overlay_clut))
@@ -7293,15 +7565,29 @@ static uae_u32 REGPARAM2 picasso_SetFeatureAttrs(TrapContext *ctx)
 #if OVERLAY_DEBUG > 1
 	write_log(_T("picasso_SetFeatureAttrs %08x %d\n"), tagp, type);
 #endif
+	const uae_u32 old_format = overlay_format;
+	const int old_src_width_in = overlay_src_width_in;
+	const int old_src_height_in = overlay_src_height_in;
+	int budget = OVERLAY_MAX_TAGS;
 	for (;;) {
 		uae_u32 tag, val;
-		tagp = gettag(ctx, tagp, &tag, &val);
+		tagp = gettag(ctx, tagp, &tag, &val, &budget);
 		if (!tagp)
 			break;
 #if OVERLAY_DEBUG > 1
 		write_log(_T("picasso_SetFeatureAttrs %08x tag %08x (%d) %08x\n"), tagp - 8, tag, tag & 0x7fffffff, val);
 #endif
 		overlaygettag(ctx, tag, val);
+	}
+	// The overlay bitmap was allocated for one format and size. Scanout
+	// reads FA_SourceWidth/Height pixels from it, so a different format
+	// or a larger source would read outside the bitmap.
+	if (overlay_bitmap && (overlay_format != old_format ||
+		overlay_src_width_in < 1 || overlay_src_width_in > overlay_src_width ||
+		overlay_src_height_in < 1 || overlay_src_height_in > overlay_src_height)) {
+		overlay_format = old_format;
+		overlay_src_width_in = old_src_width_in;
+		overlay_src_height_in = old_src_height_in;
 	}
 #if OVERLAY_DEBUG > 1
 	write_log(_T("RTG Overlay: X=%d Y=%d W=%d H=%d Act=%d SrcW=%d SrcH=%d BPP=%d VRAM=%08x\n"),
@@ -7323,9 +7609,10 @@ static uae_u32 REGPARAM2 picasso_GetFeatureAttrs(TrapContext *ctx)
 #if OVERLAY_DEBUG > 1
 	write_log(_T("picasso_GetFeatureAttrs %08x %d\n"), tagp, type);
 #endif
+	int budget = OVERLAY_MAX_TAGS;
 	for (;;) {
 		uae_u32 tag, val;
-		tagp = gettag(ctx, tagp, &tag, &val);
+		tagp = gettag(ctx, tagp, &tag, &val, &budget);
 		if (!tagp)
 			break;
 		overlaysettag(ctx, tag, val);
@@ -7377,9 +7664,10 @@ static uae_u32 REGPARAM2 picasso_CreateFeature(TrapContext *ctx)
 	overlay_src_width_in = -1;
 	overlay_src_height_in = -1;
 	overlay_format = 0;
+	int budget = OVERLAY_MAX_TAGS;
 	for (;;) {
 		uae_u32 tag, val;
-		tagp = gettag(ctx, tagp, &tag, &val);
+		tagp = gettag(ctx, tagp, &tag, &val, &budget);
 		if (!tagp)
 			break;
 #if OVERLAY_DEBUG
@@ -7434,9 +7722,33 @@ static uae_u32 REGPARAM2 picasso_CreateFeature(TrapContext *ctx)
 		return 0;
 	}
 	// probably should use GetBitMapAttr() but function is not documented enough.
-	overlay_src_width = trap_get_word(ctx, overlay_bitmap + 0) / overlay_pix;
-	overlay_src_height = trap_get_word(ctx, overlay_bitmap + 2);
-	overlay_vram = trap_get_long(ctx, overlay_bitmap + 8);
+	int src_width = 0, src_height = 0;
+	uaecptr vram = 0;
+	if (trap_valid_address(ctx, overlay_bitmap, 12)) {
+		src_width = trap_get_word(ctx, overlay_bitmap + 0) / overlay_pix;
+		src_height = trap_get_word(ctx, overlay_bitmap + 2);
+		vram = trap_get_long(ctx, overlay_bitmap + 8);
+	}
+	// Scanout reads the bitmap directly from VRAM, so it must be there and
+	// hold the requested source size.
+	const addrbank *ovl_bank = gfxmem_banks[0];
+	if (src_width < overlay_src_width_in || src_height < overlay_src_height_in ||
+		vram < ovl_bank->start || vram >= ovl_bank->start + ovl_bank->allocated_size ||
+		(uae_u64)(vram - ovl_bank->start) + (uae_u64)src_width * overlay_pix * src_height > ovl_bank->allocated_size) {
+#if OVERLAY_DEBUG
+		write_log(_T("picasso_CreateFeature overlay bitmap %08x unusable (vram %08x %dx%d)\n"), overlay_bitmap, vram, src_width, src_height);
+#endif
+		const uaecptr freefunc = trap_get_long(ctx, bi + PSSO_BoardInfo_FreeBitMap);
+		trap_call_add_areg(ctx, 0, bi);
+		trap_call_add_areg(ctx, 1, overlay_bitmap);
+		trap_call_add_areg(ctx, 2, 0);
+		trap_call_func(ctx, freefunc);
+		overlay_bitmap = 0;
+		return 0;
+	}
+	overlay_src_width = src_width;
+	overlay_src_height = src_height;
+	overlay_vram = vram;
 	overlay_vram_offset = static_cast<int>(overlay_vram - gfxmem_banks[0]->start);
 	overlay_convert = getconvert(static_cast<int>(overlay_format), picasso_vidinfo[0].pixbytes);
 	if (!p96_rgbx16_ovl)
@@ -7477,6 +7789,8 @@ static uae_u32 REGPARAM2 picasso_DeleteFeature(TrapContext *ctx)
 	overlay_bitmap = 0;
 	overlay_vram = 0;
 	overlay_active = 0;
+	// Redraw the screen without the overlay.
+	picasso_vidinfo[0].full_refresh = 1;
 	return 1;
 }
 
@@ -7668,6 +7982,7 @@ static void inituaegfxfuncs(TrapContext *ctx, uaecptr start, uaecptr ABI)
 static void picasso_reset2(int monid)
 {
 	struct picasso96_state_struct *state = &picasso96_state[monid];
+	struct picasso_vidbuf_description *vidinfo = &picasso_vidinfo[monid];
 	if (!monid && currprefs.rtg_multithread) {
 		if (!render_pipe) {
 			render_pipe = xmalloc(smp_comm_pipe, 1);
@@ -7707,6 +8022,9 @@ static void picasso_reset2(int monid)
 		resetpalette(state);
 		state->dualclut = false;
 		state->advDragging = false;
+		vidinfo->setsplitposition_called = 0;
+		vidinfo->set_panning_called = 0;
+		vidinfo->splitypos = -1;
 		InitPicasso96(monid);
 	}
 
@@ -7957,6 +8275,10 @@ void restore_p96_finish ()
 		if (cursorvisible) {
 			setspriteimage(nullptr, boardinfo);
 		}
+		struct picasso_vidbuf_description *svidinfo = &picasso_vidinfo[currprefs.rtgboards[0].monitor_id];
+		svidinfo->setsplitposition_called = (p96_restored_flags & 256) != 0;
+		svidinfo->splitypos = picasso_get_splitypos(currprefs.rtgboards[0].monitor_id);
+		svidinfo->full_refresh = 1;
 
 		set_config_changed();
 	}
@@ -8060,7 +8382,8 @@ uae_u8 *save_p96 (size_t *len, uae_u8 *dstptr)
 		dstbak = dst = xmalloc (uae_u8, 2 * 3 * 256 + 1000);
 	save_u32 (2);
 	save_u32 ((ad->picasso_on ? 1 : 0) | (set_gc_called ? 2 : 0) | (vidinfo->set_panning_called ? 4 : 0) |
-		(hwsprite ? 8 : 0) | (cursorvisible ? 16 : 0) | (interrupt_enabled ? 32 : 0) | 64 | 128);
+		(hwsprite ? 8 : 0) | (cursorvisible ? 16 : 0) | (interrupt_enabled ? 32 : 0) | 64 | 128 |
+		(picasso_vidinfo[currprefs.rtgboards[0].monitor_id].setsplitposition_called ? 256 : 0));
 	save_u32 (currprefs.rtgboards[0].rtgmem_size);
 	save_u32 (state->Address);
 	save_u32 (state->RGBFormat);

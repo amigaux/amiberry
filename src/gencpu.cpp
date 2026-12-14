@@ -585,6 +585,12 @@ static void check_ipl_always(void)
 
 static void addcycles_020(int cycles)
 {
+	if (cpu_level >= 4) {
+		cycles /= 6;
+		if (cycles <= 1) {
+			return;
+		}
+	}
 	if (using_ce020) {
 		out("%s(%d);\n", do_cycles, cycles);
 	} else if (using_prefetch_020) {
@@ -1942,9 +1948,7 @@ static void genflags_normal(flagtypes type, wordsizes size, const char *value, c
 
 	switch (type) {
 	case flag_logical:
-		out("CLEAR_CZNV();\n");
-		out("SET_ZFLG(%s == 0);\n", vstr);
-		out("SET_NFLG(%s < 0);\n", vstr);
+		out("SET_CZNV_LOGICAL%c(%s);\n", "BWL"[size], vstr);
 		break;
 	case flag_logical_noclobber:
 		out("SET_ZFLG(%s == 0);\n", vstr);
@@ -1964,18 +1968,12 @@ static void genflags_normal(flagtypes type, wordsizes size, const char *value, c
 		out("SET_NFLG(%s < 0);\n", vstr);
 		break;
 	case flag_add:
-		out("SET_ZFLG(%s == 0);\n", vstr);
-		out("SET_VFLG((flgs ^ flgn) & (flgo ^ flgn));\n");
-		out("SET_CFLG(%s < %s);\n", undstr, usstr);
+		out("SET_CZNV_ADD%c(%s < %s, %s == 0, flgn, (flgs ^ flgn) & (flgo ^ flgn), %s, %s);\n", "BWL"[size], undstr, usstr, vstr, sstr, dstr);
 		duplicate_carry();
-		out("SET_NFLG(flgn != 0);\n");
 		break;
 	case flag_sub:
-		out("SET_ZFLG(%s == 0);\n", vstr);
-		out("SET_VFLG((flgs ^ flgo) & (flgn ^ flgo));\n");
-		out("SET_CFLG(%s > %s);\n", usstr, udstr);
+		out("SET_CZNV_SUB%c(%s > %s, %s == 0, flgn, (flgs ^ flgo) & (flgn ^ flgo), %s, %s);\n", "BWL"[size], usstr, udstr, vstr, sstr, dstr);
 		duplicate_carry();
-		out("SET_NFLG(flgn != 0);\n");
 		break;
 	case flag_addx:
 		out("SET_VFLG((flgs ^ flgn) & (flgo ^ flgn));\n"); /* minterm SON: 0x42 */
@@ -1988,10 +1986,7 @@ static void genflags_normal(flagtypes type, wordsizes size, const char *value, c
 		duplicate_carry();
 		break;
 	case flag_cmp:
-		out("SET_ZFLG(%s == 0);\n", vstr);
-		out("SET_VFLG((flgs != flgo) && (flgn != flgo));\n");
-		out("SET_CFLG(%s > %s);\n", usstr, udstr);
-		out("SET_NFLG(flgn != 0);\n");
+		out("SET_CZNV_SUB%c(%s > %s, %s == 0, flgn, (flgs != flgo) && (flgn != flgo), %s, %s);\n", "BWL"[size], usstr, udstr, vstr, sstr, dstr);
 		break;
 	}
 }
@@ -4610,6 +4605,32 @@ static void genmovemel(uae_u16 opcode)
 	} else if (using_mmu == 68040) {
 		movem_mmu040 (getcode, size, false, table68k[opcode].dmode == Aipi, false, opcode);
 	} else {
+		bool direct = size == 4 && !strcmp(srcld, "get_long") && !needbuserror();
+		if (direct) {
+			out("uae_u32 m = mask;\n");
+			out("addrbank *ab = movem_bank(srca);\n");
+			out("uae_u8 *mp = ab ? movem_direct(ab, ab->baseaddr_direct_r, srca) : NULL;\n");
+			out("if (mp) {\n");
+			out("while (m) {\n");
+			out("regs.regs[movem_ctz(m)] = do_get_mem_long((uae_u32 *)mp);\n");
+			if (cpu_level <= 3) {
+				addcycles000_nonce(cpu_level <= 1 ? size * 2 : 4);
+			}
+			out("mp += 4;\n");
+			out("srca += 4;\n");
+			out("m &= m - 1;\n");
+			out("}\n");
+			out("} else if (ab && (ab->flags & ABFLAG_RAM)) {\n");
+			out("while (m) {\n");
+			out("regs.regs[movem_ctz(m)] = call_mem_get_func(ab->lget, srca);\n");
+			if (cpu_level <= 3) {
+				addcycles000_nonce(cpu_level <= 1 ? size * 2 : 4);
+			}
+			out("srca += 4;\n");
+			out("m &= m - 1;\n");
+			out("}\n");
+			out("} else {\n");
+		}
 		out("while (dmask) {\n");
 		out("m68k_dreg(regs, movem_index1[dmask]) = %s;\n", getcode);
 		if (cpu_level <= 3) {
@@ -4628,6 +4649,9 @@ static void genmovemel(uae_u16 opcode)
 		out("srca += %d;\n", size);
 		out("amask = movem_next[amask];\n");
 		out("}\n");
+		if (direct) {
+			out("}\n");
+		}
 		if (table68k[opcode].dmode == Aipi) {
 			out("m68k_areg(regs, dstreg) = srca;\n");
 		}
@@ -4759,10 +4783,45 @@ static void genmovemle(uae_u16 opcode)
 			movem_mmu040(putcode, size, true, false, table68k[opcode].dmode == Apdi, opcode);
 		}
 	} else {
+		bool direct = size == 4 && !strcmp(dstld, "put_long") && !needbuserror();
 		if (table68k[opcode].dmode == Apdi) {
 			out("uae_u16 amask = mask & 0xff, dmask = (mask >> 8) & 0xff;\n");
 			movem_ex3(1);
 			out("int type = %d;\n", cpu_level > 1);
+			if (direct) {
+				out("uae_u32 m = mask;\n");
+				out("addrbank *ab = movem_bank(srca - MOVEM_DIRECT_WINDOW);\n");
+				out("uae_u8 *mp = ab ? movem_direct(ab, ab->baseaddr_direct_w, srca - MOVEM_DIRECT_WINDOW) : NULL;\n");
+				for (int pass = 0; pass < 2; pass++) {
+					if (!pass) {
+						out("if (mp) {\n");
+						out("mp += MOVEM_DIRECT_WINDOW;\n");
+					} else {
+						out("} else if (ab && (ab->flags & ABFLAG_RAM)) {\n");
+					}
+					out("while (m) {\n");
+					out("int r = 15 - movem_ctz(m);\n");
+					out("uae_u32 v = regs.regs[r];\n");
+					if (cpu_level > 1) {
+						out("if (r == dstreg + 8) {\n");
+						out("v -= 4;\n");
+						out("}\n");
+					}
+					out("srca -= 4;\n");
+					if (!pass) {
+						out("mp -= 4;\n");
+						out("do_put_mem_long((uae_u32 *)mp, v);\n");
+					} else {
+						out("call_mem_put_func(ab->lput, srca, v);\n");
+					}
+					if (cpu_level <= 3) {
+						addcycles000_nonce(cpu_level <= 1 ? size * 2 : 4);
+					}
+					out("m &= m - 1;\n");
+					out("}\n");
+				}
+				out("} else {\n");
+			}
 			out("while (amask) {\n");
 			out("srca -= %d;\n", size);
 
@@ -4794,9 +4853,34 @@ static void genmovemle(uae_u16 opcode)
 			check_bus_error("src", 0, 1, table68k[opcode].size, "m68k_dreg(regs, movem_index2[dmask])", 1, 0);
 			out("dmask = movem_next[dmask];\n");
 			out("}\n");
+			if (direct) {
+				out("}\n");
+			}
 			out("m68k_areg(regs, dstreg) = srca;\n");
 		} else {
 			out("uae_u16 dmask = mask & 0xff, amask = (mask >> 8) & 0xff;\n");
+			if (direct) {
+				out("uae_u32 m = mask;\n");
+				out("addrbank *ab = movem_bank(srca);\n");
+				out("uae_u8 *mp = ab ? movem_direct(ab, ab->baseaddr_direct_w, srca) : NULL;\n");
+				for (int pass = 0; pass < 2; pass++) {
+					out(pass ? "} else if (ab && (ab->flags & ABFLAG_RAM)) {\n" : "if (mp) {\n");
+					out("while (m) {\n");
+					if (!pass) {
+						out("do_put_mem_long((uae_u32 *)mp, regs.regs[movem_ctz(m)]);\n");
+						out("mp += 4;\n");
+					} else {
+						out("call_mem_put_func(ab->lput, srca, regs.regs[movem_ctz(m)]);\n");
+						out("srca += 4;\n");
+					}
+					if (cpu_level <= 3) {
+						addcycles000_nonce(cpu_level <= 1 ? size * 2 : 4);
+					}
+					out("m &= m - 1;\n");
+					out("}\n");
+				}
+				out("} else {\n");
+			}
 			out("while (dmask) {\n");
 			out("%s, m68k_dreg(regs, movem_index1[dmask]));\n", putcode);
 			if (cpu_level <= 3) {
@@ -4815,6 +4899,9 @@ static void genmovemle(uae_u16 opcode)
 			out("srca += %d;\n", size);
 			out("amask = movem_next[amask];\n");
 			out("}\n");
+			if (direct) {
+				out("}\n");
+			}
 		}
 		if (!next_level_040_to_030())
 			next_level_020_to_010();
@@ -4986,6 +5073,17 @@ static void shift_ce(amodes dmode, int size)
 		insn_n_cycles += c;
 		count_ncycles++;
 	}
+}
+
+// 68020 LSd #imm,Dn: cache-case clocks from the timing table (4, matching real A1200
+// measurements); the opcode word already charged 2.
+static void shift_imm_ce020(struct instr *curi)
+{
+	if (using_ce020 != 1 || !isreg(curi->dmode) || curi->smode != immi)
+		return;
+	int extra = curi->clocks - 2;
+	if (extra > 0)
+		out("do_cycles_ce020_internal(%d);\n", extra);
 }
 
 // BCHG/BSET/BCLR Dx,Dx or #xx,Dx adds 2 cycles if bit number > 15 
@@ -7121,8 +7219,10 @@ static void gen_opcode (unsigned int opcode)
 			addcycles_ce020 (6);
 		    out("if (frame == 0x0) {\nm68k_areg(regs, 7) += offset; break; }\n");
 			if (cpu_level >= 2) {
-				// 68020+
-				out("else if (frame == 0x1) {\nm68k_areg(regs, 7) += offset; }\n");
+				// 68020+; the 68060 has no throwaway frame (format $1):
+				if (cpu_level <= 4) {
+					out("else if (frame == 0x1) {\nm68k_areg(regs, 7) += offset; }\n");
+				}
 				out("else if (frame == 0x2) {\nm68k_areg(regs, 7) += offset + 4; break; }\n");
 			}
 			if (cpu_level >= 4) {
@@ -8113,6 +8213,11 @@ bccl_not68020:
 			count_readw++;
 		}
 
+		if (using_ce020 == 1) {
+			// 68020 taken DBcc: 6 clocks (cache case) on real A1200 hardware, 7 when the
+			// opcode is longword aligned. The two instruction words already charged 4.
+			out("do_cycles_ce020_internal((oldpc & 2) ? 2 : 3);\n");
+		}
 		fill_prefetch_full_020();
 		returncycles(10);
 		out("}\n");
@@ -8512,6 +8617,7 @@ bccl_not68020:
 		out("}\n");
 		genflags (flag_logical_noclobber, curi->size, "val", "", "");
 		shift_ce (curi->dmode, curi->size);
+		shift_imm_ce020(curi);
 		genastore("val", curi->dmode, "dstreg", curi->size, "data");
 		break;
 	case i_LSL:
@@ -8549,6 +8655,7 @@ bccl_not68020:
 		out("}\n");
 		genflags(flag_logical_noclobber, curi->size, "val", "", "");
 		shift_ce(curi->dmode, curi->size);
+		shift_imm_ce020(curi);
 		genastore("val", curi->dmode, "dstreg", curi->size, "data");
 		break;
 	case i_ROL:
@@ -9535,16 +9642,21 @@ static void generate_macros(FILE *f)
 		"#define SET_ALWAYS_NFLG(x) SET_NFLG(x)\n");
 }
 
+/* id is the cpuemu_<id>.cpp variant, or -1 for cpustbl.cpp. Each header
+ * is only emitted for the files that actually use it. */
 static void generate_includes (FILE *f, int id)
 {
+	const bool mmu = id >= 31 && id <= 35;
 	fprintf(f, "#include \"sysconfig.h\"\n");
 	fprintf(f, "#include \"sysdeps.h\"\n");
-	fprintf(f, "#include \"options.h\"\n");
+	if (id == 0 || id == 24 || id == 33 || id == 40 || id == 50)
+		fprintf(f, "#include \"options.h\"\n");
 	fprintf(f, "#include \"memory.h\"\n");
-	fprintf(f, "#include \"custom.h\"\n");
-	fprintf(f, "#include \"events.h\"\n");
+	if (id == 11 || id == 13 || id == 35)
+		fprintf(f, "#include \"events.h\"\n");
 	fprintf(f, "#include \"newcpu.h\"\n");
-	fprintf(f, "#include \"cpu_prefetch.h\"\n");
+	if (id >= 0 && !mmu)
+		fprintf(f, "#include \"cpu_prefetch.h\"\n");
 	fprintf(f, "#include \"cputbl.h\"\n");
 	if (id == 31 || id == 33)
 		fprintf(f, "#include \"cpummu.h\"\n");
@@ -10317,7 +10429,7 @@ int main(int argc, char *argv[])
 	fprintf(headerfile, "#define HARDWARE_BUS_ERROR_EMULATION %d\n", using_bus_error);
 
 	stblfile = fopen("cpustbl.cpp", "wb");
-	generate_includes(stblfile, 0);
+	generate_includes(stblfile, -1);
 
 	for (int i = 0; i <= 55; i++) {
 		if ((i >= 6 && i < 11) || (i > 14 && i < 20) || (i > 25 && i < 31) || (i > 35 && i < 40))
