@@ -653,7 +653,9 @@ static bool fpsr_check_arithmetic_exception_slow(uae_u32 mask, fpdata *src, uae_
 				fsave_data.wbte15 = (regs.fp_exp_pend == 54) ? 1 : 0; // SNAN (undocumented)
 
 				if (regs.fp_exp_pend == 51 || regs.fp_exp_pend == 53 || regs.fp_exp_pend == 49) { // UNFL, OVFL, INEX
-					if ((extra & 0x30) == 0x20 || (extra & 0x3f) == 0x04) { // FADD, FSUB, FMUL, FDIV, FSQRT
+					// FADD, FSUB, FMUL, FDIV, FSQRT (FSQRT $04, FSSQRT $41, FDSQRT $45;
+					// FDMOVE $44 is an FMOVE)
+					if ((extra & 0x30) == 0x20 || (extra & 0x7f) == 0x04 || (extra & 0x7b) == 0x41) {
 						regs.fpu_exp_state = 2; // 68040 BUSY frame
 						fsave_data.e3 = 1;
 						fsave_data.e1 = 0;

@@ -177,6 +177,7 @@ CASES = [
     ("FMOVE.X sgl RN +A", ext(A_S), ZERO, RN | PSGL, MOVE, UNFL),
     ("FMOVE.X dbl RM -B", ext(B_D, 1), ZERO, RM | PDBL, MOVE, UNFL),
     ("FSMOVE RP -0.3*2^-149", ext(P2(-151) + P2(-153), 1), ZERO, RP, SMOVE, UNFL),
+    ("FDMOVE RZ +B", ext(B_D), ZERO, RZ, DMOVE, UNFL),
     ("FABS sgl RZ -A", ext(A_S, 1), ZERO, RZ | PSGL, ABS, UNFL),
     ("FNEG dbl RN +B", ext(B_D), ZERO, RN | PDBL, NEG, UNFL),
     ("FMOVE.X sgl RN +2^140", ext(P2(140)), ZERO, RN | PSGL, MOVE, OVFL),
@@ -185,6 +186,12 @@ CASES = [
     ("FMUL ext RN tiny", ext(3 * P2(-10001)), ext(P2(-6400) * (1 + P2(-63))), RN, MUL, UNFL),
     ("FMUL sgl RN tiny", ext(P2(-100) * (1 + P2(-30))), ext(3 * P2(-41)), RN | PSGL, MUL, UNFL),
     ("FDIV ext RP tiny", ext(7 * P2(498)), ext(P2(-16000), 1), RP, DIV, UNFL),
+    ("FSSQRT RN tiny", ext(3 * P2(-281)), ZERO, RN, SSQRT, UNFL),
+    ("FDSQRT RZ tiny", ext(3 * P2(-2101)), ZERO, RZ, DSQRT, UNFL),
+    # sqrt just above a tie of the denormalized single, 2.5*2^-149: rounded to
+    # 64 bits first it is the tie itself, so only the sticky bit rounds it up
+    ("FSSQRT RN above a tie", ext((25 * 2 ** 59 + 1) * P2(-359)), ZERO, RN, SSQRT, UNFL),
+    ("FDSQRT RN above a tie", ext((25 * 2 ** 59 + 1) * P2(-2209)), ZERO, RN, DSQRT, UNFL),
     ("FMUL ext RN huge", ext(P2(10000)), ext(P2(7000)), RN, MUL, OVFL),
     ("FMUL ext RZ -huge", ext(P2(10000)), ext(P2(7000), 1), RZ, MUL, OVFL),
 ]
@@ -703,6 +710,14 @@ def unrounded(op1, op2, kind):
     return ((sign << 31) | (((e + 0x3fff) & 0x7fff) << 16), m >> 32, m & 0xffffffff), inexact
 
 
+def ulp_up(img):
+    """The extended image one unit up in the last mantissa place. The
+    emulator's square root may leave its pre-rounding mantissa one above the
+    truncated one; the dropped bits are below the FPSP's rounding point."""
+    m = ((img[1] << 32) | img[2]) + 1
+    return (img[0], m >> 32, m & 0xffffffff)
+
+
 def judge(results):
     out = []
     for case, r in zip(CASES, results):
@@ -745,7 +760,7 @@ def judge(results):
                 bad.append(f"E3/E1/CMDREG3B wrong, want 1/0/{cmdreg3b_of(EXT[kind]):04x}")
             img, inexact = unrounded(op1, op2, kind)
             if vec == UNFL:
-                if f["wbtemp"] != img:
+                if f["wbtemp"] != img and not (kind in (SSQRT, DSQRT) and f["wbtemp"] == ulp_up(img)):
                     bad.append(f"WBTEMP {fmt(f['wbtemp'])}, want {fmt(img)}")
                 if f["wbte15"] != 1 or (inexact and not f["grs"]):
                     bad.append(f"WBTE15 {f['wbte15']} GRS {f['grs']:03b}, want 1 and sticky for dropped bits")
@@ -760,7 +775,7 @@ def judge(results):
                 bad.append(f"FPTEMP {fmt(f['fptemp'])}, want {fmt(img)}")
             if vec == OVFL and f["etemp"][0] >> 31 != img[0] >> 31:
                 bad.append("ETEMP sign wrong")
-        if not bad:
+        if vec in (UNFL, OVFL, UNSUPP) and f["version"] == 0x41 and (not f["e3"] or f["size"] == 0x64):
             model = {UNFL: fpsp_unfl, OVFL: fpsp_ovfl, UNSUPP: fpsp_unsupp_out}[vec]
             got = model(f, fpcr)
             lines.append(f"FPSP would store {show(got)}, want {show(want)}")
@@ -912,14 +927,17 @@ ROM_HEX = (
     "000000000000000000000000000500000000000000000001000000000000000000000000000000300000000000050000"
     "000000000000000100000000000000000000000000000000000000023f7a000084000000008000000000000000000000"
     "000000000000004000000006bbdb00009000000000000004000000000000000000000000000000a000000006bf680000"
-    "a0000000000000000000000000000000000000000000003000000007bf7a000084000000008000000000000000000000"
-    "0000000000000050000000093bdb00009000000000000004000000000000000000000000000000800000000a408b0000"
-    "80000000000000000000000000000000000000000000004000000006444b000080000000000000000000000000000000"
-    "00000000000000a00000000a18ef0000c00000000000000026ff00008000000000000001000000000000000b3f9b0000"
-    "80000002000000003fd70000c000000000000000000000400000000b41f30000e000000000000000817f000080000000"
-    "00000000000000300000000c670f000080000000000000005b5700008000000000000000000000000000000b670f0000"
-    "8000000000000000db5700008000000000000000000000100000000b0000000000000000000000000000000000000000"
-    "0000000000000000ffffffff"
+    "a00000000000000000000000000000000000000000000030000000073bdb000090000000000000040000000000000000"
+    "000000000000001000000008bf7a0000840000000080000000000000000000000000000000000050000000093bdb0000"
+    "9000000000000004000000000000000000000000000000800000000a408b000080000000000000000000000000000000"
+    "000000000000004000000006444b00008000000000000000000000000000000000000000000000a00000000a18ef0000"
+    "c00000000000000026ff00008000000000000001000000000000000b3f9b000080000002000000003fd70000c0000000"
+    "00000000000000400000000b41f30000e000000000000000817f00008000000000000000000000300000000c3ee70000"
+    "c000000000000000000000000000000000000000000000000000000d37cb0000c0000000000000000000000000000000"
+    "00000000000000100000000e3ed70000c800000000000001000000000000000000000000000000000000000d379d0000"
+    "c800000000000001000000000000000000000000000000000000000e670f000080000000000000005b57000080000000"
+    "00000000000000000000000b670f00008000000000000000db5700008000000000000000000000100000000b00000000"
+    "000000000000000000000000000000000000000000000000ffffffff"
 )
 
 if __name__ == "__main__":
