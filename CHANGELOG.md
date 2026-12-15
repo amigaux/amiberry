@@ -2,6 +2,14 @@
 
 This file lists this fork's own changes against upstream Amiberry (BlitterStudio/amiberry); the upstream commit last merged is `9a509cc`. More detail is in [docs/amix-fork.md](docs/amix-fork.md).
 
+## 2026-12-15 — 68040 integer FMOVE OPERR frame (5c66f69)
+- On a 68040, FMOVE.{B,W,L} FPn,<ea> of a value that does not fit takes the OPERR exception even with it disabled, and the M68040 FPSP stores the result from FPTEMP in the FSAVE frame. FPTEMP was left zero, so with the FPSP an overflowing FMOVE.L stored 0 and FMOVE.W/B of a negative value stored the positive maximum. FPTEMP now holds the conversion image `x_operr.sa` describes (the source's sign, exponent $4000 + true exponent - 31/15/7, the rounded integer), and the FPSP stores 7fffffff/80000000, 7fff/8000, 7f/80 by sign. Exact FPU core only; the host core takes no such exception.
+- Test: `tests/test_fpu_operr040.sh` (116 checks on a 68040; 84 fail without this change). Not in upstream.
+
+## 2026-12-15 — Test emulators stay off the desktop (49b4672, 6809ecd)
+- `tests/run_tests.sh` and `tests/ipc_actions_test.py` start emulators without `DISPLAY`, `WAYLAND_DISPLAY` and `XAUTHORITY` and with a session bus address that leads nowhere. Before, the `CHOOSE_MEDIA` step of `test_ipc_actions.sh` asked the desktop portal for a file chooser.
+- With SDL's offscreen or dummy video driver the native file dialog is not set up (its portal backend connects to the session bus) and the built-in file browser is used. Not in upstream.
+
 ## 2026-12-15 — 68040/060 instruction cache: trap prefill, CINV/CPUSH on both caches (935e283, 464459c, 31cc6d3; merged as 057bca8)
 - With the 68040/060 MMU, an exception no longer fills the instruction cache at the new PC as if it were a physical address; the MMU core fills it through the MMU on the next fetch.
 - A line or page CINV/CPUSH with both caches selected and the data cache modelled now works on the given address in the instruction cache too; before, it worked on the next line or page and left the selected lines valid.
