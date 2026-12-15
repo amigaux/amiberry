@@ -2,6 +2,12 @@
 
 This file lists this fork's own changes against upstream Amiberry (BlitterStudio/amiberry); the upstream commit last merged is `9a509cc`. More detail is in [docs/amix-fork.md](docs/amix-fork.md).
 
+## 2026-12-15 — 68040 underflow frames: FMOVE.S/D FPTEMP, E1/E3 for FDMOVE and FSSQRT/FDSQRT (da327e1, b484d21)
+- On a 68040, FMOVE.{S,D} FPn,<ea> of a value too small for the format takes the UNFL exception even with it disabled, and the M68040 FPSP denormalizes, rounds and stores FPTEMP from the FSAVE frame. FPTEMP was left zero, so with the FPSP every single or double underflow stored +0, whatever the value, sign or rounding mode. FPTEMP now holds the source before rounding, as MC68040UM table 9-16 gives it, and the FPSP stores the correctly rounded denormal.
+- An UNFL, OVFL or INEX exception of FDMOVE now gives the E1 unimplemented frame of FMOVE to a register, and one of FSSQRT and FDSQRT the E3 busy frame (WBTEMP, CMDREG3B) of FSQRT; the two were swapped. The FPSP's stored result was the same either way here.
+- FMOVE out of an extended denormal or unnormal (unsupported data type) and FMOVE.S/D overflow already gave the frames the FPSP needs; the test checks them too. Exact and softfloat FPU cores; the host core takes no such exceptions.
+- Test: `tests/test_fpu_unfl040.sh` (360 checks on a 68040; 164 fail without these changes). Not in upstream.
+
 ## 2026-12-15 — 68040 integer FMOVE OPERR frame (5c66f69)
 - On a 68040, FMOVE.{B,W,L} FPn,<ea> of a value that does not fit takes the OPERR exception even with it disabled, and the M68040 FPSP stores the result from FPTEMP in the FSAVE frame. FPTEMP was left zero, so with the FPSP an overflowing FMOVE.L stored 0 and FMOVE.W/B of a negative value stored the positive maximum. FPTEMP now holds the conversion image `x_operr.sa` describes (the source's sign, exponent $4000 + true exponent - 31/15/7, the rounded integer), and the FPSP stores 7fffffff/80000000, 7fff/8000, 7f/80 by sign. Exact FPU core only; the host core takes no such exception.
 - Test: `tests/test_fpu_operr040.sh` (116 checks on a 68040; 84 fail without this change). Not in upstream.
