@@ -2,6 +2,12 @@
 
 This file lists this fork's own changes against upstream Amiberry (BlitterStudio/amiberry); the upstream commit last merged is `9a509cc`. More detail is in [docs/amix-fork.md](docs/amix-fork.md).
 
+## 2026-12-15 — 68040/060 instruction cache: trap prefill, CINV/CPUSH on both caches (935e283, 464459c, 31cc6d3; merged as 057bca8)
+- With the 68040/060 MMU, an exception no longer fills the instruction cache at the new PC as if it were a physical address; the MMU core fills it through the MMU on the next fetch.
+- A line or page CINV/CPUSH with both caches selected and the data cache modelled now works on the given address in the instruction cache too; before, it worked on the next line or page and left the selected lines valid.
+- The CPUSHL/CPUSHP fix on the instruction cache (e82bc3c) is the same as upstream's `7165b42`, which the branch already has.
+- Test: `tests/test_cpu_cache040.sh` (53 checks on a 68040 and a 68060; 12 fail without these changes). Not in upstream.
+
 ## 2026-12-14 — WD33C93 count overrun, bus-free and DMA-stall options (7705220)
 - A DATA IN count overrun now reads CP `0x46` (was `0x45`), as measured on a WD33C93A in an A3000. The target keeps the bus, and the release sequence (Assert ATN, Negate ACK, PIO drain, ABORT, bus free) is answered as on the real chip.
 - `wd33c93_busfree=<id>[,<n>[,cdb|select]]` ends a Select-and-Transfer in an unexpected bus free; `dmac_nodma=stall` stops the DMAC at memory it cannot reach, with its FIFO held. Both are off by default and settable over the IPC socket.
