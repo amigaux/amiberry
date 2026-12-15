@@ -307,6 +307,16 @@ void file_dialog_init()
 	s_nfd_initialized = true;
 	s_nfd_available = false;
 
+	// The offscreen and dummy video drivers have no desktop to host a
+	// system dialog, and NFD_Init alone already connects to the session
+	// bus (portal backend): use the built-in file browser.
+	const char* video_driver = SDL_GetCurrentVideoDriver();
+	if (video_driver && (SDL_strcasecmp(video_driver, "offscreen") == 0 || SDL_strcasecmp(video_driver, "dummy") == 0))
+	{
+		write_log("File dialogs: built-in browser (video driver %s)\n", video_driver);
+		return;
+	}
+
 	if (NFD_Init() != NFD_OKAY)
 	{
 		write_log("NFD_Init failed: %s\n", NFD_GetError());
