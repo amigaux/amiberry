@@ -1,0 +1,79 @@
+# Changelog
+
+This file lists this fork's own changes against upstream Amiberry (BlitterStudio/amiberry); the upstream commit last merged is `9a509cc`. More detail is in [docs/amix-fork.md](docs/amix-fork.md).
+
+## 2026-12-14 — WD33C93 count overrun, bus-free and DMA-stall options (7705220)
+- A DATA IN count overrun now reads CP `0x46` (was `0x45`), as measured on a WD33C93A in an A3000. The target keeps the bus, and the release sequence (Assert ATN, Negate ACK, PIO drain, ABORT, bus free) is answered as on the real chip.
+- `wd33c93_busfree=<id>[,<n>[,cdb|select]]` ends a Select-and-Transfer in an unexpected bus free; `dmac_nodma=stall` stops the DMAC at memory it cannot reach, with its FIFO held. Both are off by default and settable over the IPC socket.
+- See [docs/wd33c93-a3000.md](docs/wd33c93-a3000.md) and `tests/test_wd33c93.sh`.
+
+## 2026-12-14 — FPU state test (bdcb251)
+`tests/test_fpu_state.sh` checks extended moves in all four rounding modes, FPIAR, enabled DZ/OPERR/OVFL exceptions and the null FSAVE frame on a 68030 with 68881/68882, a 68040 and a 68060. The default (exact) FPU core passes.
+
+## 2026-12-14 — Upstream master 9a509cc merged (997fb3e)
+Upstream v8.5.0 and later work is merged in. Upstream's slirp and FPU code replace this fork's fixes there (see *Now in upstream*). The exact 80-bit FPU core is now the default and the CPU runs on its own thread. `ROMTYPE_Z3660` moved to `0x0010009a`.
+
+## 2026-12-11 — Fork documentation (d6e61d9, c320297, 0fe2f95, cd3060e, 195ae0a, b564219, 9877cc1, 264cbb3, f8ce49e, 21f8399, 727920c)
+[docs/amix-fork.md](docs/amix-fork.md) with build notes and a README pointer to it, first written on 2026-09-01; the Z3660 SCSI notes.
+
+## 2026-12-09 — Hardfile writes flushed before completion (aac41cd)
+Hardfile writes are flushed to the OS before the guest sees them complete, so a killed emulator no longer loses them. Test: `tests/test_hardfile_write_flush.sh`. Not in upstream.
+
+## 2026-12-08 — 68030 MMU: undo the fixups of a held-back prefetch fault (6cb3876)
+When an opcode prefetch faults and the fault is held back, the running instruction's (An)+/-(An) adjustment is now undone. Before, `MOVE.L Dn,-(A7)` could leave A7 4 bytes low. Not in upstream.
+
+## 2026-11-27 — FPU tests and reproducible build date (dc390d7, 4ab684a, bd03458, c33ab14, 7fa1772)
+- Tests for FCMP/FTST on infinities, zeros and NaN, FMOVE.X/FMOVEM.X round trips, and NaN results with SNAN/OPERR status. They now check the default and exact cores.
+- With `SOURCE_DATE_EPOCH` set, the build date is taken from it in UTC, so two builds of one commit are byte-identical. Upstream ignores it for the date.
+
+## 2026-11-15 — Bus error regions (438dc4f, 56a7d38)
+`buserror_region=<start>,<len>` (up to 8, also over IPC) makes CPU data accesses in a physical range end in a bus error on the 68030, 68040 and 68060 MMU cores, with the CPU's own fault frame. Off by default. See [docs/buserror-region.md](docs/buserror-region.md).
+
+## 2026-11-15 — X-Surf-100 link status and strict-board options (f1421d7, d20f842)
+- The X-Surf-100 answers register `0x17` with the AX88796B Device Status Register. `ne2000_link_down` (config and IPC) unplugs an NE2000-family board's cable.
+- `xsurf100_*` options make the model refuse what a real board may refuse (one-lane register words, Zorro III byte writes, a busy reset, broken long-word windows) and can log chip accesses. All off by default.
+
+## 2026-11-14 — A2065 beside an NE2000 board; named network devices (f8afec0, 1a0aa34, 0d29a0d, 886debc, 8dc4ad9, c66cf5f, b1511e7)
+- An A2065 may sit beside one NE2000-family board, each on its own back end.
+- The NE2000-family boards poll the host receive queue; before, they received nothing on a tap or pcap back end.
+- A network device named in the config is found by name beyond the host device list, and a missing one is logged for every board.
+
+## 2026-10-25 — Z3660 SCSI boot ROM (7193830)
+`z3660_rom_options=autoboot` runs the board's boot ROM as the real card does: it loads the ROM driver and walks the RDB partitions. RDB filesystems are not loaded. Off by default.
+
+## 2026-10-19 — Upstream merges (1140aaa, 51ed914, bbb676c, eb621e1)
+Upstream `808881e` was merged on 2026-09-14 and v8.4.2 on 2026-10-19. The Z3660 RTG board was adapted to upstream's ZZ9000 VRAM mapping.
+
+## 2026-10-07 — Z3660 RTG: AutoConfig board and GFXData mailbox (033088c, 0f417de, 3da5bad, 085b741)
+The Z3660 RTG can be the 5195/1 AutoConfig board that the AmigaOS `Z3660.card` looks for, with its GFXData mailbox, custom modes, a modelled vblank and a configurable MONITOR_SWITCH register.
+
+## 2026-10-02 — ATAPI BSY kept until DRQ or completion (5da6def)
+BSY stays set until the data phase or the end of a packet command, so a polling host never sees BSY and DRQ both clear mid-command. Upstream `e4c4ab0` carries the memory-ordering part; the rest is not in upstream.
+
+## 2026-09-29 — chipset_rtc_adjust kept on load (98b1aae)
+A config listing `chipset_rtc_adjust` before `chipset_compatible` no longer loses it. Not in upstream.
+
+## 2026-09-28 — Z3660 ethernet (3692c64, b6dceb8, e182ec6, cb39173, 297652c)
+The Z3660 ethernet registers answer as an idle NIC with no link, or carry frames on a host tap with `z3660_rom_options eth_tap=`. Debug builds count Z3660 SCSI commands.
+
+## 2026-09-15 — Z3660 RTG stand-in; ZZ9000 pan width (814d25c, 2fb657a, 71e7527)
+The Z3660 accelerator's RTG as its firmware presents it: a 128 MB window with a ZZ9000-style register file. On the ZZ9000, a zero panning width now means the mode's own width, not a pitch of 0; that fix is not in upstream.
+
+## 2026-08-28 — CPU tester generator build (71d4ba1)
+`-DBUILD_CPUTEST_GEN=ON` builds the 680x0 CPU tester corpus generator as a host tool. Off by default.
+
+## 2026-08-27 — Small emulator fixes (905f36f, e904cbd, 4b754a5)
+uaenet logs frames the back end fails to send; the WD33C93 worker thread is stopped before its state is freed; a 68060 without an FPU takes the unimplemented-EA exception. None is in upstream.
+
+## 2026-07-26 — Disk I/O capture and 68030 MMU fault counters (4ecae29, d8df805, 5d51368, 9073364, 5f6f07c)
+Opt-in, environment-controlled instruments for a disk-corruption investigation: a block-level capture of emulated disk I/O with analysers in `tools/`, and counters for the 68030 MMU fault-resume paths. Off and free by default. Notes on Amix guest RAM and `cycle_exact` sit beside them in `docs/`.
+
+## 2026-07-11 — Z3660 native SCSI (389145a, 81caff1)
+The Z3660 accelerator's SCSI mailbox as a Zorro III board over hardfile and ISO backing, with optional tracing (`-DZ3660_DEBUG`).
+
+## Now in upstream
+- The A2065 receive poll from the hsync handler is upstream `9890eec`; `src/a2065.cpp` is upstream's. The transmit-log gating `919b274` is upstream `92e90ea`.
+- The 68030 MMU fault-resume fixes from the disk-corruption investigation are upstream `e1fc1c7` and `135c94d` (patch notes `9fdfa54`); the RTE fixup on A7, `1621e26`, is upstream `94ec8e8`.
+- The A2090 8727 direction bit, `8d0fa02`, is upstream `85c43b9`.
+- The slirp SIGPIPE fix `6c092ad` (test `b866eff`) and the ip_reass aliasing fix `5980de9`/`4d6f289` are replaced by upstream `fad903a` and `149dd7a`.
+- The native FPU fixes `e8c9b00`, `6449383` and `4437df4` are replaced by upstream's exact FPU core (`0e94ef4`), now the default.
