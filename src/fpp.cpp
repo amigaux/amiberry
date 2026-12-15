@@ -639,6 +639,13 @@ static bool fpsr_check_arithmetic_exception_slow(uae_u32 mask, fpdata *src, uae_
 				fsave_data.stag = get_ftag(src, -1);
 				if (regs.fp_exp_pend == 52 && (size == 0 || size == 4 || size == 6) && !fpp_is_nan(src)) {
 					fsave_040_int_operr_fptemp(src, size); // OPERR, move to integer
+				} else if (regs.fp_exp_pend == 51) {
+					// UNFL: FPTEMP holds the intermediate result before rounding,
+					// which the FPSP denormalizes, rounds and stores (MC68040UM
+					// table 9-16; FPSP x_unfl.sa, gen_except.sa ovfl_unfl).
+					fsave_data.fpt[0] = fsave_data.et[0];
+					fsave_data.fpt[1] = fsave_data.et[1];
+					fsave_data.fpt[2] = fsave_data.et[2];
 				}
 			} else { // OPCLASS 000 and 010
 				fsave_data.cmdreg1b = extra;
