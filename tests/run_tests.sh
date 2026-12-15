@@ -18,6 +18,11 @@ set -u
 # unbound variable; the ${arr[@]+...} idiom keeps the runner portable.
 
 cd "$(dirname "$0")/.." || exit
+# Keep every emulator a test starts off the desktop: no display, and a
+# session bus address that leads nowhere (the native file dialog's portal
+# backend reaches the desktop over D-Bus, whatever SDL video driver runs).
+unset DISPLAY WAYLAND_DISPLAY XAUTHORITY
+export DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent/amiberry-tests-no-session-bus"
 # Known-red tests. Each entry is "test|reason". A test listed here is a
 # standing bug tracked elsewhere, not a permanent exemption: keep this empty.
 SKIPPED_TESTS=()

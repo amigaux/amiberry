@@ -33,6 +33,11 @@ HEADLESS_SDL_ENV = {
     **dict.fromkeys(SDL_VIDEO_DRIVER_NAMES, "dummy" if sys.platform == "darwin" else "offscreen"),
     "SDL_AUDIO_DRIVER": "dummy", "SDL_AUDIODRIVER": "dummy",
 }
+# Desktop session variables a test emulator must not inherit: without them
+# no X11/Wayland client and no session bus (the native file dialog's portal
+# backend uses D-Bus) can reach the desktop, whatever the video driver.
+DESKTOP_ENV = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY")
+NO_SESSION_BUS = "unix:path=/nonexistent/amiberry-tests-no-session-bus"
 
 
 def check(name, condition, detail=""):
@@ -153,6 +158,9 @@ def main():
                 "LOCALAPPDATA": os.path.join(work, "local"), "APPDATA": os.path.join(work, "roaming"),
                 **HEADLESS_SDL_ENV})
     env.pop("AMIBERRY_CONFIG_DIR", None)
+    for var in DESKTOP_ENV:
+        env.pop(var, None)
+    env["DBUS_SESSION_BUS_ADDRESS"] = NO_SESSION_BUS
 
     emu = Emulator(binary, env)
     try:
