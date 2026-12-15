@@ -499,6 +499,52 @@ static uae_u32 fpsr_get_vector(uae_u32 exception)
 	return 0;
 }
 
+// 68040 FMOVE.{B,W,L} FPn,<ea> integer overflow (OPERR): FPTEMP holds the
+// conversion image the M68040 FPSP (x_operr.sa) decides the stored result
+// from. Sign of the source; exponent $4000 + (true exponent - 31, 15 or 7);
+// mantissa the integer rounded by the FPCR mode as a 64-bit two's complement
+// (undefined on a real 040 when the exponent is $4000 or more, zero here
+// beyond 64 bits). An infinity gets exponent $7FFF.
+static void fsave_040_int_operr_fptemp(fpdata *src, int size)
+{
+	uae_u32 w[3];
+	fpp_from_exten_fmovem(src, &w[0], &w[1], &w[2]);
+	uae_u32 sign = w[0] & 0x80000000;
+	int exp = (w[0] >> 16) & 0x7fff;
+	if (exp == 0x7fff) {
+		fsave_data.fpt[0] = sign | 0x7fff0000;
+		fsave_data.fpt[1] = fsave_data.fpt[2] = 0;
+		return;
+	}
+	uae_u64 mant = ((uae_u64)w[1] << 32) | w[2];
+	uae_u64 v = 0;
+	int e = exp - 0x3fff;
+	if (e >= 0 && e < 64) {
+		int shift = 63 - e;
+		uae_u64 ip = mant >> shift;
+		uae_u64 frac = shift ? mant << (64 - shift) : 0;
+		switch ((regs.fpcr >> 4) & 3) {
+		case 0: // RN
+			if (frac > 0x8000000000000000ULL || (frac == 0x8000000000000000ULL && (ip & 1)))
+				ip++;
+			break;
+		case 2: // RM
+			if (frac && sign)
+				ip++;
+			break;
+		case 3: // RP
+			if (frac && !sign)
+				ip++;
+			break;
+		}
+		v = sign ? 0 - ip : ip;
+	}
+	int adjust = size == 0 ? 30 : (size == 4 ? 14 : 6); // L, W, B
+	fsave_data.fpt[0] = sign | ((uae_u32)((exp - adjust) & 0x7fff) << 16);
+	fsave_data.fpt[1] = (uae_u32)(v >> 32);
+	fsave_data.fpt[2] = (uae_u32)v;
+}
+
 static bool fpsr_check_arithmetic_exception_slow(uae_u32 mask, fpdata *src, uae_u32 opcode, uae_u16 extra, uae_u32 ea, bool easet, uaecptr oldpc)
 {
 	if (!support_exceptions)
@@ -591,6 +637,9 @@ static bool fpsr_check_arithmetic_exception_slow(uae_u32 mask, fpdata *src, uae_
 				}
 				fpp_from_exten_fmovem(src, &fsave_data.et[0], &fsave_data.et[1], &fsave_data.et[2]);
 				fsave_data.stag = get_ftag(src, -1);
+				if (regs.fp_exp_pend == 52 && (size == 0 || size == 4 || size == 6) && !fpp_is_nan(src)) {
+					fsave_040_int_operr_fptemp(src, size); // OPERR, move to integer
+				}
 			} else { // OPCLASS 000 and 010
 				fsave_data.cmdreg1b = extra;
 				fsave_data.e1 = 1;

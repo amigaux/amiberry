@@ -48,6 +48,7 @@ BEHAVIORAL_TESTS=(
 	"test_fpu_nan.sh"
 	"test_cpu_cache040.sh"
 	"test_fpu_state.sh"
+	"test_fpu_operr040.sh"
 	"test_wd33c93.sh"
 	"test_settings_roundtrip.sh"
 	"test_settings_presets.sh"
