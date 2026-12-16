@@ -2,6 +2,10 @@
 
 This file lists this fork's own changes against upstream Amiberry (BlitterStudio/amiberry); the upstream commit last merged is `9a509cc`. More detail is in [docs/amix-fork.md](docs/amix-fork.md).
 
+## 2026-12-16 — 68030 MMU: fixup step without a negative shift (e9477d9)
+
+The register fixup step, used when framing and when undoing a held prefetch fault, is computed by shifting the positive operand size and then applying the sign; shifting a negative value is undefined in C++17. Upstream follow-up by Dimitris Panokostas (6ad0ebb) to the merged pull request; behaviour unchanged, and the 68030 rig rows are identical.
+
 ## 2026-12-15 — 68040 underflow frames: FMOVE.S/D FPTEMP, E1/E3 for FDMOVE and FSSQRT/FDSQRT (da327e1, b484d21)
 - On a 68040, FMOVE.{S,D} FPn,<ea> of a value too small for the format takes the UNFL exception even with it disabled, and the M68040 FPSP denormalizes, rounds and stores FPTEMP from the FSAVE frame. FPTEMP was left zero, so with the FPSP every single or double underflow stored +0, whatever the value, sign or rounding mode. FPTEMP now holds the source before rounding, as MC68040UM table 9-16 gives it, and the FPSP stores the correctly rounded denormal.
 - An UNFL, OVFL or INEX exception of FDMOVE now gives the E1 unimplemented frame of FMOVE to a register, and one of FSSQRT and FDSQRT the E3 busy frame (WBTEMP, CMDREG3B) of FSQRT; the two were swapped. The FPSP's stored result was the same either way here.
