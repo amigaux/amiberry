@@ -2,6 +2,10 @@
 
 This file lists this fork's own changes against upstream Amiberry (BlitterStudio/amiberry); the upstream commit last merged is `9a509cc`. More detail is in [docs/amix-fork.md](docs/amix-fork.md).
 
+## 2026-12-18 — 68060 deferred OVFL/UNFL: FMOVE.X cases, FSAVE and FMOVEM (8cc694e)
+
+- `tests/test_fpu_unfl060.sh` also covers rounding to single or double: FMOVE.X FP0,FP0 and FMOVE.X <mem>,FP0 producing a disabled UNFL or OVFL, followed by FSAVE (EXCP frame with the exception; nothing is taken afterwards) or FMOVEM (format $0 pre-instruction exception at the FMOVEM, register unchanged), after MC68060UM 6.6.4, 6.6.5 and 6.7. One case is the M68060SP's FMOD/FREM sequence for an infinite divisor. 93 checks; 39 fail on the build before 48c6fd4. No emulator change. Not in upstream.
+
 ## 2026-12-18 — 68060: a disabled OVFL/UNFL waits for the next FP instruction (48c6fd4)
 
 - A 68060 still takes an OVFL or UNFL exception when the FPCR does not enable it, so that the M68060 FPSP can supply the result. When the destination is an FP data register, that exception is now held until the next floating-point instruction and taken there as a pre-instruction exception (format $0, with that instruction's PC), the same way an enabled one already was; an FSAVE before then saves it in an EXCP frame instead. Before this change the emulator took it at once as a post-instruction exception (format $3), which inside the FPSP's own supervisor code (for example its FSCALE emulation) became a kernel fault that a real 68060 never shows. FMOVE out (opclass 3) still takes it at once. Sources: MC68060UM 6.6.4 and 6.6.5, fpsp.s `_fpsp_unfl`, and a real 68060. The 68040 and 68881/68882 are not changed. Exact and softfloat cores; the host core takes no FP exceptions.
