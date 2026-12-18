@@ -368,6 +368,9 @@ static struct {
 	uae_u32 grs;
 	uae_u32 wbte15;
 	uae_u32 wbtm66;
+	uae_u32 shadow; // busy frame $24 (the FPSP's FPSR_SHADOW)
+	uae_u32 nmexc; // busy $38, unimp ($41) $08: NMNEXC, NMCEXC
+	uae_u32 sx; // the S and X bits (23, 24) of the E1/E3 long word
 } fsave_data;
 
 static void reset_fsave_data(void)
@@ -392,6 +395,9 @@ static void reset_fsave_data(void)
 	fsave_data.wbte15 = 0;
 	fsave_data.wbtm66 = 0;
 	fsave_data.grs = 0;
+	fsave_data.shadow = 0;
+	fsave_data.nmexc = 0;
+	fsave_data.sx = 0;
 }
 
 static uae_u32 get_ftag(fpdata *src, int size)
@@ -3248,7 +3254,7 @@ void fpuop_save (uae_u32 opcode)
 				ad += 4;
 				x_cp_put_long(ad, fsave_data.wbt[2]); // WBTM
 				ad += 4;
-				x_cp_put_long(ad, 0);
+				x_cp_put_long(ad, fsave_data.shadow);
 				ad += 4;
 				x_cp_put_long(ad, fsave_data.fpiarcu); // FPIARCU (same as FPU PC or something else?)
 				ad += 4;
@@ -3260,7 +3266,7 @@ void fpuop_save (uae_u32 opcode)
 			if (fpu_version >= 0x41 || regs.fpu_exp_state == 2) {
 				x_cp_put_long(ad, fsave_data.cmdreg3b << 16); // CMDREG3B
 				ad += 4;
-				x_cp_put_long (ad, 0);
+				x_cp_put_long (ad, fsave_data.nmexc);
 				ad += 4;
 			}
 			x_cp_put_long (ad, (fsave_data.stag << 29) | (fsave_data.wbtm66 << 26) | (fsave_data.grs << 23)); // STAG
@@ -3269,7 +3275,7 @@ void fpuop_save (uae_u32 opcode)
 			ad += 4;
 			x_cp_put_long (ad, (fsave_data.dtag << 29) | (fsave_data.wbte15 << 20)); // DTAG
 			ad += 4;
-			x_cp_put_long (ad, (fsave_data.e1 << 26) | (fsave_data.e3 << 25) | (fsave_data.t << 20));
+			x_cp_put_long (ad, (fsave_data.e1 << 26) | (fsave_data.e3 << 25) | fsave_data.sx | (fsave_data.t << 20));
 			ad += 4;
 			x_cp_put_long(ad, fsave_data.fpt[0]); // FPTS/FPTE
 			ad += 4;
@@ -3361,6 +3367,59 @@ void fpuop_save (uae_u32 opcode)
 }
 
 static bool fp_arithmetic(fpdata *src, fpdata *dst, int extra);
+
+// 68040 FRESTORE of a busy or unimplemented instruction frame with E1 or E3
+// set: the exception it holds is pending again and the next floating-point
+// instruction takes it (pre-instruction, format $0), as one detected by the
+// FPU would be. The M68040 FPSP reports an enabled exception of an emulated
+// instruction this way (gen_except.sa) and the exception's handler then
+// writes the destination from the frame. A later FSAVE gives the frame back.
+// The vector: a nonmaskable SNAN, OPERR, OVFL or UNFL the frame carries in
+// NMCEXC, else the highest exception the FPSR (or the frame's FPSR copy)
+// has enabled in the FPCR.
+static void fpu_restore_040_exception(uaecptr frame, uae_u32 frame_size)
+{
+	const bool busy = frame_size == 0x60;
+	// a: the STAG long word; CMDREG3B and NMNEXC/NMCEXC precede it (not in
+	// the $40 unimplemented frame), CMDREG1B, DTAG, E1/E3, FPTEMP and ETEMP follow
+	const uaecptr a = frame + (busy ? 0x3c : (frame_size == 0x30 ? 0x0c : 0x04));
+	const uae_u32 e = x_cp_get_long(a + 0x0c);
+	if (!(e & ((1 << 26) | (1 << 25))))
+		return;
+	reset_fsave_data();
+	if (busy) {
+		fsave_data.wbt[0] = x_cp_get_long(frame + 0x18);
+		fsave_data.wbt[1] = x_cp_get_long(frame + 0x1c);
+		fsave_data.wbt[2] = x_cp_get_long(frame + 0x20);
+		fsave_data.shadow = x_cp_get_long(frame + 0x24);
+		fsave_data.fpiarcu = x_cp_get_long(frame + 0x28);
+	}
+	if (frame_size != 0x28) {
+		fsave_data.cmdreg3b = x_cp_get_long(a - 8) >> 16;
+		fsave_data.nmexc = x_cp_get_long(a - 4);
+	}
+	uae_u32 v = x_cp_get_long(a);
+	fsave_data.stag = v >> 29;
+	fsave_data.wbtm66 = (v >> 26) & 1;
+	fsave_data.grs = (v >> 23) & 7;
+	fsave_data.cmdreg1b = x_cp_get_long(a + 4) >> 16;
+	v = x_cp_get_long(a + 8);
+	fsave_data.dtag = v >> 29;
+	fsave_data.wbte15 = (v >> 20) & 1;
+	fsave_data.e1 = (e >> 26) & 1;
+	fsave_data.e3 = (e >> 25) & 1;
+	fsave_data.sx = e & ((1 << 24) | (1 << 23));
+	fsave_data.t = (e >> 20) & 1;
+	for (int i = 0; i < 3; i++) {
+		fsave_data.fpt[i] = x_cp_get_long(a + 0x10 + 4 * i);
+		fsave_data.et[i] = x_cp_get_long(a + 0x1c + 4 * i);
+	}
+	regs.fpu_state = 1;
+	regs.fpu_exp_state = busy ? 2 : 1;
+	uae_u32 exception = (((fsave_data.nmexc >> 16) & 0xf) << 11)
+		| ((regs.fpsr | fsave_data.shadow) & regs.fpcr & 0xff00);
+	regs.fp_exp_pend = fpsr_get_vector(exception);
+}
 
 void fpuop_restore (uae_u32 opcode)
 {
@@ -3496,11 +3555,13 @@ retry:
 					} else {
 						write_log(_T("FRESTORE resume of opclass %d instruction not supported %08x\n"), opclass, ad_orig);
 					}
+				} else {
+					fpu_restore_040_exception(ad_orig, frame_size);
 				}
 
 			} else if (frame_size == 0x30 || frame_size == 0x28) { // unimp
 
-				// TODO: restore frame contents
+				fpu_restore_040_exception(ad_orig, frame_size);
 				ad += frame_size;
 
 			} else if (frame_size == 0x00) { // idle
