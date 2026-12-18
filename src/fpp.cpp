@@ -4055,7 +4055,12 @@ static void fpuop_arith_regmem(uae_u32 opcode, uae_u16 extra, uaecptr pc, const 
 		regs.fp[reg] = dst;
 	}
 
-	if (nonmaskable) {
+	// The 68060 takes OVFL and UNFL even when the FPCR does not enable them, so
+	// that the FPSP can supply the result. With an FP data register destination
+	// it is a pre-instruction exception at the next floating-point instruction
+	// (format $0), as an enabled one is, and an FSAVE before then catches it
+	// (MC68060UM 6.6.4, 6.6.5). Only FMOVE out takes it at once (opclass 3).
+	if (nonmaskable && currprefs.cpu_model != 68060) {
 		fp_exception_pending(false, false);
 	}
 }
