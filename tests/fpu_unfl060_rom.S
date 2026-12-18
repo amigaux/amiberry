@@ -23,7 +23,11 @@
 |   +0x30  the long word at the FMOVE destination (preset 5a5a5a5a)
 | Kinds: 0 FMUL.X FP1,FP0 then FMOVE.X FP0,FP2; 1 FMUL.X FP1,FP0 then
 | FSAVE; 2 FMOVE.S FP0,<mem> then FMOVE.X FP0,FP2; 3 FDIV.X FP1,FP0 then
-| FMOVE.X FP0,FP2.
+| FMOVE.X FP0,FP2; 4 FMOVE.X FP0,FP0 then FSAVE, then FMOVEM.X FP0,<mem>;
+| 5 FMOVE.X FP0,FP0 then FMOVEM.X FP0,<mem>; 6 FMOVE.X <mem>,FP0 (operand 1)
+| then FMOVE.X FP0,FP2; 7 FMOVE.X <mem>,FP0 (operand 2) then FMOVEM.X
+| FP0,<mem>, the sequence the M68060SP's FMOD/FREM use for an infinite
+| divisor (smod_nrm/srem_nrm, with the caller's FPCR).
 | DONE (0xfff4) is set to 0x600df00d at the end; UNEXP (0xfff0) is set by any
 | other exception (vector offset in the low word) and the ROM stops.
 |
@@ -105,6 +109,7 @@ loop:
 	lea	ops,%a0
 	move.l	(%a0,%d0.l*4),%a0
 	move.l	%a0,OPADDR
+	lea	12(%a3),%a4
 	fmove.l	24(%a3),%fpcr
 	fmove.l	#0,%fpsr
 	jmp	(%a0)
@@ -124,6 +129,27 @@ op_out:	fmove.s	%fp0,(%a1)
 	moveq	#1,%d1
 	addq.l	#1,%d1
 	fmove.x	%fp0,%fp2
+	bra	after
+op_movsave: fmove.x %fp0,%fp0
+	moveq	#1,%d1
+	addq.l	#1,%d1
+	fsave	(%a2)
+	fmovem.x %fp0,(%a1)
+	bra	after
+op_movmovem: fmove.x %fp0,%fp0
+	moveq	#1,%d1
+	addq.l	#1,%d1
+	fmovem.x %fp0,(%a1)
+	bra	after
+op_movmem: fmove.x (%a3),%fp0
+	moveq	#1,%d1
+	addq.l	#1,%d1
+	fmove.x	%fp0,%fp2
+	bra	after
+op_memmovem: fmove.x (%a4),%fp0
+	moveq	#1,%d1
+	addq.l	#1,%d1
+	fmovem.x %fp0,(%a1)
 	bra	after
 op_div:	fdiv.x	%fp1,%fp0
 	moveq	#1,%d1
@@ -185,7 +211,8 @@ unexp:
 
 	.balign	4
 ops:
-	.long	op_mul, op_mulsave, op_out, op_div
+	.long	op_mul, op_mulsave, op_out, op_div, op_movsave, op_movmovem, op_movmem
+	.long	op_memmovem
 
 	| operand 1 (extended), operand 2 (extended), FPCR, kind
 	.balign	4
@@ -201,4 +228,11 @@ cases:
 	.long	0x3f7a0000, 0x84000000, 0x00800000, 0x00000000, 0x00000000, 0x00000000, 0x0000, 2	| FMOVE.S out tiny, enables 0
 	.long	0x40c70000, 0xc0000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x0000, 2	| FMOVE.S out huge, enables 0
 	.long	0x3fff0000, 0xc0000000, 0x00000000, 0x3fff0000, 0xc0000000, 0x00000000, 0x0000, 0	| FMUL 1.5*1.5, enables 0
+	.long	0x3bdb0000, 0x90000000, 0x00000004, 0x00000000, 0x00000000, 0x00000000, 0x0060, 4	| FMOVE.X FP0,FP0 sgl RM tiny, FSAVE next
+	.long	0x3bdb0000, 0x90000000, 0x00000004, 0x00000000, 0x00000000, 0x00000000, 0x00a0, 5	| FMOVE.X FP0,FP0 dbl RM tiny, FMOVEM next
+	.long	0xbf730000, 0x80000000, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x0040, 5	| FMOVE.X FP0,FP0 sgl RN tiny, FMOVEM next
+	.long	0x3bdb0000, 0x90000000, 0x00000004, 0x00000000, 0x00000000, 0x00000000, 0x00a0, 6	| FMOVE.X <mem>,FP0 dbl RM tiny
+	.long	0x43fe0000, 0xffffffff, 0xffffffff, 0x00000000, 0x00000000, 0x00000000, 0x00b0, 5	| FMOVE.X FP0,FP0 dbl RP huge, FMOVEM next
+	.long	0x3fff0000, 0xc0000000, 0x00000000, 0xbf6a0000, 0x80000000, 0x00000000, 0x0060, 7	| FMOVE.X <mem>,FP0 sgl RM -2^-149, FMOVEM next
+	.long	0x3fff0000, 0xc0000000, 0x00000000, 0x407f0000, 0x80000000, 0x00000000, 0x0040, 7	| FMOVE.X <mem>,FP0 sgl RN 2^128, FMOVEM next
 	.long	0, 0, 0, 0, 0, 0, 0, -1
