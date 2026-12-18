@@ -2,6 +2,12 @@
 
 This file lists this fork's own changes against upstream Amiberry (BlitterStudio/amiberry); the upstream commit last merged is `9a509cc`. More detail is in [docs/amix-fork.md](docs/amix-fork.md).
 
+## 2026-12-18 — 68060: a disabled OVFL/UNFL waits for the next FP instruction (48c6fd4)
+
+- A 68060 still takes an OVFL or UNFL exception when the FPCR does not enable it, so that the M68060 FPSP can supply the result. When the destination is an FP data register, that exception is now held until the next floating-point instruction and taken there as a pre-instruction exception (format $0, with that instruction's PC), the same way an enabled one already was; an FSAVE before then saves it in an EXCP frame instead. Before this change the emulator took it at once as a post-instruction exception (format $3), which inside the FPSP's own supervisor code (for example its FSCALE emulation) became a kernel fault that a real 68060 never shows. FMOVE out (opclass 3) still takes it at once. Sources: MC68060UM 6.6.4 and 6.6.5, fpsp.s `_fpsp_unfl`, and a real 68060. The 68040 and 68881/68882 are not changed. Exact and softfloat cores; the host core takes no FP exceptions.
+- Test: `tests/test_fpu_unfl060.sh` (58 checks on a 68060 and a 68040; 18 fail without this change). Not in upstream.
+- Open: an opclass 0/2 unsupported-data-type exception on a 68060 stacks format $3 where the manual gives $0; with INEX2 enabled a dyadic instruction writes its destination before the trap.
+
 ## 2026-12-16 — 68030 MMU: fixup step without a negative shift (e9477d9)
 
 The register fixup step, used when framing and when undoing a held prefetch fault, is computed by shifting the positive operand size and then applying the sign; shifting a negative value is undefined in C++17. Upstream follow-up by Dimitris Panokostas (6ad0ebb) to the merged pull request; behaviour unchanged, and the 68030 rig rows are identical.
