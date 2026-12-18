@@ -23,6 +23,9 @@ class FpuExceptionRegressions(unittest.TestCase):
             "static inline bool fp_exception_pending(bool pre, bool source_ea_completed)",
             "static void fp_unimp_instruction_exception_pending(",
             "void fpuop_trapcc (", "void fpuop_bcc(",
+            "static uae_u32 fpsr_get_vector(uae_u32 exception)",
+            "static void reset_fsave_data(void)",
+            "static void fpu_restore_040_exception(",
             "void fpuop_restore (",
         ))
         driver = r"""
@@ -49,7 +52,10 @@ struct {
     fpdata fp[8];
 } regs;
 struct { int reg; uae_u32 value; } mmufixup[1];
-struct { uae_u32 eo[3], et[3], fpt[3], cmdreg1b, ccr; } fsave_data;
+struct {
+    uae_u32 ccr, eo[3], v, fpiarcu, cmdreg3b, cmdreg1b, stag, dtag, e1, e3, t;
+    uae_u32 fpt[3], et[3], wbt[3], grs, wbte15, wbtm66, shadow, nmexc, sx;
+} fsave_data;
 static bool support_exceptions = true, fpu_mmu_fixup;
 static int warned, vector, condition;
 static uae_u32 pc = 0x200, frame;
@@ -64,7 +70,11 @@ static void fpu_op_illg(uae_u32, uaecptr, bool, uaecptr) { assert(false); }
 static void m68k_setpc(uaecptr p) { pc = p; }
 static uaecptr m68k_getpc() { return pc; }
 static int get_fp_ad(uae_u32, uaecptr *ad, bool *) { *ad = 0x100; return 1; }
-static uae_u32 x_cp_get_long(uaecptr ad) { return ad == 0x100 ? frame : 0; }
+static uae_u32 mem[0x40]; // the frame after its first long word, from 0x104
+static uae_u32 x_cp_get_long(uaecptr ad)
+{
+    return ad == 0x100 ? frame : (ad > 0x100 && ad < 0x200 ? mem[(ad - 0x100) / 4] : 0);
+}
 static int get_fpu_version(int model) { return model == 68040 ? 0x40 : 0x1f; }
 static void fpu_null() { regs.fpu_state = 0; }
 static void fpp_to_exten_fmovem(fpdata *, uae_u32, uae_u32, uae_u32) {}
@@ -73,7 +83,6 @@ static void fpsr_clear_status() {}
 static bool fp_arithmetic(fpdata *, fpdata *, int) { return false; }
 static bool fpsr_check_arithmetic_exception(
     uae_u32, fpdata *, uae_u32, uae_u16, uae_u32, bool, uaecptr) { return false; }
-static int fpsr_get_vector(uae_u32) { return 0; }
 // Cycle-exact FPU timing does not take part in these checks.
 static void fpu_timing_begin() {}
 static void fpu_timing_cond(int, int) {}
@@ -140,6 +149,28 @@ int main()
         frame = bad.frame;
         fpuop_restore(0xf350);
         assert(vector == 14 && regs.fp_exception);
+    }
+    // 68040: a busy or unimplemented instruction frame with E3 or E1 set
+    // leaves its exception pending; without E1/E3 nothing is pending
+    struct Held { uae_u32 frame, eoffset, e, fpsr, fpcr; int vector, state; };
+    currprefs.fpu_model = 68040;
+    for (Held held : {Held{0x40600000, 0x48, 1u << 25, 0x0a00, 0x0800, 51, 2},
+                      Held{0x40600000, 0x48, 1u << 26, 0x2000, 0x2000, 52, 2},
+                      Held{0x40600000, 0x48, 1u << 25, 0x0a00, 0x0000, 0, 2},
+                      Held{0x40600000, 0x48, 0, 0x0a00, 0x0800, 0, 0},
+                      Held{0x40280000, 0x10, 1u << 26, 0x0400, 0x0400, 50, 1}}) {
+        regs = {};
+        vector = 0;
+        for (uae_u32 &w : mem)
+            w = 0;
+        frame = held.frame;
+        mem[held.eoffset / 4] = held.e;
+        regs.fpsr = held.fpsr;
+        regs.fpcr = held.fpcr;
+        fpuop_restore(0xf350);
+        assert(!vector && !regs.fp_exception);
+        assert(regs.fp_exp_pend == held.vector && regs.fpu_exp_state == held.state);
+        assert(fsave_data.e3 == (held.e >> 25 & 1) || !held.e);
     }
     currprefs.fpu_model = 68060;
     regs = {};
