@@ -56,6 +56,7 @@ BEHAVIORAL_TESTS=(
 	"test_fpu_operr040.sh"
 	"test_fpu_unfl040.sh"
 	"test_fpu_unfl060.sh"
+	"test_fpu_frestore040.sh"
 	"test_wd33c93.sh"
 	"test_settings_roundtrip.sh"
 	"test_settings_presets.sh"
