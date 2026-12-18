@@ -2,6 +2,13 @@
 
 This file lists this fork's own changes against upstream Amiberry (BlitterStudio/amiberry); the upstream commit last merged is `9a509cc`. More detail is in [docs/amix-fork.md](docs/amix-fork.md).
 
+## 2026-12-18 — 68040 FRESTORE of a frame holding an exception (94b8074, a5f9f1c)
+
+- The M68040 FPSP reports an enabled exception of an instruction it emulates (FMOD, FREM, FSCALE and the other unimplemented ones) by setting E3 or E1 in the 68040 busy frame and restoring it with FRESTORE; the FPU then takes the exception at the next floating-point instruction, and that handler writes the destination from the frame. The emulated 68040 dropped such a frame: with UNFL or OVFL enabled, FMOD/FREM/FSCALE raised no exception, and FSCALE left its own source operand in FP0.
+- A busy or unimplemented-instruction frame with E1 or E3 set now leaves its exception pending as a pre-instruction exception (format $0) at the next FP instruction. The vector is a nonmaskable one held in NMCEXC, else the highest exception enabled by FPCR in FPSR or in the frame's FPSR copy. A later FSAVE gives the frame back, including the FPSR copy, NMNEXC/NMCEXC and the S/X bits. Sources: MC68040UM 9.7 and the FPSP's gen_except.sa; no 68040 hardware was at hand. 68060 and 6888x are unchanged.
+- Test: `tests/test_fpu_frestore040.sh` (30 checks on a 68040; 27 fail without the change). Not in upstream.
+- Limit: a savestate taken between such an FRESTORE and the handler's FSAVE keeps the pending vector, the E bits and WBTEMP/FPTEMP, but not the FPSR copy, NMNEXC/NMCEXC and S/X.
+
 ## 2026-12-18 — 68060 deferred OVFL/UNFL: FMOVE.X cases, FSAVE and FMOVEM (8cc694e)
 
 - `tests/test_fpu_unfl060.sh` also covers rounding to single or double: FMOVE.X FP0,FP0 and FMOVE.X <mem>,FP0 producing a disabled UNFL or OVFL, followed by FSAVE (EXCP frame with the exception; nothing is taken afterwards) or FMOVEM (format $0 pre-instruction exception at the FMOVEM, register unchanged), after MC68060UM 6.6.4, 6.6.5 and 6.7. One case is the M68060SP's FMOD/FREM sequence for an infinite divisor. 93 checks; 39 fail on the build before 48c6fd4. No emulator change. Not in upstream.
