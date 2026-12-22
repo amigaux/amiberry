@@ -2,6 +2,13 @@
 
 This file lists this fork's own changes against upstream Amiberry (BlitterStudio/amiberry); the upstream commit last merged is `9a509cc`. More detail is in [docs/amix-fork.md](docs/amix-fork.md).
 
+## 2026-12-22 — Z3660 ethernet raises INT6 (df6ecb3, f3b23d6)
+
+- With `eth_tap=`, the ETH interrupt now raises INT6 while CONFIG bit 0 enables it. It goes up when a frame lands in an empty backlog, when an ETH_RX leaves frames behind, and every 16 lines (about 1 ms, the firmware's nag) while frames wait. CONFIG 0 or 8|16 drops it. With the interrupt off, polled drivers see no change.
+- A frame takes its serial before the 32-slot free-slot check, so a frame dropped on a full backlog leaves a gap in the serials, as in firmware ethernet.c. Filtered and oversized frames take no serial.
+- The backlog and interrupt logic is in `src/include/z3660_eth_model.h`, with the host test `tests/test_z3660_eth_model.sh`. The exit log adds `backlog full` and `int6` counters.
+- Not modelled (docs/z3660-scsi.md): the nag's load-dependent period and its debug-console setting; a lost eth_rxkick; the z3660cfg.txt ethernet keys, which are fixed at their defaults; firmware without ETH_RXRING; the AUDIO and USB bits that share INT6. Not in upstream.
+
 ## 2026-12-18 — 68040 FRESTORE of a frame holding an exception (94b8074, a5f9f1c)
 
 - The M68040 FPSP reports an enabled exception of an instruction it emulates (FMOD, FREM, FSCALE and the other unimplemented ones) by setting E3 or E1 in the 68040 busy frame and restoring it with FRESTORE; the FPU then takes the exception at the next floating-point instruction, and that handler writes the destination from the frame. The emulated 68040 dropped such a frame: with UNFL or OVFL enabled, FMOD/FREM/FSCALE raised no exception, and FSCALE left its own source operand in FP0.
