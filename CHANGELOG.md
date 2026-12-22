@@ -2,6 +2,11 @@
 
 This file lists this fork's own changes against upstream Amiberry (BlitterStudio/amiberry); the upstream commit last merged is `9a509cc`. More detail is in [docs/amix-fork.md](docs/amix-fork.md).
 
+## 2026-12-22 — 68060 FPSR: integer FMOVE overflow INEX2, FCMP of equal negative values (6a9e22e, 115402a)
+
+- On a 68060, FMOVE.{B,W,L} FPn,<ea> of a value out of the destination's range now sets INEX2 and AINEX together with OPERR and IOP when the value is not an integer (FPSR 00002288), as a real 68060 does: 70000.7 to a byte or word and -129.5 to a byte, in every rounding mode, measured on an A4000T. An integer, infinity or NaN out of range still sets OPERR alone. The stored integer is unchanged. The 68040 (whose FPSP sets OPERR alone) and the 68881/68882 are not changed. Test: `tests/test_fpu_intout060.sh`. The .l case and a value that overflows only after rounding follow the rule but are not measured on hardware.
+- On a 68060, FCMP of two equal negative finite nonzero values (-1.0, -pi, a negative denormal through the FPSP) now sets N together with Z, as a real 68060 does (49 of 9216 measured compares). The FBcc predicates are unchanged. The 68040, 68881/68882 and the host core are not changed. Test: `tests/test_fpu_fcmp.sh`. Exact and softfloat cores. Not in upstream.
+
 ## 2026-12-22 — Z3660 ethernet raises INT6 (df6ecb3, f3b23d6)
 
 - With `eth_tap=`, the ETH interrupt now raises INT6 while CONFIG bit 0 enables it. It goes up when a frame lands in an empty backlog, when an ETH_RX leaves frames behind, and every 16 lines (about 1 ms, the firmware's nag) while frames wait. CONFIG 0 or 8|16 drops it. With the interrupt off, polled drivers see no change.
