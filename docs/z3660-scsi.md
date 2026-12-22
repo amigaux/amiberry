@@ -277,10 +277,33 @@ While enabled, ETH is raised when a frame lands in an empty backlog, when an
 firmware's nag period) while frames wait. Emptying the backlog does not drop
 it. With the interrupt disabled nothing is raised and a driver polls.
 
-Differences from metal: frames arrive and the nag runs at line granularity
-(the firmware's nag counts main-loop passes, so its period varies with load);
-a reset empties the backlog, disables the interrupt and restarts the serial
-count.
+Differences from metal, and what is not modelled:
+
+* **Nag period.** Here it is a fixed 16 lines. The firmware counts main-loop
+  passes up to `eth_backlog_nag_counter_max` (1500), so its period varies
+  with the board's load, and its debug console can move the limit at run
+  time (`NAG ETH`, in steps of 100). Neither is modelled.
+* **`eth_rxkick` timing.** Frames are taken from the host once per emulated
+  line, and a frame into an empty backlog raises ETH in that same line. The
+  firmware raises it on the next main-loop pass after the GEM delivers the
+  frame, and a kick lost to its unlocked counter increment falls back to the
+  nag; a lost kick is not modelled.
+* **Configuration keys.** The firmware reads `eth_reraise`, `eth_rxkick`,
+  `eth_taildrop`, `eth_tx_poll` and `eth_adv1000` from `z3660cfg.txt`. Only
+  the first three change what the Amiga sees, and the model has them fixed
+  at their defaults (on), with no option to change them. With
+  `eth_taildrop NO` the firmware empties the whole backlog on overflow,
+  losing every frame not yet fetched; that is not modelled.
+* **`ETH_RXRING` builds only.** The model is the firmware built with an RX
+  descriptor ring (the default now), whose backlog holds 32 frames. A build
+  with `ETH_RXRING 0` (the single descriptor of the 1.0 release) counts its
+  backlog to 64, into the TX staging area; that is not modelled.
+* **Shared INT6.** On the board one INT6 carries three `INT_STATUS` bits:
+  ETH (bit 0), AUDIO (bit 1) and USB (bit 2). Only ETH is modelled; bits 1
+  and 2 read 0. An interrupt server must still check bit 0 before taking an
+  INT6 as its own, as it must for every other EXTER source.
+* A reset empties the backlog, disables the interrupt and restarts the
+  serial count.
 
 If the tap cannot be found or opened the log says so and the board falls back
 to the identity model (no link); `eth_none` overrides `eth_tap`. The log
