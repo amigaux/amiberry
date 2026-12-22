@@ -302,7 +302,10 @@ static inline flag get_default_nan_mode(float_status *status)
 | Special flags for indicating some unique behavior is required.
 *----------------------------------------------------------------------------*/
 enum {
-	cmp_signed_nan = 0x01, addsub_swap_inf = 0x02, infinity_clear_intbit = 0x04
+	cmp_signed_nan = 0x01, addsub_swap_inf = 0x02, infinity_clear_intbit = 0x04,
+	// 68060: a conversion to an integer that overflows (invalid) also
+	// raises inexact when the value is not an integer
+	int_overflow_inexact = 0x08
 };
 
 static inline void set_special_flags(uint8_t flags, float_status *status)
@@ -320,6 +323,10 @@ static inline int8_t faddsub_swap_inf(float_status *status)
 static inline int8_t inf_clear_intbit(float_status *status)
 {
 	return status->floatx80_special_flags & infinity_clear_intbit;
+}
+static inline int8_t fint_overflow_inexact(float_status *status)
+{
+	return status->floatx80_special_flags & int_overflow_inexact;
 }
 
 /*----------------------------------------------------------------------------

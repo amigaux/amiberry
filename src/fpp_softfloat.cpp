@@ -389,14 +389,34 @@ static void from_exten_fmovem(fpdata *fpd, uae_u32 *wrd1, uae_u32 *wrd2, uae_u32
 	*wrd3 = (uae_u32)fpd->fpx.low;
  }
 
+// a finite value with a nonzero fraction (NaN, infinity and zero: false)
+static bool fx80_has_fraction(floatx80 a)
+{
+	const int32_t e = (a.high & 0x7fff) - 0x3fff;
+	if ((a.high & 0x7fff) == 0x7fff || a.low == 0)
+		return false;
+	if (e < 0)
+		return true;
+	return e < 63 && (a.low << (e + 1)) != 0;
+}
+
 static uae_s64 to_int(fpdata *src, int size)
 {
+	const uint8_t before = fs.float_exception_flags;
+	uae_s64 v;
 	switch (size) {
-		case 0: return floatx80_to_int8(src->fpx, &fs);
-		case 1: return floatx80_to_int16(src->fpx, &fs);
-		case 2: return floatx80_to_int32(src->fpx, &fs);
+		case 0: v = floatx80_to_int8(src->fpx, &fs); break;
+		case 1: v = floatx80_to_int16(src->fpx, &fs); break;
+		case 2: v = floatx80_to_int32(src->fpx, &fs); break;
 		default: return 0;
-	 }
+	}
+	// 68060: an out-of-range value (OPERR) that is not an integer also sets
+	// INEX2, as a real 68060 does. The M68040 FPSP sets OPERR alone
+	// (res_func.sa int_operr); the 6888x are not changed
+	if (fint_overflow_inexact(&fs) && !(before & float_flag_invalid)
+		&& (fs.float_exception_flags & float_flag_invalid) && fx80_has_fraction(src->fpx))
+		fs.float_exception_flags |= float_flag_inexact;
+	return v;
 }
 static void from_int(fpdata *fpd, uae_s32 src)
 {
@@ -1766,7 +1786,7 @@ void fp_init_softfloat(int fpu_model)
 	if (fpu_model == 68040) {
 		set_special_flags(cmp_signed_nan, &fs);
 	} else if (fpu_model == 68060) {
-		set_special_flags(infinity_clear_intbit, &fs);
+		set_special_flags(infinity_clear_intbit | int_overflow_inexact, &fs);
 	} else {
 		set_special_flags(addsub_swap_inf, &fs);
 	}
