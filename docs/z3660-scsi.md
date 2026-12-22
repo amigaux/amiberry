@@ -257,27 +257,36 @@ station address stays what `mac=` says.
 z3660_rom_options=eth_tap=tap0,mac=02:00:00:00:36:61
 ```
 
-The model is the firmware's (`ethernet.c`, `rtg/rtg.c`, `memorymap.h`):
+The model is the firmware's (`ethernet.c`, `rtg/rtg.c`, `memorymap.h`, with
+`ETH_RXRING` and the default `eth_taildrop`, `eth_rxkick` and `eth_reraise`);
+its backlog and interrupt logic is `src/include/z3660_eth_model.h`, tested by
+`tests/test_z3660_eth_model.sh`:
 
 | what | here |
 |---|---|
-| RX backlog | `0x07ED0000`, 2048-byte slots; each frame is `[len.w][serial.w][frame]`, serial a 16-bit count of received frames starting at 1 |
+| RX backlog | `0x07ED0000`, 32 slots of 2048 bytes; each frame is `[len.w][serial.w][frame]`, serial a 16-bit count of received frames starting at 1, taken before the free-slot check: a frame that finds all 32 slots taken is dropped and leaves a gap in the serials |
 | `ETH_RX_ADDRESS` | `0x07ED0000 + consumed * 2048` |
 | `ETH_RX` | advances `consumed`; when it reaches the backlog both restart at 0 and the last serial is copied into slot 0, so a driver comparing serials stops |
-| receive filter | own unicast MAC and broadcast (the GEM defaults: no multicast, no promiscuous); FCS not included; short frames padded to 60 |
+| receive filter | own unicast MAC and broadcast (the GEM defaults: no multicast, no promiscuous); FCS not included; short frames padded to 60; filtered and oversized frames use no serial |
 | `ETH_TX` | sends the frame staged at `0x07EE0000` with the written length; reads 0 after a send |
-| `INT_STATUS` | ETH (bit 0) while enabled by `CONFIG` bit 0 and frames wait; `CONFIG` `8\|16` acks |
+| `CONFIG` | bit 0 enables the ETH interrupt; a write without bit 0 (and without bit 3) disables and clears it; `8\|16` acknowledges it |
+| `INT_STATUS` | ETH (bit 0) while the ETH interrupt is raised; it holds INT6 (INTREQ EXTER) until acknowledged or disabled, so clearing EXTER alone brings it back |
 
-Differences from metal: the backlog holds 32 slots and drops a frame that
-arrives when it is full (the firmware counts to 64, into the TX area, then
-restarts the backlog); the ETH interrupt is a status bit only, INT6 is not
-raised, so a driver must poll (the Amix `z3660eth` does); a reset empties the
-backlog and restarts the serial count.
+While enabled, ETH is raised when a frame lands in an empty backlog, when an
+`ETH_RX` leaves frames in the backlog, and every 16 lines (about 1 ms, the
+firmware's nag period) while frames wait. Emptying the backlog does not drop
+it. With the interrupt disabled nothing is raised and a driver polls.
+
+Differences from metal: frames arrive and the nag runs at line granularity
+(the firmware's nag counts main-loop passes, so its period varies with load);
+a reset empties the backlog, disables the interrupt and restarts the serial
+count.
 
 If the tap cannot be found or opened the log says so and the board falls back
 to the identity model (no link); `eth_none` overrides `eth_tap`. The log
 carries `Z3660: ethernet tap '<name>' bound, <mac>`, `Z3660: ethernet link up`
-and, at exit, the RX/TX counters.
+and, at exit, the RX/TX counters (`backlog full`: frames dropped on a full
+backlog; `int6`: times the ETH interrupt went up).
 
 ## Tracing the mailbox
 

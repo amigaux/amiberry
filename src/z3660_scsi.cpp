@@ -47,6 +47,7 @@
 #include "ethernet.h"
 #include "uaenet.h"
 #include "z3660_scsi.h"
+#include "z3660_eth_model.h"
 
 /* --- Board geometry ------------------------------------------------------ */
 
@@ -222,7 +223,6 @@ struct z3660_state {
 	/* ethernet (z3660_rom_options: eth_identity|eth_none, mac=, eth_tap=) */
 	int eth_mode;
 	uae_u8 eth_mac[6];
-	uae_u32 eth_config;
 	uae_u32 eth_tx_result;
 	int eth_logged;
 	/* eth_tap: host backend and the firmware's backlog state */
@@ -230,10 +230,7 @@ struct z3660_state {
 	struct netdriverdata *eth_ndd;
 	void *eth_sysdata;
 	uae_u8 *eth_frames;				/* board+0x07ED0000..0x07F00000 */
-	int eth_backlog;				/* frames_backlog */
-	int eth_consumed;				/* frames_received_from_backlog */
-	uae_u16 eth_serial;				/* frame_serial */
-	bool eth_int_pending;
+	z3660_eth::Backlog eth_rx;		/* RX backlog + ETH interrupt (INT6) */
 	int eth_tx_len;
 	uae_u32 eth_rx_frames, eth_rx_filtered, eth_rx_dropped;
 	uae_u32 eth_tx_frames, eth_tx_nolink, eth_tx_errors;
@@ -790,43 +787,42 @@ static void z3660_reg_write(uae_u32 reg, uae_u32 val)
  * Tap (eth_tap=<ifname>). The same register file with a link: frames go to
  * and come from a host tap (or a bridge, on which a tap is created) through
  * the uaenet backend. The frame model is the firmware's (ethernet.c,
- * rtg/rtg.c, memorymap.h):
+ * rtg/rtg.c, memorymap.h; the backlog and interrupt logic is in
+ * z3660_eth_model.h):
  *
- *   RX backlog  board+0x07ED0000, 2048-byte slots; a received frame is stored
- *               at slot[backlog] as [len.w][serial.w][frame] (RX_FRAME_PAD 4),
- *               payload first, len and serial last; serial is a 16-bit count
- *               of every received frame, starting at 1 (ethernet.c
- *               xEmacPsRecvHandler)
+ *   RX backlog  board+0x07ED0000, 32 slots of 2048 bytes; a received frame is
+ *               stored at slot[backlog] as [len.w][serial.w][frame]
+ *               (RX_FRAME_PAD 4); serial is a 16-bit count of every frame the
+ *               GEM accepts, starting at 1, taken before the free-slot check
+ *               (ethernet.c xEmacPsRecvHandler), so a frame dropped on a full
+ *               backlog (eth_taildrop) leaves a gap in the serials
  *   RX_ADDR     backlog + consumed*2048 (ethernet_current_receive_ptr)
  *   ETH_RX      ethernet_receive_frame(): consumed++; once consumed reaches
  *               backlog both reset to 0 and the consumed slot's serial is
  *               copied into slot 0, so a driver comparing serials stops there
  *   filter      the GEM's default options: own unicast MAC and broadcast
  *               only, FCS stripped; frames shorter than 60 bytes are padded
- *               to the wire minimum
+ *               to the wire minimum; these and oversized frames use no serial
  *   ETH_TX      the frame staged at board+0x07EE0000 is sent with the written
  *               length; the register then reads 0 (sent)
- *   INT_STATUS  ETH (bit 0) pends while the ETH interrupt is enabled
- *               (CONFIG bit 0) and the backlog is not empty; CONFIG 8|16 acks
+ *   CONFIG      bit 0 enables the ETH interrupt, 0 disables and clears it;
+ *               8|16 acknowledges it
+ *   INT_STATUS  ETH (bit 0) while the ETH interrupt is raised; it drives the
+ *               Amiga's INT6 (INTREQ EXTER) until acknowledged or disabled.
+ *               While enabled it is raised when a frame lands in an empty
+ *               backlog, when a release leaves frames behind, and about every
+ *               millisecond while frames wait
  *
- * Approximated: the backlog holds 32 slots (the 64 KB the memory map gives
- * it and the bound drivers check against; the firmware counts to 64 into
- * the TX area) and a frame arriving at a full backlog is dropped, where the
- * firmware drops it and restarts the backlog at slot 0. The ETH interrupt is
- * a status bit only: INT6 is not raised (the Amix driver polls). A reset
- * clears the backlog and restarts the serial count.
+ * A reset clears the backlog, disables the interrupt and restarts the serial
+ * count.
  *
  * eth_none restores the unmodelled window (all reads 0), which is what makes a
  * driver's "no ethernet" path reachable on the bench.
  */
 #define ETH_TX_FRAME	0x07EE0000	/* TX staging frame                    */
-#define ETH_FRAME_SIZE	2048
-#define ETH_RX_PAD		4			/* [len.w][serial.w] slot header        */
-#define ETH_RX_SLOTS	32
-#define ETH_MIN_FRAME	60
-#define ETH_MAX_FRAME	1518
+#define ETH_FRAME_SIZE	z3660_eth::frame_size
+#define ETH_MAX_FRAME	z3660_eth::max_frame
 #define ETH_WINDOW_SIZE	(ETH_FRAMES_END - ETH_RX_BACKLOG)
-#define ETH_INT_ETH		1
 
 static bool eth_on(void)
 {
@@ -855,9 +851,18 @@ static void eth_log(const TCHAR *dir, uae_u32 off, int size, uae_u32 v)
 #endif
 }
 
-static uae_u8 *eth_slot(int n)
+/* INT6 follows the ETH interrupt: asserted while it is up, re-asserted when
+ * the Amiga clears INTREQ EXTER before acknowledging the card */
+static void eth_rethink(void)
 {
-	return z3660.eth_frames + n * ETH_FRAME_SIZE;
+	if (z3660.enabled && eth_tap_up() && z3660.eth_rx.eth)
+		safe_interrupt_set(IRQ_SOURCE_CPUBOARD, 0, true);
+}
+
+static void eth_irq_update(bool was)
+{
+	if (!was && z3660.eth_rx.eth)
+		devices_rethink_all(eth_rethink);
 }
 
 /* uaenet delivers host frames here, on the emulation thread (receive_poll). */
@@ -872,22 +877,14 @@ static void eth_gotfunc(void *dev, const uae_u8 *data, int len)
 		z3660.eth_rx_filtered++;
 		return;
 	}
-	if (len > ETH_MAX_FRAME || z3660.eth_backlog >= ETH_RX_SLOTS) {
-		z3660.eth_rx_dropped++;
+	if (len > ETH_MAX_FRAME) {
+		z3660.eth_rx_dropped++;			/* the GEM refuses it: no serial */
 		return;
 	}
-	uae_u8 *s = eth_slot(z3660.eth_backlog);
-	int flen = len < ETH_MIN_FRAME ? ETH_MIN_FRAME : len;
-	memcpy(s + ETH_RX_PAD, data, len);
-	if (flen > len)
-		memset(s + ETH_RX_PAD + len, 0, flen - len);
-	z3660.eth_serial++;
-	s[0] = flen >> 8;
-	s[1] = flen & 0xff;
-	s[2] = z3660.eth_serial >> 8;
-	s[3] = z3660.eth_serial & 0xff;
-	z3660.eth_backlog++;
-	z3660.eth_rx_frames++;
+	if (z3660.eth_rx.receive(data, len))
+		z3660.eth_rx_frames++;
+	else
+		z3660.eth_rx_dropped++;			/* backlog full: the serial is used */
 }
 
 /* uaenet asks for the frame to send (ethernet_trigger, emulation thread). */
@@ -906,28 +903,10 @@ static void eth_hsync(void)
 {
 	if (!eth_tap_up())
 		return;
+	bool was = z3660.eth_rx.eth;
 	ethernet_receive_poll(z3660.eth_ndd, z3660.eth_sysdata);
-	/* rtg.c ethernet_thread: re-assert ETH while enabled and frames wait */
-	if ((z3660.eth_config & 1) && z3660.eth_backlog > 0)
-		z3660.eth_int_pending = true;
-}
-
-/* ethernet.c ethernet_receive_frame() */
-static void eth_rx_strobe(void)
-{
-	if (z3660.eth_backlog > 0) {
-		uae_u8 *old = eth_slot(z3660.eth_consumed);
-		z3660.eth_consumed++;
-		if (z3660.eth_consumed >= z3660.eth_backlog) {
-			uae_u8 s2 = old[2], s3 = old[3];
-			z3660.eth_backlog = 0;
-			z3660.eth_consumed = 0;
-			eth_slot(0)[2] = s2;
-			eth_slot(0)[3] = s3;
-		}
-	} else {
-		z3660.eth_consumed = 0;
-	}
+	z3660.eth_rx.tick();				/* rtg.c ethernet_thread */
+	eth_irq_update(was);
 }
 
 static uae_u32 eth_reg_read(uae_u32 reg)
@@ -942,11 +921,9 @@ static uae_u32 eth_reg_read(uae_u32 reg)
 	case ZZ_ETH_TX:
 		return z3660.eth_tx_result;
 	case ZZ_ETH_RX_ADDR:
-		return ETH_RX_BACKLOG + z3660.eth_consumed * ETH_FRAME_SIZE;
+		return ETH_RX_BACKLOG + z3660.eth_rx.rx_offset();
 	case ZZ_INT_STATUS:
-		if (eth_tap_up() && (z3660.eth_config & 1) && z3660.eth_int_pending)
-			return ETH_INT_ETH;
-		return 0;
+		return eth_tap_up() ? z3660.eth_rx.int_status() : 0;
 	default:
 		return 0xffffffff;			/* CONFIG and unlisted: no read case */
 	}
@@ -978,21 +955,17 @@ static void eth_reg_write(uae_u32 reg, uae_u32 val)
 	switch (reg) {
 	case ZZ_CONFIG:
 		/* rtg.c: bit 3 = ack (bit 4 ETH), else bit 0 = ETH interrupt enable */
-		if (val & 8) {
-			if (val & 16)
-				z3660.eth_int_pending = false;
-		} else {
-			z3660.eth_config = val;
-			if (!(val & 1))
-				z3660.eth_int_pending = false;
-		}
+		z3660.eth_rx.config_write(val);
 		break;
 	case ZZ_ETH_TX:
 		eth_send(val);
 		break;
 	case ZZ_ETH_RX:
-		if (eth_tap_up())
-			eth_rx_strobe();
+		if (eth_tap_up()) {
+			bool was = z3660.eth_rx.eth;
+			z3660.eth_rx.release();		/* ethernet_receive_frame() */
+			eth_irq_update(was);
+		}
 		break;
 	case ZZ_ETH_MAC_HI:
 		m[0] = (val >> 8) & 0xff;
@@ -1049,11 +1022,8 @@ static void eth_ring_reset(void)
 {
 	if (z3660.eth_frames)
 		memset(z3660.eth_frames, 0, ETH_WINDOW_SIZE);
-	z3660.eth_backlog = 0;
-	z3660.eth_consumed = 0;
-	z3660.eth_serial = 0;
-	z3660.eth_int_pending = false;
-	z3660.eth_config = 0;
+	z3660.eth_rx.frames = z3660.eth_frames;
+	z3660.eth_rx.reset();
 	z3660.eth_tx_result = 0;
 	z3660.eth_tx_len = 0;
 }
@@ -1062,14 +1032,16 @@ static void eth_close(void)
 {
 	if (z3660.eth_ndd) {
 		ethernet_close(z3660.eth_ndd, z3660.eth_sysdata);
-		write_log(_T("Z3660: ethernet tap '%s' closed: rx %u (filtered %u, dropped %u), tx %u (no link %u, errors %u)\n"),
+		write_log(_T("Z3660: ethernet tap '%s' closed: rx %u (filtered %u, dropped %u, backlog full %u), tx %u (no link %u, errors %u), int6 %u\n"),
 			z3660.eth_tapname, z3660.eth_rx_frames, z3660.eth_rx_filtered, z3660.eth_rx_dropped,
-			z3660.eth_tx_frames, z3660.eth_tx_nolink, z3660.eth_tx_errors);
+			z3660.eth_rx.dropped, z3660.eth_tx_frames, z3660.eth_tx_nolink, z3660.eth_tx_errors,
+			z3660.eth_rx.raised);
 	}
 	xfree(z3660.eth_sysdata);
 	xfree(z3660.eth_frames);
 	z3660.eth_sysdata = NULL;
 	z3660.eth_frames = NULL;
+	z3660.eth_rx.frames = NULL;
 	z3660.eth_ndd = NULL;
 }
 
@@ -1118,6 +1090,7 @@ static void eth_setup(struct romconfig *rc)
 	}
 	z3660.eth_logged = 0;
 	z3660.eth_rx_frames = z3660.eth_rx_filtered = z3660.eth_rx_dropped = 0;
+	z3660.eth_rx.stored = z3660.eth_rx.dropped = z3660.eth_rx.raised = 0;
 	z3660.eth_tx_frames = z3660.eth_tx_nolink = z3660.eth_tx_errors = 0;
 	z3660.eth_tapname[0] = 0;
 
@@ -1413,6 +1386,7 @@ bool z3660_scsi_init(struct autoconfig_info *aci)
 	device_add_exit(z3660_free, NULL);
 	device_add_reset(z3660_reset);
 	device_add_hsync(eth_hsync);
+	device_add_rethink(eth_rethink);
 	return true;
 }
 
