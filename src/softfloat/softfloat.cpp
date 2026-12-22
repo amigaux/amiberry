@@ -3386,7 +3386,7 @@ floatx80 floatx80_cmp( floatx80 a, floatx80 b, float_status *status )
     
     if ( aSig == 0 ) return packFloatx80( aSign, 0, 0 );
     
-    if ( aSign == bSign ) return packFloatx80( 0, 0, 0 );
+    if ( aSign == bSign ) return packFloatx80( fcmp_equal_signed(status) ? aSign : 0, 0, 0 );
     
     return packFloatx80( aSign, 0x3FFF, LIT64( 0x8000000000000000 ) );
     

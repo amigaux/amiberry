@@ -2,13 +2,16 @@
 """Behavioral test for the FCMP and FTST condition codes.
 
 Boots headless A4000s on a small test Kickstart, tests/fpu_fcmp_rom.S, which
-compares every pair of +inf, -inf, +0, -0, +1, -1 and NaN with FCMP (register
-to register, then with the double operand in memory), tests each of them and
--NaN with FTST, and stores the FPSR and the FBcc predicates that branched.
-Each run is checked against the MC68881/MC68882 FCMP condition-code table
-(dst - src: equal infinities and zeros set Z, two zeros take the
+compares every pair of +inf, -inf, +0, -0, +1, -1, -pi and NaN with FCMP
+(register to register, then with the double operand in memory), tests each
+of them and -NaN with FTST, and stores the FPSR and the FBcc predicates that
+branched. Each run is checked against the MC68881/MC68882 FCMP condition-code
+table (dst - src: equal infinities and zeros set Z, two zeros take the
 destination's sign, an infinite operand sets N or nothing and never I, NaN is
-unordered) and against the predicates of an IEEE compare. Runs (RUNS):
+unordered) and against the predicates of an IEEE compare. Two equal negative
+finite nonzero values set N with Z on the 68060, as a real 68060 does (-1.0
+and -pi, measured on an A4000T); the 68881/68882 and 68040 runs keep Z alone
+(not measured). Runs (RUNS):
 68030 + 68882 with fpu_strict off and on and with fpu_core=exact, 68030 +
 68881, 68040 and 68060, on the FPU core a config without fpu_core gets (the
 exact core while the JIT FPU is off) and with fpu_core=exact.
@@ -18,6 +21,7 @@ binary's are listed (informational).
 Usage: fpu_fcmp_test.py <path-to-amiberry>
 """
 
+import math
 import os
 import re
 import shutil
@@ -36,10 +40,10 @@ UNEXP, DONE, DONE_MAGIC = 0xfff0, 0xfff4, 0x600df00d
 RESULTS = 0x40000
 
 # operand order in the ROM's tables
-NAMES = ["+inf", "-inf", "+0", "-0", "+1", "-1", "NaN", "-NaN"]
-VALUES = [float("inf"), float("-inf"), 0.0, -0.0, 1.0, -1.0, float("nan"), float("nan")]
-NEG = [False, True, False, True, False, True, False, True]
-NCMP, NTST = 7, 8
+NAMES = ["+inf", "-inf", "+0", "-0", "+1", "-1", "-pi", "NaN", "-NaN"]
+VALUES = [float("inf"), float("-inf"), 0.0, -0.0, 1.0, -1.0, -math.pi, float("nan"), float("nan")]
+NEG = [False, True, False, True, False, True, True, False, True]
+NCMP, NTST = 8, 9
 
 # FPSR condition code byte
 CC_N, CC_Z, CC_I, CC_NAN = 0x08000000, 0x04000000, 0x02000000, 0x01000000
@@ -196,15 +200,17 @@ def predicates(rel):
     return sum(1 << i for i, p in enumerate(PREDICATES) if holds[p])
 
 
-def fcmp_cc(d, s):
-    """MC68881/MC68882 FCMP condition codes for dst d, src s (operand indexes)."""
+def fcmp_cc(d, s, cpu):
+    """FCMP condition codes for dst d, src s (operand indexes): the MC68881/MC68882
+    table; on the 68060 equal negative values also set N."""
     a, b = VALUES[d], VALUES[s]
     if a != a or b != b:
         return CC_NAN
     if a == 0 and b == 0:
         return CC_Z | (CC_N if NEG[d] else 0)  # the result is a zero with dst's sign
     if a == b:
-        return CC_Z | (CC_N if a == float("-inf") else 0)  # -inf - -inf: N Z
+        neg = a == float("-inf") or (cpu == "68060" and a < 0)  # -inf - -inf: N Z
+        return CC_Z | (CC_N if neg else 0)
     return CC_N if a < b else 0
 
 
@@ -234,23 +240,23 @@ def case_name(block, n):
     return f"{block} {NAMES[n]}"
 
 
-def expected(block, n):
+def expected(block, n, cpu):
     if block.startswith("fcmp"):
         d, s = divmod(n, NCMP)
-        return fcmp_cc(d, s), predicates(relation(VALUES[d], VALUES[s]))
+        return fcmp_cc(d, s, cpu), predicates(relation(VALUES[d], VALUES[s]))
     return ftst_cc(n), predicates(relation(VALUES[n], 0.0))
 
 
-def check_results(tag, res):
+def check_results(tag, cpu, res):
     bad = []
     for (block, n), (fpsr, bits) in sorted(res.items()):
-        cc, pred = expected(block, n)
+        cc, pred = expected(block, n, cpu)
         if (fpsr & CC_MASK) != cc or bits != pred:
             bad.append(f"{case_name(block, n)}: cc {cc_names(fpsr)} want {cc_names(cc)}, "
                        f"FBcc {bits_names(bits)} want {bits_names(pred)}")
     for line in bad:
         print("     " + tag + ": " + line)
-    check(f"{tag}: FCMP/FTST condition codes and FBcc on +-inf, +-0, +-1, NaN ({len(res)} cases)",
+    check(f"{tag}: FCMP/FTST condition codes and FBcc on +-inf, +-0, +-1, -pi, NaN ({len(res)} cases)",
           not bad, f"{len(bad)} wrong")
 
 
@@ -315,7 +321,7 @@ def main():
         rom = rom_image(work)
         for name, cpu, fpu, extra in RUNS:
             res = run_one(binary, env, work, rom, name, cpu, fpu, extra, "test")
-            check_results(name, res)
+            check_results(name, cpu, res)
             if baseline:
                 ref = run_one(baseline, env, work, rom, name, cpu, fpu, extra, "base")
                 diff = [k for k in sorted(res) if res[k] != ref[k]]
@@ -347,27 +353,27 @@ ROM_HEX = (
     "f2890004600408c10008f28a0004600408c10009f28b0004600408c1000af28c0004600408c1000bf28d0004600408c1"
     "000cf28e0004600408c1000df28f0004600408c1000ef2800004600408c1000ff2920004600408c10010f29300046004"
     "08c10011f2940004600408c10012f2950004600408c10013f2960004600408c10014f2970004600408c1001528c028c1"
-    "52830c83000000076600fef452820c82000000076600fee649f9000402007400760041fa0360f23054002e0043f03e00"
+    "52830c83000000086600fef452820c82000000086600fee649f9000402007400760041fa0360f23054002e0043f03e00"
     "f23c880000000000f2115438f200a8007200f2810004600408c10000f2820004600408c10001f2830004600408c10002"
     "f2840004600408c10003f2850004600408c10004f2860004600408c10005f2870004600408c10006f2880004600408c1"
     "0007f2890004600408c10008f28a0004600408c10009f28b0004600408c1000af28c0004600408c1000bf28d00046004"
     "08c1000cf28e0004600408c1000df28f0004600408c1000ef2800004600408c1000ff2920004600408c10010f2930004"
     "600408c10011f2940004600408c10012f2950004600408c10013f2960004600408c10014f2970004600408c1001528c0"
-    "28c152830c83000000076600fef652820c82000000076600fee849f900040400740041fa0240f23054002e00f23c8800"
+    "28c152830c83000000086600fef652820c82000000086600fee849f900040400740041fa0240f23054002e00f23c8800"
     "00000000f200003af200a8007200f2810004600408c10000f2820004600408c10001f2830004600408c10002f2840004"
     "600408c10003f2850004600408c10004f2860004600408c10005f2870004600408c10006f2880004600408c10007f289"
     "0004600408c10008f28a0004600408c10009f28b0004600408c1000af28c0004600408c1000bf28d0004600408c1000c"
     "f28e0004600408c1000df28f0004600408c1000ef2800004600408c1000ff2920004600408c10010f2930004600408c1"
     "0011f2940004600408c10012f2950004600408c10013f2960004600408c10014f2970004600408c1001528c028c15282"
-    "0c82000000086600fefa49f900040500740041fa013043f02e00f23c880000000000f211543af200a8007200f2810004"
+    "0c82000000096600fefa49f900040500740041fa013043f02e00f23c880000000000f211543af200a8007200f2810004"
     "600408c10000f2820004600408c10001f2830004600408c10002f2840004600408c10003f2850004600408c10004f286"
     "0004600408c10005f2870004600408c10006f2880004600408c10007f2890004600408c10008f28a0004600408c10009"
     "f28b0004600408c1000af28c0004600408c1000bf28d0004600408c1000cf28e0004600408c1000df28f0004600408c1"
     "000ef2800004600408c1000ff2920004600408c10010f2930004600408c10011f2940004600408c10012f29500046004"
-    "08c10013f2960004600408c10014f2970004600408c1001528c028c152820c82000000086600fefc23fc600df00d0000"
+    "08c10013f2960004600408c10014f2970004600408c1001528c028c152820c82000000096600fefc23fc600df00d0000"
     "fff460fe58af00024e73302f0006028000000fff0080dead000023c00000fff060fe00007ff0000000000000fff00000"
-    "00000000000000000000000080000000000000003ff0000000000000bff00000000000007fffffffffffffffffffffff"
-    "ffffffff"
+    "00000000000000000000000080000000000000003ff0000000000000bff0000000000000c00921fb54442d187fffffff"
+    "ffffffffffffffffffffffff"
 )
 
 if __name__ == "__main__":

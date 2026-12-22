@@ -213,13 +213,15 @@ FX80_INLINE bool fx80_sqrt(floatx80 a, floatx80 *r, bool *inexact)
 }
 
 /* floatx80_cmp() of two normal values as the FPSR condition codes it
- * gives: Z (4) when equal, N (8) when a < b, else 0. False: not normal. */
-FX80_INLINE bool fx80_cmp_cc(floatx80 a, floatx80 b, uint32_t *cc)
+ * gives: Z (4) when equal, N (8) when a < b, else 0; with equal_signed
+ * (its cmp_equal_signed rule) N Z (0xc) when equal and negative. False:
+ * not normal. */
+FX80_INLINE bool fx80_cmp_cc(floatx80 a, floatx80 b, uint32_t *cc, bool equal_signed)
 {
 	if (!fx80_normal(a) || !fx80_normal(b))
 		return false;
 	if (a.high == b.high && a.low == b.low) {
-		*cc = 4;
+		*cc = equal_signed && (a.high >> 15) ? 0xc : 4;
 		return true;
 	}
 	const bool an = a.high >> 15;

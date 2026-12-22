@@ -1,7 +1,8 @@
 // softfloat_fastx80.h against softfloat: for random and edge-case operands,
 // every result the fast FADD/FSUB/FMUL/FDIV/FSQRT give must be the one softfloat gives
 // at extended precision, rounding to nearest even, with the same flags
-// (inexact only); the FCMP condition codes those of floatx80_cmp(); the
+// (inexact only); the FCMP condition codes those of floatx80_cmp() (also
+// with the 68060's sign for equal values); the
 // single, double and integer conversions those of softfloat, without flags;
 // FINT/FINTRZ and FMOVE to an integer in every rounding mode, single or
 // double rounding to nearest, with the result and inexact flag of softfloat
@@ -136,21 +137,25 @@ static void report(const char *what, uint64_t in, floatx80 got, floatx80 want, u
 			(unsigned long long)want.low, flags);
 }
 
-static void check_cmp(floatx80 a, floatx80 b)
+// equal_signed: the 68060's rule (cmp_equal_signed), equal negative values N Z
+static void check_cmp(floatx80 a, floatx80 b, bool equal_signed)
 {
 	float_status fs;
 	memset(&fs, 0, sizeof fs);
+	if (equal_signed)
+		set_special_flags(cmp_equal_signed, &fs);
 	const floatx80 want = floatx80_cmp(a, b, &fs);
 	uint32_t cc;
 	total++;
-	if (!fx80_cmp_cc(a, b, &cc))
+	if (!fx80_cmp_cc(a, b, &cc, equal_signed))
 		return;
 	handled++;
 	const uint32_t want_cc = ((want.high & 0x8000) ? 8 : 0)
 		| ((want.high & 0x7fff) == 0 && want.low == 0 ? 4 : 0);
 	if (cc != want_cc || fs.float_exception_flags) {
 		if (failures++ < 20)
-			printf("cmp %04x.%016llx %04x.%016llx: fast cc %x, softfloat cc %x flags %02x\n",
+			printf("cmp%s %04x.%016llx %04x.%016llx: fast cc %x, softfloat cc %x flags %02x\n",
+				equal_signed ? " (equal signed)" : "",
 				a.high, (unsigned long long)a.low, b.high, (unsigned long long)b.low,
 				cc, want_cc, fs.float_exception_flags);
 	}
@@ -320,7 +325,9 @@ int main(int argc, char **argv)
 		const floatx80 b = rnd() % 2 ? partner(a) : operand();
 		for (const char *op : ops)
 			check(op, a, b);
-		check_cmp(a, b);
+		check_cmp(a, b, false);
+		check_cmp(a, b, true);
+		check_cmp(a, a, rnd() % 2);
 		check_conversions();
 		check_out(out_operand());
 		check_squares();

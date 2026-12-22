@@ -933,7 +933,7 @@ static uae_u32 REGPARAM3 fpj_leaf(uae_u32 opext, uae_u64 value, uae_u8 *pc_p, ua
 	default: break;                                // FK_MOVE, FK_TST, FK_CMP
 	}
 	if (OP == FK_CMP) {
-		if (!fx80_cmp_cc(dstp->fpx, s, &cc))
+		if (!fx80_cmp_cc(dstp->fpx, s, &cc, fcmp_equal_signed(&fs) != 0))
 			return fpj_arith<OP, 0, SRC>(opext, value, pc_p, pc);
 	} else {
 		cc = (r.high & 0x8000) ? 8 : 0;
@@ -1786,7 +1786,7 @@ void fp_init_softfloat(int fpu_model)
 	if (fpu_model == 68040) {
 		set_special_flags(cmp_signed_nan, &fs);
 	} else if (fpu_model == 68060) {
-		set_special_flags(infinity_clear_intbit | int_overflow_inexact, &fs);
+		set_special_flags(infinity_clear_intbit | int_overflow_inexact | cmp_equal_signed, &fs);
 	} else {
 		set_special_flags(addsub_swap_inf, &fs);
 	}

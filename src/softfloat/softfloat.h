@@ -305,7 +305,10 @@ enum {
 	cmp_signed_nan = 0x01, addsub_swap_inf = 0x02, infinity_clear_intbit = 0x04,
 	// 68060: a conversion to an integer that overflows (invalid) also
 	// raises inexact when the value is not an integer
-	int_overflow_inexact = 0x08
+	int_overflow_inexact = 0x08,
+	// 68060: comparing equal nonzero values gives a zero with their sign
+	// (FCMP sets N with Z for equal negative values)
+	cmp_equal_signed = 0x10
 };
 
 static inline void set_special_flags(uint8_t flags, float_status *status)
@@ -327,6 +330,10 @@ static inline int8_t inf_clear_intbit(float_status *status)
 static inline int8_t fint_overflow_inexact(float_status *status)
 {
 	return status->floatx80_special_flags & int_overflow_inexact;
+}
+static inline int8_t fcmp_equal_signed(float_status *status)
+{
+	return status->floatx80_special_flags & cmp_equal_signed;
 }
 
 /*----------------------------------------------------------------------------

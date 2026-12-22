@@ -8,7 +8,7 @@
 | in memory, and stores per case at RESULTS + block + n * 8:
 |   +0  FPSR right after the FCMP/FTST (cleared before it)
 |   +4  one bit per FBcc predicate that branched (bit order: the STORE macro)
-| Blocks: 0x000 FCMP.X FPm,FPn; 0x200 FCMP.D <mem>,FPn (n = dst * 7 + src);
+| Blocks: 0x000 FCMP.X FPm,FPn; 0x200 FCMP.D <mem>,FPn (n = dst * 8 + src);
 |         0x400 FTST.X FPn; 0x500 FTST.D <mem> (n = operand).
 | Operands are loaded as doubles only: loading an extended infinity or NaN
 | from memory is a different conversion, not tested here.
@@ -24,8 +24,8 @@
 	.set	DONE, 0xfff4
 	.set	STACKTOP, 0x1f000
 	.set	RESULTS, 0x40000
-	.set	NCMP, 7			| operands compared with FCMP
-	.set	NTST, 8			| operands tested with FTST
+	.set	NCMP, 8			| operands compared with FCMP
+	.set	NTST, 9			| operands tested with FTST
 
 	| one FBcc predicate: set bit \bit of %d1 when it branches
 	.macro	FB cond, bit
@@ -182,7 +182,7 @@ unexp:
 	move.l	%d0,UNEXP
 2:	bra.s	2b
 
-	| +inf, -inf, +0, -0, +1, -1, NaN, -NaN (the last only for FTST)
+	| +inf, -inf, +0, -0, +1, -1, -pi, NaN, -NaN (the last only for FTST)
 	.balign	4
 vals_d:
 	.long	0x7ff00000, 0x00000000
@@ -191,5 +191,6 @@ vals_d:
 	.long	0x80000000, 0x00000000
 	.long	0x3ff00000, 0x00000000
 	.long	0xbff00000, 0x00000000
+	.long	0xc00921fb, 0x54442d18
 	.long	0x7fffffff, 0xffffffff
 	.long	0xffffffff, 0xffffffff
