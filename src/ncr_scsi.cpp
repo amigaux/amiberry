@@ -67,6 +67,7 @@ struct ncr_state
 	int configured;
 	bool enabled;
 	int rom_start, rom_end, rom_offset;
+	uae_u32 rom_mask;
 	int io_start, io_end, io_mask;
 	uae_u8 state[8];
 	addrbank *bank;
@@ -400,6 +401,8 @@ static void ncr_vsync(void)
 
 static uae_u8 read_rombyte(struct ncr_state *ncr, uaecptr addr)
 {
+	if (ncr->rom_mask)
+		addr &= ncr->rom_mask;
 	uae_u8 v = ncr->rom[addr];
 	//write_log (_T("%08X = %02X PC=%08X\n"), addr, v, M68K_GETPC);
 	return v;
@@ -1041,6 +1044,8 @@ bool ncr710_a4091_autoconfig_init (struct autoconfig_info *aci)
 	ncr->rom_start = 0;
 	ncr->rom_offset = A4091_ROM_OFFSET;
 	ncr->rom_end = A4091_IO_OFFSET;
+	// The ROM window reaches up to the NCR registers; the ROM repeats in it.
+	ncr->rom_mask = A4091_ROM_SIZE * 4 - 1;
 	ncr->io_start = A4091_IO_OFFSET;
 	ncr->io_end = A4091_IO_END;
 	ncr->io_mask = 0x3f;
