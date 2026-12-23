@@ -2,6 +2,10 @@
 
 This file lists this fork's own changes against upstream Amiberry (BlitterStudio/amiberry); the upstream commit last merged is `9a509cc`. More detail is in [docs/amix-fork.md](docs/amix-fork.md).
 
+## 2026-12-23 — A4091 board: ROM reads stay inside the ROM buffer (30d1669)
+
+ncr_scsi: reads from the A4091 board's ROM window now repeat the ROM instead of reading past its buffer. Before this, a read above board offset 0x40000 went past the 256 KiB buffer, and the A4092 42.39 ROM in the A4091 slot crashed the emulator with SIGSEGV when it probed its SPI flash port at 0x7fffe0. With the fix both A4092 42.39 ROMs boot Amix's loader from a4092.device (debug build); the Commodore A4091 40.13 ROM boots as before.
+
 ## 2026-12-22 — 68060 FPSR: integer FMOVE overflow INEX2, FCMP of equal negative values (6a9e22e, 115402a)
 
 - On a 68060, FMOVE.{B,W,L} FPn,<ea> of a value out of the destination's range now sets INEX2 and AINEX together with OPERR and IOP when the value is not an integer (FPSR 00002288), as a real 68060 does: 70000.7 to a byte or word and -129.5 to a byte, in every rounding mode, measured on an A4000T. An integer, infinity or NaN out of range still sets OPERR alone. The stored integer is unchanged. The 68040 (whose FPSP sets OPERR alone) and the 68881/68882 are not changed. Test: `tests/test_fpu_intout060.sh`. The .l case and a value that overflows only after rounding follow the rule but are not measured on hardware.
